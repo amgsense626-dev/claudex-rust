@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/computerUse/common.ts`.
 //!
 //! Constants shared by every computer-use surface, plus the terminal-bundle-id
@@ -55,6 +55,7 @@ pub enum CuPlatform {
 }
 
 impl CuPlatform {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         "windows"
     }
@@ -69,6 +70,7 @@ pub fn cli_cu_capabilities(_platform: Option<CuPlatform>) -> CliCuCapabilities {
 }
 
 /// Always Windows on this build.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn current_platform() -> CuPlatform {
     CuPlatform::Windows
 }

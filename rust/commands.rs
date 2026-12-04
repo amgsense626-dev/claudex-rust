@@ -1,4 +1,4 @@
-
+﻿
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 
@@ -1020,6 +1020,7 @@ pub fn mcp_remove_server(args: &[String]) -> Result<String> {
     ))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn mcp_get_command(args: &[String]) -> Result<()> {
     if args.len() != 2 {
         bail!("usage: claudex mcp get <config.json> <NAME>");
@@ -2727,11 +2728,13 @@ fn plugin_cli_error(message: &str) -> ! {
 
 /// Update a plugin and return the operation's result line. Shared by the CLI
 /// wrapper above and the interactive `/plugin` surface.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plugin_update_text(args: &[String]) -> Result<String> {
     plugin_update_text_in(&plugin_config_home()?, args)
 }
 
 /// Same, with the config home supplied.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plugin_update_text_in(config_home: &std::path::Path, args: &[String]) -> Result<String> {
     let cwd = std::env::current_dir().context("cannot locate the current directory")?;
     let args = plugin_positional_first(args, &["--scope", "-s"]);
@@ -3219,11 +3222,13 @@ fn plugin_toggle_options(args: &[String]) -> Result<(String, bool, bool)> {
     Ok((scope, cowork, explicit_scope))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn set_all_plugins_enabled(enabled: bool) -> Result<String> {
     set_all_plugins_enabled_in(&plugin_config_home()?, enabled)
 }
 
 /// Same, with the config home supplied.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_all_plugins_enabled_in(config_home: &std::path::Path, enabled: bool) -> Result<String> {
     let cwd = std::env::current_dir().context("cannot locate the current directory")?;
     set_all_plugins_enabled_at(config_home, &cwd, enabled)
@@ -3357,6 +3362,7 @@ pub fn set_all_plugins_enabled_at(
     ))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn update_enabled_plugins(
     update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
 ) -> Result<()> {
@@ -3409,6 +3415,7 @@ fn write_json_atomic(path: &std::path::Path, value: &serde_json::Value) -> Resul
     Ok(())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn resolve_unqualified_plugin(plugin_name: &str) -> Result<(String, String)> {
     resolve_unqualified_plugin_in(&plugin_config_home()?, plugin_name)
 }
@@ -9496,6 +9503,7 @@ pub fn remote_control_print_argv(argv: &[String]) -> Option<Vec<String>> {
     Some(rewritten)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remote_control_command(argv: &[String]) -> Result<String> {
     let mut args = argv.iter().skip(1).cloned().collect::<Vec<_>>();
     if args.first().is_some_and(|arg| {
@@ -12333,6 +12341,7 @@ pub struct HookMenuEntry {
 pub enum HookMenuSource {
     UserSettings,
     ProjectSettings,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     LocalSettings,
     PluginHook,
     SessionHook,
@@ -12384,6 +12393,7 @@ pub struct HookMenuDetail {
 
 impl HookMenuDetail {
     /// The label doge's `getContentFieldLabel` assigns to this hook type.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn content_label(&self) -> &'static str {
         match self.hook_type.as_str() {
             "prompt" | "agent" => "Prompt",
@@ -12421,6 +12431,7 @@ impl HookMenuDetail {
 
 /// Read hook configuration as menu rows. The file precedence is the same one
 /// [`hooks_text`] documents.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hook_menu_entries(project: &std::path::Path) -> Result<Vec<HookMenuEntry>> {
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("CLAUDEX_HOOKS_CONFIG") {
@@ -12887,6 +12898,7 @@ pub fn fetch_teleport_resume_rows() -> Result<Vec<TeleportResumeRow>, String> {
 }
 
 /// Legacy `hasAnthropicApiKeyAuth()`: an Anthropic credential is already usable.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_anthropic_api_key_auth() -> bool {
     if std::env::var("ANTHROPIC_API_KEY").is_ok_and(|value| !value.trim().is_empty()) {
         return true;
@@ -12919,6 +12931,7 @@ pub fn has_anthropic_api_key_auth() -> bool {
 /// `/login` reports the real credential state and the exact commands that
 /// complete authentication. It never claims a sign-in happened: the browser
 /// flow only opens when the user runs `claudex auth login`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn login_text() -> Result<String> {
     let status = crate::auth::inspect()?;
     let mut lines = vec![
@@ -13591,6 +13604,7 @@ pub(crate) fn persist_additional_directory(
 /// policy. Entries are compared through `comparison_keys`, which folds Windows
 /// case and canonical paths, so a relative entry still matches the absolute
 /// path the dialog shows.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn remove_additional_directory(
     project: &std::path::Path,
     directory: &std::path::Path,
@@ -15423,6 +15437,7 @@ pub(crate) fn mcp_startup_entries(
 }
 
 pub(crate) struct McpTogglePlan {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub enabling: bool,
     pub changed: Vec<String>,
     pub summary: String,
@@ -15726,6 +15741,7 @@ pub fn format_duration_seconds(total: u64) -> String {
 /// 10 / 10. A `Write` has no previous content in the record and keeps legacy's
 /// create branch — every line in `content` counts as added — so a `Write` that
 /// overwrote a file still over-counts; the old bytes are not in the session.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn code_change_counts(session: &crate::session::Session) -> (usize, usize) {
     code_change_counts_in(&session.rich_history)
 }
@@ -16790,6 +16806,7 @@ pub struct SlashState {
     pub gates: SlashGates,
     /// Where `/heapdump` writes. Legacy uses `getDesktopPath()`; `resolve`
     /// prefers `CLAUDEX_HEAPDUMP_DIR`, then the desktop, then the data home.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub dump_dir: std::path::PathBuf,
     /// Where `/install` puts the binary, mirroring `claudex install`'s
     /// `CLAUDEX_INSTALL_DIR` override. `None` means the default `~/.local/bin`.
@@ -17184,6 +17201,7 @@ impl SlashState {
 
     /// Read the OAuth bearer from the same places legacy does: the environment
     /// token, then the persisted Rust credential record.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_credentials(mut self, credentials: SlashCredentials) -> Self {
         self.credentials = Some(credentials);
         self
@@ -17446,6 +17464,7 @@ pub const AGENT_COLORS: &[&str] = &[
 const AGENT_COLOR_RESET_ALIASES: &[&str] = &["default", "reset", "none", "gray", "grey"];
 
 /// One available agent color, in legacy picker order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn agent_colors() -> &'static [&'static str] {
     AGENT_COLORS
 }
@@ -17745,6 +17764,7 @@ pub fn known_paths_for_repo(config: &serde_json::Value, repo: &str) -> Vec<Strin
 
 /// `filterExistingPaths` (`githubRepoPathMapping.ts:94-97`): keep only paths
 /// that exist on disk, preserving MRU order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn filter_existing_paths(paths: impl IntoIterator<Item = String>) -> Vec<String> {
     paths
         .into_iter()
@@ -17756,6 +17776,7 @@ pub fn filter_existing_paths(paths: impl IntoIterator<Item = String>) -> Vec<Str
 /// `remote.origin.url` from the checkout's git config. Running `git config` in
 /// the git root resolves the worktree/common-dir split the same way legacy's
 /// `.git/config` walk does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn remote_origin_url<R: crate::teleport::GitRunner + ?Sized>(
     runner: &R,
     path: &std::path::Path,
@@ -17773,6 +17794,7 @@ fn remote_origin_url<R: crate::teleport::GitRunner + ?Sized>(
 /// checkout's GitHub origin names `expected_repo`, compared case-insensitively.
 /// A missing remote, a non-GitHub host (GHE) and an unparseable URL are all
 /// `false`, exactly like legacy's two early returns.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn validate_repo_at_path(path: &std::path::Path, expected_repo: &str) -> bool {
     let Some(remote_url) = remote_origin_url(&crate::teleport::RealGitRunner, path) else {
         return false;
@@ -17785,6 +17807,7 @@ pub fn validate_repo_at_path(path: &std::path::Path, expected_repo: &str) -> boo
 /// from the persisted MRU, deleting the repo key when the list empties.
 /// Returns whether the document changed; a path that was not tracked is a
 /// no-op, and a config write only happens in the changing case.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remove_repo_path_from_mapping(
     paths: &crate::config::SettingsPaths,
     repo: &str,
@@ -17868,6 +17891,7 @@ impl SlashState {
     /// `getKnownPathsForRepo` over the global config this state's settings
     /// resolve to. A missing or corrupt config reads as the defaults, which
     /// means "no known clones".
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn known_paths_for_repo(&self, repo: &str) -> Vec<String> {
         let paths = self.settings();
         let file = paths.legacy_global_config_file();
@@ -18786,10 +18810,12 @@ const FAST_MODE_PICKER_GAP: &str = "the interactive Fast mode picker (src/comman
 const FAST_MODE_GAP_NOTE: &str = "the org entitlement check and cooldown clock were not queried and the session model was not switched";
 
 /// Fast mode is displayed through its capability role.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FAST_MODE_MODEL_DISPLAY: &str = "Quality";
 
 /// Legacy `FastModeDisabledReason` (`fastMode.ts:336-341`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum FastModeDisabledReason {
     Free,
     Preference,
@@ -18801,6 +18827,7 @@ pub enum FastModeDisabledReason {
 impl FastModeDisabledReason {
     /// The API's `reason` value; every unlisted string is `unknown`
     /// (`fastMode.ts:528-533`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn from_wire(reason: &str) -> Self {
         match reason {
             "free" => Self::Free,
@@ -18814,6 +18841,7 @@ impl FastModeDisabledReason {
 
 /// Legacy `getDisabledReasonMessage` (`fastMode.ts:46-66`). `oauth` is
 /// `getClaudeAIOAuthTokens() !== null`, which only changes the `free` copy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fast_mode_disabled_reason_message(
     reason: FastModeDisabledReason,
     oauth: bool,
@@ -18836,6 +18864,7 @@ pub fn fast_mode_disabled_reason_message(
 
 /// Legacy `getOverageDisabledMessage` (`fastMode.ts:288-318`); the `default`
 /// arm covers every reason the enum does not name, including `null`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fast_mode_overage_disabled_message(reason: Option<&str>) -> &'static str {
     match reason {
         Some("out_of_credits") => "Fast mode disabled · extra usage credits exhausted",
@@ -18858,6 +18887,7 @@ pub fn fast_mode_overage_disabled_message(reason: Option<&str>) -> &'static str 
 
 /// Legacy `isOutOfCreditsReason` (`fastMode.ts:320-322`): the two reasons that
 /// leave fast mode enabled after an overage rejection.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fast_mode_out_of_credits(reason: Option<&str>) -> bool {
     matches!(reason, Some("org_level_disabled_until" | "out_of_credits"))
 }
@@ -18867,6 +18897,7 @@ pub fn fast_mode_out_of_credits(reason: Option<&str>) -> bool {
 /// Rust reader, so they are supplied by the caller; the remaining fields are
 /// the session facts the real predicate asks the platform for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FastModeEntitlement<'a> {
     pub enabled: bool,
     pub statsig_reason: Option<&'a str>,
@@ -18884,6 +18915,7 @@ pub struct FastModeEntitlement<'a> {
 /// first-party provider requirement, and finally the org check. A
 /// `network_error`/`unknown` org failure is bypassed by
 /// `CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fast_mode_unavailable_reason(input: &FastModeEntitlement<'_>) -> Option<String> {
     if !input.enabled {
         return Some("Fast mode is not available".to_owned());
@@ -18915,6 +18947,7 @@ pub fn fast_mode_unavailable_reason(input: &FastModeEntitlement<'_>) -> Option<S
 
 /// Legacy `isAgentTeamsFlagSet()` (`agentSwarmsEnabled.ts:10-12`): an exact
 /// argv entry, so `--agent-teams=true` does not opt in.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn agent_teams_flag_in_argv(argv: &[String]) -> bool {
     argv.iter().any(|argument| argument == "--agent-teams")
 }
@@ -18922,6 +18955,7 @@ pub fn agent_teams_flag_in_argv(argv: &[String]) -> bool {
 /// Legacy `isAgentSwarmsEnabled()` (`agentSwarmsEnabled.ts:28-39`). Ant builds
 /// are always on; external builds need the env var or the flag **and** the
 /// `tengu_amber_flint` killswitch, whose cached default is `true`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn agent_swarms_enabled(
     is_ant: bool,
     teams_env: Option<&str>,
@@ -18937,10 +18971,12 @@ pub fn agent_swarms_enabled(
 
 /// Legacy `AgentTool.tsx:263`: the entitlement text an external user sees when
 /// `team_name` is supplied while the gate above is closed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const AGENT_TEAMS_ENTITLEMENT_TEXT: &str = "Agent Teams is not yet available on your plan.";
 
 /// Legacy `getPlatform()`'s set (`platform.ts:8-10`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum DesktopPlatform {
     Macos,
     Windows,
@@ -18950,6 +18986,7 @@ pub enum DesktopPlatform {
 }
 
 impl DesktopPlatform {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Macos => "macos",
@@ -18962,6 +18999,7 @@ impl DesktopPlatform {
 }
 
 /// Legacy `SUPPORTED_PLATFORMS` (`claudeDesktop.ts:6`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const CLAUDE_DESKTOP_SUPPORTED_PLATFORMS: &[DesktopPlatform] =
     &[DesktopPlatform::Macos, DesktopPlatform::Wsl];
 
@@ -18969,6 +19007,7 @@ const CLAUDE_DESKTOP_SUPPORTED_PLATFORMS: &[DesktopPlatform] =
 /// arm is the WSL probe: `USERPROFILE` is rewritten to `/mnt/c/...` and must
 /// exist; otherwise the `/mnt/c/Users` scan runs. `home` is injected so the
 /// macOS path is testable on every host.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn claude_desktop_config_path(
     platform: DesktopPlatform,
     home: &std::path::Path,
@@ -19011,6 +19050,7 @@ pub fn claude_desktop_config_path(
 /// keep the entries that satisfy `McpStdioServerConfigSchema` — `command` is a
 /// non-empty string, `type` is absent or `stdio`, and `args`/`env` are dropped
 /// unless well-typed. A non-object document or `mcpServers` yields no servers.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn claude_desktop_mcp_servers(
     document: &serde_json::Value,
 ) -> std::collections::BTreeMap<String, serde_json::Value> {
@@ -19061,6 +19101,7 @@ pub fn claude_desktop_mcp_servers(
 }
 
 /// Legacy `imageStore.ts`'s directory (`getImageStoreDir`, `:23-25`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn image_store_dir(config_home: &std::path::Path, session_id: &str) -> std::path::PathBuf {
     config_home.join("image-cache").join(session_id)
 }
@@ -19068,6 +19109,7 @@ pub fn image_store_dir(config_home: &std::path::Path, session_id: &str) -> std::
 /// Legacy `getImagePath` (`imageStore.ts:33-36`): the extension is the media
 /// type's second `/`-separated segment, with an empty or missing segment
 /// falling back to `png` (JS `||`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn image_store_path(
     config_home: &std::path::Path,
     session_id: &str,
@@ -19082,12 +19124,14 @@ pub fn image_store_path(
 }
 
 /// Legacy `MAX_STORED_IMAGE_PATHS` (`imageStore.ts:12`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_STORED_IMAGE_PATHS: usize = 200;
 
 /// Legacy `evictOldestIfAtCap` + `storedImagePaths.set`
 /// (`imageStore.ts:135-154`): eviction runs **before** the insert, so an
 /// update at the cap still drops the oldest entry, and a repeated id keeps its
 /// original position because a JS `Map` update does not reorder.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remember_stored_image_path(cache: &mut Vec<(u64, String)>, image_id: u64, path: String) {
     while cache.len() >= MAX_STORED_IMAGE_PATHS {
         if cache.is_empty() {
@@ -19104,6 +19148,7 @@ pub fn remember_stored_image_path(cache: &mut Vec<(u64, String)>, image_id: u64,
 /// Legacy `cleanupOldImageCaches` (`imageStore.ts:159-195`) over the base
 /// directory: every session directory except the current one is removed, then
 /// the base is removed when empty. Read failures are silent.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cleanup_old_image_caches(config_home: &std::path::Path, current_session: &str) {
     let base = config_home.join("image-cache");
     let Ok(entries) = std::fs::read_dir(&base) else {
@@ -19124,10 +19169,12 @@ pub fn cleanup_old_image_caches(config_home: &std::path::Path, current_session: 
 }
 
 /// Legacy `screenshotClipboard.ts`'s success line (`:46`, `:75`, `:95`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SCREENSHOT_CLIPBOARD_SUCCESS: &str = "Screenshot copied to clipboard";
 
 /// One clipboard invocation legacy tries, in order (`:52-99`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ClipboardCommand {
     pub program: String,
     pub args: Vec<String>,
@@ -19136,6 +19183,7 @@ pub struct ClipboardCommand {
 /// Legacy `copyPngToClipboard` (`screenshotClipboard.ts:50-112`). macOS uses
 /// `osascript` with the path's backslashes and quotes escaped; Linux tries
 /// `xclip` then `xsel`; Windows uses PowerShell with single quotes doubled.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn screenshot_clipboard_commands(
     platform: DesktopPlatform,
     png_path: &str,
@@ -19191,6 +19239,7 @@ pub fn screenshot_clipboard_commands(
 }
 
 /// Legacy's failure copy when no clipboard tool worked (`:88-91`, `:104`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn screenshot_clipboard_failure_message(platform: DesktopPlatform) -> String {
     match platform {
         DesktopPlatform::Linux => {
@@ -19563,6 +19612,7 @@ fn grove_request_with_timeout(
 /// separates a missing field (`undefined !== null` is true, so the user has
 /// already chosen) from an explicit `null` (the terms are unanswered).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum GroveChoice {
     Missing,
     Unanswered,
@@ -19571,12 +19621,14 @@ enum GroveChoice {
 
 /// Legacy `getGroveSettings`'s response shape (`grove.ts:44-47`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct GroveAccountSettings {
     choice: GroveChoice,
     grove_notice_viewed_at: Option<String>,
 }
 
 impl GroveAccountSettings {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn from_response(value: &serde_json::Value) -> Self {
         Self {
             choice: match value.get("grove_enabled") {
@@ -19595,15 +19647,18 @@ impl GroveAccountSettings {
 
 /// The grace-period line `checkGroveForNonInteractive` writes to stderr
 /// (`grove.ts:334-337`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GROVE_NOTICE_GRACE_MESSAGE: &str = "\nAn update to our Consumer Terms and Privacy Policy will take effect on October 8, 2025. Run `claude` to review the updated terms.\n\n";
 
 /// The expired-grace line `checkGroveForNonInteractive` writes before
 /// `gracefulShutdown(1)` (`grove.ts:341-345`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GROVE_NOTICE_ACTION_REQUIRED_MESSAGE: &str = "\n[ACTION REQUIRED] An update to our Consumer Terms and Privacy Policy has taken effect on October 8, 2025. You must run `claude` to review the updated terms.\n\n";
 
 /// What the print-mode startup checker found. `action_required` is legacy's
 /// `gracefulShutdown(1)` branch; the caller owns stderr and the exit code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct GroveStartupNotice {
     pub message: &'static str,
     pub action_required: bool,
@@ -19613,6 +19668,7 @@ pub struct GroveStartupNotice {
 /// input is the `{success:false}` API result; a failed call always hides the
 /// dialog. `now_ms` is injected so the reminder-frequency branches are
 /// testable without freezing the clock.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn calculate_should_show_grove(
     settings: Option<&GroveAccountSettings>,
     config: Option<&GroveNoticeConfig>,
@@ -19646,6 +19702,7 @@ fn calculate_should_show_grove(
 /// `new Date(settings.grove_notice_viewed_at)` for the ISO shapes the API
 /// sends. An unparseable value is legacy's `NaN`, which makes the day count
 /// comparison false rather than treating the notice as never viewed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn grove_timestamp_ms(value: &str) -> Option<i64> {
     if let Ok(parsed) =
         time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
@@ -19661,6 +19718,7 @@ fn grove_timestamp_ms(value: &str) -> Option<i64> {
     midnight.unix_timestamp().checked_mul(1_000)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn grove_notice_viewed_url(state: &SlashState) -> String {
     format!(
         "{}/api/oauth/account/grove_notice_viewed",
@@ -19670,6 +19728,7 @@ fn grove_notice_viewed_url(state: &SlashState) -> String {
 
 /// Legacy `markGroveNoticeViewed` (`grove.ts:88-112`): a POST whose every
 /// failure is silent. The response body is ignored.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn mark_grove_notice_viewed(state: &SlashState) {
     let Some(token) = state.bearer() else {
         return;
@@ -19699,6 +19758,7 @@ fn mark_grove_notice_viewed(state: &SlashState) {
 /// `None` means no notice: essential-traffic-only, no bearer, an API failure,
 /// or the user already answered the terms. `action_required` carries the
 /// expired-grace shutdown branch without exiting the process here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn check_grove_for_non_interactive(state: &SlashState) -> Option<GroveStartupNotice> {
     if state.gates.essential_traffic_only {
         return None;
@@ -21629,6 +21689,7 @@ pub fn heapdump_text(_state: &SlashState) -> Result<String> {
 /// process. Retaining a native-memory diagnostics writer here would not make a
 /// V8 snapshot possible and would give callers a misleading partial success.
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn timestamp_compact() -> String {
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -21682,6 +21743,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 /// `~/.doge` is read-only to this CLI and is never touched.
 pub struct WipeOutcome {
     pub message: String,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub removed: Vec<std::path::PathBuf>,
 }
 
@@ -22317,7 +22379,9 @@ pub fn model_info_text(state: &SlashState) -> String {
 /// `DIAMOND_OPEN` (`src/constants/figures.ts:26`) — the running-task glyph.
 const FIGURE_DIAMOND_OPEN: char = '\u{25c7}';
 /// `UP_ARROW` / `DOWN_ARROW` (`src/constants/figures.ts:7-8`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const FIGURE_UP_ARROW: char = '\u{2191}';
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const FIGURE_DOWN_ARROW: char = '\u{2193}';
 /// `REMOTE_CONTROL_DISCONNECTED_MSG` (`src/bridge/types.ts:14`).
 const REMOTE_CONTROL_DISCONNECTED_MSG: &str = "Remote Control disconnected.";
@@ -22335,6 +22399,7 @@ pub fn btw_wrapped_question(question: &str) -> String {
 /// `/^\/btw\b/gi`: case-insensitive and anchored with `^` but **without** the
 /// `m` flag, so `matchAll` can only ever produce one match and only at index 0
 /// — `say /btw` is not a trigger, and `/btwxyz` is rejected by `\b`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn btw_find_trigger_positions(text: &str) -> Vec<(String, usize, usize)> {
     const NEEDLE: &[u8] = b"/btw";
     let bytes = text.as_bytes();
@@ -22400,6 +22465,7 @@ pub fn set_side_question_runner(
 }
 
 /// Install the `/ultraplan` remote launcher, returning the previous one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_ultraplan_launcher(
     launcher: Option<std::sync::Arc<dyn UltraplanLauncher>>,
 ) -> Option<std::sync::Arc<dyn UltraplanLauncher>> {
@@ -22447,6 +22513,7 @@ static ULTRAPLAN_STATUS: std::sync::RwLock<UltraplanStatus> =
     });
 
 /// Record the ultraplan session facts for the next `/ultraplan` dispatch.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_ultraplan_status(status: UltraplanStatus) {
     let mut slot = ULTRAPLAN_STATUS
         .write()
@@ -22649,6 +22716,7 @@ pub fn btw_text(
 /// The two `/btw` scroll/dismiss hint lines the overlay prints once an answer
 /// or an error is on screen (`btw.tsx:128-131`, `:162-168`). Kept as one
 /// helper so the header text and the `·` separators stay byte-exact.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn btw_overlay_hint_text(question: &str) -> String {
     format!(
         "/btw {question}\n{FIGURE_UP_ARROW}/{FIGURE_DOWN_ARROW} to scroll \u{b7} Space, Enter, or Escape to dismiss"
@@ -22713,6 +22781,7 @@ pub fn ultraplan_launch_message(disconnected_bridge: bool) -> String {
 }
 
 /// `buildSessionReadyMessage` (ultraplan.tsx:189-191).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ultraplan_session_ready_message(url: &str) -> String {
     format!(
         "{FIGURE_DIAMOND_OPEN} ultraplan \u{b7} Monitor progress in Claude Code on the web {url}\nYou can continue working \u{2014} when the {FIGURE_DIAMOND_OPEN} fills, press {FIGURE_DOWN_ARROW} to view results"
@@ -32064,6 +32133,7 @@ mod sandbox_tests {
 // once at the top of this file (lines ~15033-15055); the paste lane's variants
 // at those lines differ only in visibility. Keep the second copies' names
 // unique by delegating: see `paste_cutoff_in_2arg` below for test callers.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn paste_cutoff_in_2arg(paths: &config::SettingsPaths, now_ms: u64) -> u64 {
     config::cleanup_cutoff_date_ms(
         paths,
@@ -32076,6 +32146,7 @@ fn paste_cutoff_in_2arg(paths: &config::SettingsPaths, now_ms: u64) -> u64 {
 /// Skip guard for the same injected `paths` — mirrors
 /// `cleanup.ts:576-585` (an invalid settings document with an explicit
 /// `cleanupPeriodDays` means "do not delete").
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn paste_cleanup_should_skip(paths: &config::SettingsPaths) -> bool {
     config::cleanup_should_skip_for_setting_errors(
         paths,
@@ -32087,6 +32158,7 @@ fn paste_cleanup_should_skip(paths: &config::SettingsPaths) -> bool {
 /// One prune of the Rust-native paste cache, synchronously. Returns the
 /// [`config::CleanupResult`] so tests can assert on counts; the spawn wrapper
 /// below discards it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn sweep_old_pastes_in(
     paths: &config::SettingsPaths,
     paste_dir: &std::path::Path,

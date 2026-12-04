@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+﻿use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 /// CLDR cardinal plural categories used by the supported locales.
@@ -7,6 +7,7 @@ use std::str::FromStr;
 /// vocabulary here means a future locale can select another category without a
 /// second plural API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PluralCategory {
     Zero,
     One,
@@ -17,6 +18,7 @@ pub enum PluralCategory {
 }
 
 impl PluralCategory {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Zero => "zero",
@@ -54,6 +56,7 @@ impl Locale {
     }
 
     /// Get display name in English
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn display_name(&self) -> &'static str {
         match self {
             Locale::English => "English",

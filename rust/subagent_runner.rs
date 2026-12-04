@@ -1,4 +1,4 @@
-//! Production [`SubagentRunner`] for the Agent tool: drives a real
+﻿//! Production [`SubagentRunner`] for the Agent tool: drives a real
 //! model-call -> tool_use -> execute -> tool_result -> model-call loop.
 //!
 //! Legacy spec: `src/tools/AgentTool/runAgent.ts` (the loop) plus
@@ -212,6 +212,7 @@ impl SubagentAbort {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn kind(self) -> SubagentAbortKind {
         self.kind
     }
@@ -257,6 +258,7 @@ pub fn timed_out_run() -> anyhow::Error {
 /// [`crate::api::StreamIdleTimeout`], and this runner's own aborts carry
 /// [`SubagentAbort`]. The legacy string spellings are matched only as a last
 /// resort.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_subagent_abort(error: &anyhow::Error) -> crate::api::ProviderErrorKind {
     use crate::api::{ProviderCancelled, ProviderErrorKind, RetryableErrorKind, StreamIdleTimeout};
 
@@ -279,6 +281,7 @@ pub fn classify_subagent_abort(error: &anyhow::Error) -> crate::api::ProviderErr
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn chain_find<'a, T>(error: &'a anyhow::Error) -> Option<&'a T>
 where
     T: std::error::Error + Send + Sync + 'static,
@@ -295,6 +298,7 @@ where
 /// helper rather than matching text itself. Both cap markers count: `max_turns`
 /// ([`crate::agents::SUBAGENT_TRUNCATED_MARKER`]) and a run budget such as the
 /// tool-call cap ([`crate::agents::SUBAGENT_BUDGET_MARKER`]).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn outcome_is_truncated(outcome: &SubagentOutcome) -> bool {
     outcome.content.iter().any(|block| {
         block
@@ -392,6 +396,7 @@ impl LocalToolsHost {
     /// `~/.claudex`/`~/.doge` homes, so a fixture that let a child read the
     /// ambient settings would be asserting on the operator's box rather than on
     /// the code.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_lazy_paths(mut self, paths: crate::config::SettingsPaths, bare: bool) -> Self {
         self.lazy_base = Some(LazyBase {
             paths: Some(paths),
@@ -918,6 +923,7 @@ impl SubagentRunnerImpl {
     /// Mirror every appended transcript line to `path` as well (see the
     /// `output_mirror` field). [`SubagentRunnerImpl::spawn_background`] is the
     /// production caller.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_output_mirror(mut self, path: PathBuf) -> Self {
         self.output_mirror = Some(path);
         self
@@ -2208,6 +2214,7 @@ fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
 /// final answer, exactly like legacy's `completeAsyncAgent` /
 /// `failAsyncAgent` / `killAsyncAgent`.
 pub struct BackgroundAgentRun {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     agent_id: String,
     output_file: PathBuf,
     join: std::thread::JoinHandle<()>,
@@ -2227,6 +2234,7 @@ impl BackgroundAgentRun {
 }
 
 impl BackgroundAgentRun {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn agent_id(&self) -> &str {
         &self.agent_id
     }
@@ -3222,6 +3230,7 @@ impl TranscriptChain {
         self.append(EntryKind::Assistant, "assistant", blocks, cwd)
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn append_tool_results(&mut self, results: &[ToolResult], cwd: &Path) -> Result<()> {
         // Legacy records the sidechain user message verbatim from the blocks it
         // built, so the transcript carries exactly the flag state the request

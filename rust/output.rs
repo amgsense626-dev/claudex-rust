@@ -1,4 +1,4 @@
-
+﻿
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::path::Path;
@@ -415,6 +415,7 @@ fn digit_after(text: &str, anchor: &str) -> Option<String> {
 /// legacy message text, so classification is a deterministic substring test on
 /// that text. Anything else is an execution error, which is also what legacy's
 /// own `catch` in `runHeadless` reports (`print.ts:2429`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_failure(error: &anyhow::Error) -> FailureKind {
     classify_text(&format!("{error:#}"))
 }
@@ -1293,6 +1294,7 @@ impl<'a, W: Write> OutputTransaction<'a, W> {
     }
 
     /// Replace this response's statistics.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_stats(&mut self, stats: RunStats) {
         self.stats = stats;
     }
@@ -1621,6 +1623,7 @@ impl OutputWriter {
     /// writing the frames to stdout and forwarding the process's stdout to the
     /// socket — would corrupt the local stream and could not be undone by a
     /// caller.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_sink(mut self, sink: Box<dyn Write>) -> Self {
         self.install_sink(sink);
         self

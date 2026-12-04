@@ -1,4 +1,4 @@
-//! Port of `src/tools/BashTool/bashSecurity.ts` — the regex/quote security
+﻿//! Port of `src/tools/BashTool/bashSecurity.ts` — the regex/quote security
 //! battery behind the read-only gate: `bashCommandIsSafe_DEPRECATED`
 //! (`bashSecurity.ts:2257`, the seam owed by
 //! [`super::BashPermissionSeams`]), plus the module's exported
@@ -2086,6 +2086,7 @@ fn has_fc_editor_flag(trimmed: &str) -> bool {
 
 /// Detects well-formed `$(cat <<'DELIM'...DELIM)` heredoc substitution
 /// patterns and returns the command with matched heredocs stripped, or `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn strip_safe_heredoc_substitutions(command: &str) -> Option<String> {
     if !heredoc_in_substitution(command) {
         return None;
@@ -2234,6 +2235,7 @@ pub fn strip_safe_heredoc_substitutions(command: &str) -> Option<String> {
 }
 
 /// Detection-only check: does the command contain a safe heredoc substitution?
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_safe_heredoc_substitution(command: &str) -> bool {
     strip_safe_heredoc_substitutions(command).is_some()
 }

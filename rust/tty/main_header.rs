@@ -1,4 +1,4 @@
-//! The session identity shown above the first prompt: version, model and working directory.
+﻿//! The session identity shown above the first prompt: version, model and working directory.
 
 const MODEL_PREFIX: &str = "Model   ";
 const PROJECT_PREFIX: &str = "Project ";
@@ -179,6 +179,7 @@ pub(super) fn model_column(identity: &str, width: usize) -> Option<usize> {
 
 /// The three deterministic text rows. Version/model/cwd are supplied by the
 /// live state; no machine-specific value is baked into the renderer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn rows(version: &str, model_and_billing: &str, cwd: &str, columns: u16) -> [String; 3] {
     rows_with(version, model_and_billing, cwd, None, None, columns)
 }

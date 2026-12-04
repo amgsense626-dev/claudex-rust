@@ -1,9 +1,10 @@
-//! Extended theme integration - bridges new themes module with existing tty::theme
+﻿//! Extended theme integration - bridges new themes module with existing tty::theme
 
 use crate::themes::palettes::*;
 use crate::tty::theme_corpus::Palette;
 
 /// Extended theme names including new themes
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const EXTENDED_THEME_NAMES: &[&str] = &[
     // Original 6 themes
     "dark",

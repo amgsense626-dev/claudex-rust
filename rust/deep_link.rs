@@ -1,4 +1,4 @@
-
+﻿
 //! `claude-cli://open` parser/builder (`src/utils/deepLink/parseDeepLink.ts`)
 //! and the `--handle-uri` trampoline half of
 //! `src/utils/deepLink/protocolHandler.ts:36-75,117-136`.
@@ -155,6 +155,7 @@ pub fn parse_deep_link(uri: &str) -> Result<DeepLinkAction, String> {
 /// `buildDeepLink` (`parseDeepLink.ts:158-169`): `URLSearchParams.set` in the
 /// order q, cwd, repo, and falsy values are skipped exactly like legacy's
 /// `if (action.query)` checks.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_deep_link(action: &DeepLinkAction) -> String {
     let mut url = format!("{DEEP_LINK_PROTOCOL}://open");
     let mut separator = '?';
@@ -484,6 +485,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 /// `URLSearchParams` serialization (`buildDesktopDeepLink` in `commands.rs`
 /// carries the same helper): `*`, `-`, `.`, `_` and alphanumerics stay bare, a
 /// space becomes `+`, everything else is UTF-8 percent-encoded.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn search_param_encode(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.as_bytes() {

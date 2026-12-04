@@ -1,4 +1,4 @@
-
+﻿
 //! Hook configuration, matching, and execution.
 //!
 //! This module owns the whole hook pipeline that the legacy TypeScript
@@ -276,6 +276,7 @@ impl std::fmt::Display for HookEvent {
 }
 
 /// Legacy `HOOK_EVENTS` order and names, for integrations that iterate them.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hook_event_names() -> Vec<&'static str> {
     HookEvent::ALL.iter().map(|event| event.as_str()).collect()
 }
@@ -330,6 +331,7 @@ pub enum PermissionBehavior {
     Allow,
     Deny,
     Ask,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Passthrough,
 }
 
@@ -691,6 +693,7 @@ pub enum HookOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookErrorKind {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Unavailable,
     Cancelled,
     Timeout,
@@ -699,6 +702,7 @@ pub enum HookErrorKind {
 
 #[derive(Debug)]
 pub struct HookError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub kind: HookErrorKind,
     pub message: String,
 }
@@ -752,6 +756,7 @@ pub const TOOL_HOOK_EXECUTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// declares `timeout: 30` still dies at the batch budget
 /// (`src/utils/hooks.ts:3280` resolves `hook.timeout*1000`, and the batch
 /// `AbortSignal.timeout` wins over it).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SESSION_END_HOOK_TIMEOUT_LEGACY_DEFAULT: Duration = Duration::from_millis(1500);
 
 /// This CLI's default `SessionEnd` hook budget: 10 s.
@@ -782,6 +787,7 @@ pub const SESSION_END_HOOK_TIMEOUT_DEFAULT: Duration = Duration::from_secs(10);
 /// A test (`session_end_default_clears_the_measured_process_start_floor`) fails
 /// if the shipped default ever drops below it, so this number cannot rot into a
 /// lie the way the old doc comment did.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MEASURED_POWERSHELL_HOOK_START_P_MAX_MS: u64 = 6_829;
 
 /// The env var legacy's `getSessionEndHookTimeoutMs` reads
@@ -1065,6 +1071,7 @@ pub fn session_environment_in(
 /// gate, then the inherited `CLAUDE_ENV_FILE` and the session directory scan.
 /// Shared by the free [`session_environment`] and the `ProcessHooks` method so
 /// both honor the gate identically.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn read_session_environment_with(
     session_id: &str,
     config: Option<&SessionEnvConfig>,
@@ -1089,6 +1096,7 @@ fn read_session_environment_with(
 /// bash can parse, and legacy does not source it into a PowerShell shell.
 /// WSL is *not* gated — legacy `getPlatform()` reports `'wsl'` there
 /// (`src/utils/platform.ts:21-33`), and under WSL `cfg!(windows)` is false.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn session_environment(session_id: &str) -> SessionEnvironment {
     read_session_environment_with(session_id, SessionEnvConfig::current().as_ref())
 }
@@ -1237,6 +1245,7 @@ impl HookCommand {
 
     /// Point this hook at the `CLAUDE_ENV_FILE` its bash process may write to,
     /// matching the legacy `getHookEnvFilePath(hookEvent, hookIndex)` wiring.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn env_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.env_file = Some(path.into());
         self
@@ -1673,6 +1682,7 @@ impl HookBaseInput {
         self
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn permission_mode(mut self, mode: impl Into<String>) -> Self {
         self.permission_mode = Some(mode.into());
         self
@@ -1944,6 +1954,7 @@ pub enum CachedSessionEnv {
     Unloaded,
     /// Legacy `null` — the disk was checked and no file contributed; do not
     /// check again until something invalidates it.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Empty,
     /// Legacy `string` — loaded and cached.
     Loaded(SessionEnvironment),
@@ -1954,6 +1965,7 @@ impl CachedSessionEnv {
     /// "known to be nothing" rather than "unknown", which is the whole point of
     /// the third state: it keeps a hook-less session from re-reading the
     /// directory before every single shell command.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn loaded(&self) -> Option<SessionEnvironment> {
         match self {
             Self::Unloaded => None,
@@ -2147,6 +2159,7 @@ impl ProcessHooks {
     }
 
     /// Builder form of [`Self::set_session_cwd`].
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_session_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.set_session_cwd(cwd);
         self
@@ -4320,6 +4333,7 @@ pub trait Hooks {
 
     /// Full aggregate result, including contexts, permission decisions and
     /// usage of the richer hook JSON output.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn run_result_with_context(
         &self,
         event: HookEvent,
@@ -4373,6 +4387,7 @@ fn outcome_from_value(value: Value) -> HookOutcome {
 }
 
 /// Used only when the caller has established that no hooks are configured.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct NoConfiguredHooks;
 impl Hooks for NoConfiguredHooks {
     fn run(&self, _event: HookEvent, payload: &Value) -> Result<Value> {
@@ -4385,6 +4400,7 @@ impl Hooks for NoConfiguredHooks {
 
 /// Explicit failure for a configuration that names hooks without installing a
 /// runner. It must not be silently replaced by `NoConfiguredHooks`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ConfiguredHooksUnavailable;
 impl Hooks for ConfiguredHooksUnavailable {
     fn run(&self, _event: HookEvent, _payload: &Value) -> Result<Value> {
@@ -4394,6 +4410,7 @@ impl Hooks for ConfiguredHooksUnavailable {
 
 /// Kept as the old public type for callers that intentionally request the
 /// unavailable/configured state. It is not the default no-op implementation.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct NoHooks;
 impl Hooks for NoHooks {
     fn run(&self, _event: HookEvent, _payload: &Value) -> Result<Value> {
@@ -5123,14 +5140,17 @@ pub fn resolve_ssrf_guarded(host: &str) -> Result<std::net::IpAddr> {
 // ---------------------------------------------------------------------------
 
 /// Low-noise lifecycle events emitted regardless of `includeHookEvents`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ALWAYS_EMITTED_HOOK_EVENTS: [&str; 2] = ["SessionStart", "Setup"];
 
 /// Bounded backlog of hook events produced before a handler registers.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_PENDING_HOOK_EVENTS: usize = 100;
 
 /// One hook execution event, matching `HookExecutionEvent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum HookExecutionEvent {
     Started {
         #[serde(rename = "hookId")]
@@ -5174,11 +5194,13 @@ pub enum HookExecutionEvent {
 /// one. The timer itself belongs to the executor that owns the process; this
 /// type owns the comparison, which is the part with behaviour.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HookProgressTracker {
     last_emitted_output: String,
 }
 
 impl HookProgressTracker {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -5213,6 +5235,7 @@ impl HookProgressTracker {
 
 impl HookExecutionEvent {
     /// The event name this execution event belongs to.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn hook_event(&self) -> &str {
         match self {
             Self::Started { hook_event, .. }
@@ -5237,6 +5260,7 @@ impl HookExecutionEvent {
 /// Events produced before a handler registers are queued, capped at
 /// [`MAX_PENDING_HOOK_EVENTS`].
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HookEventBroadcaster {
     handler_registered: bool,
     all_events_enabled: bool,
@@ -5245,6 +5269,7 @@ pub struct HookEventBroadcaster {
 }
 
 impl HookEventBroadcaster {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -5308,6 +5333,7 @@ impl HookEventBroadcaster {
 }
 
 /// Build a `started` execution event.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hook_started_event(hook_id: &str, hook_name: &str, hook_event: &str) -> HookExecutionEvent {
     HookExecutionEvent::Started {
         hook_id: hook_id.to_owned(),
@@ -5318,6 +5344,7 @@ pub fn hook_started_event(hook_id: &str, hook_name: &str, hook_event: &str) -> H
 
 /// Build a `response` execution event, deriving `outcome` from the exit code
 /// the way `finalizeHook` does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hook_response_event(
     hook_id: &str,
     hook_name: &str,
@@ -5686,6 +5713,7 @@ pub enum AgentHookTurn {
     /// The model called the structured-output tool with a valid document.
     Complete(HookResponse),
     /// The turn could not run because a tool permission was denied.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     PermissionDenied(String),
 }
 
@@ -5833,6 +5861,7 @@ pub struct FunctionHook {
 #[derive(Clone, Debug)]
 pub enum SessionHook {
     Command(HookCommand),
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Function(FunctionHook),
 }
 
@@ -5841,6 +5870,7 @@ pub struct SessionHookEntry {
     pub hook: SessionHook,
     /// Legacy `onHookSuccess` for a `once: true` skill hook: the entry is
     /// removed after its first successful run (`registerSkillHooks.ts:35-43`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub remove_on_success: bool,
 }
 
@@ -5856,11 +5886,13 @@ pub struct SessionHookMatcher {
 #[derive(Clone, Debug)]
 pub struct SessionDerivedHookMatcher {
     pub matcher: String,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub skill_root: Option<String>,
     pub hooks: Vec<SessionHook>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FunctionHookMatcher {
     pub matcher: String,
     pub hooks: Vec<FunctionHook>,
@@ -5954,6 +5986,7 @@ impl SessionHooks {
     /// `addFunctionHook` (`sessionHooks.ts:93-115`) — id and 5000 ms default
     /// included. The generated id matches legacy's `function-hook-<ts>-<rand>`
     /// shape (the random half is a UUID here).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn add_function_hook(
         &mut self,
         session_id: &str,
@@ -6298,6 +6331,7 @@ pub fn apply_registered_worktree_callbacks(runner: &mut ProcessHooks) {
 }
 
 /// Drop both registered worktree callbacks (test teardown).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_registered_worktree_callbacks() {
     *REGISTERED_WORKTREE_CALLBACKS
         .lock()
@@ -6328,6 +6362,7 @@ pub fn with_session_hooks<R>(f: impl FnOnce(&mut SessionHooks) -> R) -> R {
 /// (`src/utils/hooks/sessionHooks.ts:437-447`), which clears ONE session and is
 /// modelled by [`SessionHooks::clear_session_hooks`]; call that through
 /// [`with_session_hooks`] to scope a clear to a single id.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_session_hooks_process() {
     let mut guard = match SESSION_HOOKS.lock() {
         Ok(guard) => guard,
@@ -6624,6 +6659,7 @@ pub fn register_session_hooks(
 /// against the cwd, then append the dynamic paths. The order is legacy's —
 /// static matcher order, then dynamic order — because that is the array
 /// `chokidar.watch` receives.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_file_watch_paths(
     file_changed_matchers: &[Option<String>],
     cwd: &Path,
@@ -6658,6 +6694,7 @@ pub fn resolve_file_watch_paths(
 /// `updateWatchPaths`'s equality gate (`fileChangedWatcher.ts:108-120`):
 /// restart only when the SORTED set differs. Legacy sorts before comparing but
 /// keeps the original order for the watcher.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn watch_paths_require_restart(current_sorted: &[String], next: &[String]) -> bool {
     let mut sorted = next.to_vec();
     sorted.sort();
@@ -6667,6 +6704,7 @@ pub fn watch_paths_require_restart(current_sorted: &[String], next: &[String]) -
 /// `initializeFileChangedWatcher`'s / `onCwdChangedForHooks`'s gate
 /// (`fileChangedWatcher.ts:33-36`, `:140-144`): env hooks exist only when
 /// `CwdChanged` or `FileChanged` has at least one matcher.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn config_has_env_hooks(has_cwd_changed: bool, has_file_changed: bool) -> bool {
     has_cwd_changed || has_file_changed
 }
@@ -6829,6 +6867,7 @@ impl FileWatchService {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn watched_paths(&self) -> Vec<String> {
         match self.state.lock() {
             Ok(state) => state.paths.clone(),
@@ -6928,6 +6967,7 @@ impl AsyncHookRegistry {
     }
 
     /// `getPendingAsyncHooks` (`:85-89`): not-yet-delivered entries only.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn get_pending(&self) -> Vec<PendingAsyncHook> {
         self.order
             .iter()
@@ -7111,6 +7151,7 @@ pub fn parse_sync_hook_response(stdout: &str) -> Value {
 /// `REPLHookContext` (`postSamplingHooks.ts:11-18`), reduced to the fields a
 /// hook can inspect without borrowing the live tool context.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PostSamplingContext {
     pub messages: Vec<Value>,
     pub system_prompt: String,
@@ -7122,6 +7163,7 @@ pub struct PostSamplingContext {
 /// `PostSamplingHook` (`:20-22`). Legacy awaits a promise; this trait is the
 /// synchronous equivalent, and an implementation that needs I/O owns its own
 /// runtime — the registry must not block the query loop.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait PostSamplingHook: Send + Sync {
     fn run(&self, context: &PostSamplingContext) -> Result<(), String>;
 }
@@ -7129,11 +7171,13 @@ pub trait PostSamplingHook: Send + Sync {
 /// The module registry (`:25`) with legacy's error isolation:
 /// `executePostSamplingHooks` logs a failing hook and continues (`:62-69`).
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PostSamplingHooks {
     hooks: Vec<Arc<dyn PostSamplingHook>>,
 }
 
 impl PostSamplingHooks {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -7175,6 +7219,7 @@ impl PostSamplingHooks {
 /// this restore (`.tmp-vim-probe/feature-all-gates.json:73`), so the
 /// registration is dead by build gate regardless of the remote value; the
 /// function is kept so a future flag flip is a data change, not a re-port.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn skill_improvement_enabled(
     feature_skill_improvement: bool,
     growthbook_copper_panda: bool,

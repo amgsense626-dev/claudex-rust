@@ -1,4 +1,4 @@
-
+﻿
 use std::{
     collections::{BTreeMap, HashSet},
     env, fs,
@@ -1936,6 +1936,7 @@ impl SettingSource {
         Self::Policy,
     ];
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::User => "userSettings",
@@ -2010,6 +2011,7 @@ impl SettingSource {
 /// `getSourceDisplayName`'s input: the five setting sources plus the two
 /// non-settings provenances the UI labels the same way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SettingSourceLabel {
     Source(SettingSource),
     Plugin,
@@ -2017,6 +2019,7 @@ pub enum SettingSourceLabel {
 }
 
 impl SettingSourceLabel {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Source(source) => source.display_name(),
@@ -2035,6 +2038,7 @@ impl From<SettingSource> for SettingSourceLabel {
 /// `getSettingSourceDisplayNameLowercase` / `...Capitalized` input: the five
 /// setting sources plus the permission-rule provenances those helpers cover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum RuleSourceLabel {
     Source(SettingSource),
     CliArg,
@@ -2043,6 +2047,7 @@ pub enum RuleSourceLabel {
 }
 
 impl RuleSourceLabel {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn display_name_lowercase(self) -> &'static str {
         match self {
             Self::Source(source) => source.display_name_lowercase(),
@@ -2162,6 +2167,7 @@ pub fn allowed_setting_sources() -> Vec<SettingSource> {
 
 /// Forget the selection, restoring the unfiltered default. Test teardown hook;
 /// legacy has no equivalent because its process is per-test.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_allowed_setting_sources() {
     let mut stored = allowed_store()
         .lock()
@@ -2192,11 +2198,13 @@ pub fn setting_source_is_enabled(source: SettingSource) -> bool {
 }
 
 /// The default source selection when `--setting-sources` is absent.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn default_setting_sources() -> Vec<SettingSource> {
     DEFAULT_ALLOWED_SETTING_SOURCES.to_vec()
 }
 
 /// `isSettingSourceEnabled`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_setting_source_enabled(source: SettingSource, allowed: &[SettingSource]) -> bool {
     get_enabled_setting_sources(allowed).contains(&source)
 }
@@ -2358,10 +2366,12 @@ pub fn is_safe_env_var(name: &str) -> bool {
 /// `hasNodeOption` (`src/utils/envUtils.ts:27-33`): whitespace-split exact
 /// membership in `NODE_OPTIONS`, so `--trace-warnings` does not match
 /// `--trace-warnings=1` or a longer flag with the same prefix.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_node_option(flag: &str) -> bool {
     has_node_option_in(env::var("NODE_OPTIONS").ok().as_deref(), flag)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn has_node_option_in(node_options: Option<&str>, flag: &str) -> bool {
     node_options.is_some_and(|options| options.split_whitespace().any(|option| option == flag))
 }
@@ -2384,6 +2394,7 @@ fn is_bare_mode_from(simple: Option<&str>, argv: &[String]) -> bool {
 /// `getAWSRegion` (`src/utils/envUtils.ts:137-139`): `AWS_REGION`, then
 /// `AWS_DEFAULT_REGION`, then the SDK default. JS `||` treats an empty value
 /// as unset.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_aws_region() -> String {
     get_aws_region_from(
         env::var("AWS_REGION").ok().as_deref(),
@@ -2391,6 +2402,7 @@ pub fn get_aws_region() -> String {
     )
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn get_aws_region_from(region: Option<&str>, default_region: Option<&str>) -> String {
     region
         .filter(|value| !value.is_empty())
@@ -2400,10 +2412,12 @@ fn get_aws_region_from(region: Option<&str>, default_region: Option<&str>) -> St
 }
 
 /// `getDefaultVertexRegion` (`src/utils/envUtils.ts:144-146`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_default_vertex_region() -> String {
     get_default_vertex_region_from(env::var("CLOUD_ML_REGION").ok().as_deref())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn get_default_vertex_region_from(region: Option<&str>) -> String {
     region
         .filter(|value| !value.is_empty())
@@ -2414,6 +2428,7 @@ fn get_default_vertex_region_from(region: Option<&str>) -> String {
 /// `VERTEX_REGION_OVERRIDES` (`src/utils/envUtils.ts:171-183`). Order is
 /// load-bearing: more specific prefixes come before less specific ones
 /// (`claude-opus-4-1` before `claude-opus-4`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const VERTEX_REGION_OVERRIDES: &[(&str, &str)] = &[
     ("claude-haiku-4-5", "VERTEX_REGION_CLAUDE_HAIKU_4_5"),
     ("claude-3-5-haiku", "VERTEX_REGION_CLAUDE_3_5_HAIKU"),
@@ -2428,10 +2443,12 @@ const VERTEX_REGION_OVERRIDES: &[(&str, &str)] = &[
 
 /// `getVertexRegionForModel` (`src/utils/envUtils.ts:188-199`): the matched
 /// model prefix's dedicated variable, else `CLOUD_ML_REGION`, else `us-east5`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_vertex_region_for_model(model: Option<&str>) -> String {
     get_vertex_region_for_model_with(model, |name| env::var(name).ok())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn get_vertex_region_for_model_with(
     model: Option<&str>,
     lookup: impl Fn(&str) -> Option<String>,
@@ -2454,6 +2471,7 @@ fn get_vertex_region_for_model_with(
 /// Legacy `env.platform`'s narrowed set (`env.ts:16`): anything that is not
 /// `win32` or `darwin` is reported as `linux`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum HostPlatform {
     Win32,
     Darwin,
@@ -2461,6 +2479,7 @@ pub enum HostPlatform {
 }
 
 impl HostPlatform {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Win32 => "win32",
@@ -2480,10 +2499,12 @@ impl HostPlatform {
 }
 
 /// Legacy `env.platform` (`env.ts:226-228`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn platform_for_analytics() -> HostPlatform {
     platform_for_analytics_from(std::env::consts::OS)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn platform_for_analytics_from(platform: &str) -> HostPlatform {
     match platform {
         "win32" => HostPlatform::Win32,
@@ -2495,6 +2516,7 @@ fn platform_for_analytics_from(platform: &str) -> HostPlatform {
 /// Legacy `getHostPlatformForAnalytics` (`env.ts:306-314`): a valid
 /// `CLAUDE_CODE_HOST_PLATFORM` overrides the detected platform; any other
 /// value is ignored, including an empty string.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn host_platform_for_analytics() -> HostPlatform {
     host_platform_for_analytics_from(
         env::var("CLAUDE_CODE_HOST_PLATFORM").ok().as_deref(),
@@ -2502,6 +2524,7 @@ pub fn host_platform_for_analytics() -> HostPlatform {
     )
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn host_platform_for_analytics_from(
     override_platform: Option<&str>,
     platform: HostPlatform,
@@ -2515,6 +2538,7 @@ fn host_platform_for_analytics_from(
 /// cloud/CI/container ladder, reading the same environment names. The two
 /// filesystem probes (`/sys/hypervisor/uuid`, `/.dockerenv`) are injected so
 /// the ladder is testable without those paths.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_deployment_environment() -> &'static str {
     detect_deployment_environment_from(
         |name| env::var(name).ok(),
@@ -2524,6 +2548,7 @@ pub fn detect_deployment_environment() -> &'static str {
     )
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn detect_deployment_environment_from(
     read: impl Fn(&str) -> Option<String>,
     hypervisor_uuid: impl FnOnce() -> Option<String>,
@@ -2747,6 +2772,7 @@ impl SettingsEnvFilters {
     /// Attach the CCD spawn-env snapshot, which is
     /// `Some(keys)` only when `CLAUDE_CODE_ENTRYPOINT=claude-desktop`.
     #[must_use]
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_ccd_spawn_env_keys(mut self, keys: Option<HashSet<String>>) -> Self {
         self.spawn_env_keys = keys;
         self
@@ -2928,6 +2954,7 @@ pub fn reset_persisted_provider_env(assignments: &mut Vec<EnvAssignment>) {
 /// `user_source_enabled` gates the user leg so an SDK-style
 /// `--setting-sources ''` isolation mode is not clobbered by the user's own file
 /// (legacy's `gh#217`); `flag` and `policy` are always applied.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plan_safe_config_environment(
     sources: &ConfigEnvironmentSources,
     user_source_enabled: bool,
@@ -3137,6 +3164,7 @@ pub fn apply_safe_config_environment_variables(
 }
 
 /// The JSON Schema URL shipped in `$schema`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLAUDE_CODE_SETTINGS_SCHEMA_URL: &str =
     "https://json.schemastore.org/claude-code-settings.json";
 
@@ -3502,6 +3530,7 @@ impl SettingsPaths {
     /// `getSettingsFilePathForSource` — the canonical file one source writes.
     /// The read chain is wider than this ([`Self::files_for_source`]); this is
     /// the path `/config` edits and the path the edit validator guards.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn settings_file_for(&self, source: SettingSource) -> Option<PathBuf> {
         match source {
             SettingSource::User => Some(self.user_settings_file()),
@@ -3758,6 +3787,7 @@ impl SettingsWatcher {
     /// Record the (path, mtime) snapshot of every watched file. A file that is
     /// absent (or whose metadata cannot be read) is recorded as `None`, so
     /// *creation* of a previously-absent settings file is itself a change.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(paths: &SettingsPaths) -> Self {
         Self::for_files(paths.watch_targets())
     }
@@ -3819,6 +3849,7 @@ impl SettingsWatcher {
 
 /// `INTERNAL_WRITE_WINDOW_MS` (`changeDetector.ts:45`): a filesystem event for
 /// a path written by this process within this window is our own echo.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INTERNAL_WRITE_WINDOW_MS: u64 = 5000;
 
 /// Re-resolve effective settings from disk.
@@ -3829,6 +3860,7 @@ pub const INTERNAL_WRITE_WINDOW_MS: u64 = 5000;
 /// resolves again, so a caller that owns its own change signal always receives
 /// post-change bytes. [`load_settings_with_errors`] does the same on its own
 /// when it observes a watched file move.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn reload_settings(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -4427,6 +4459,7 @@ fn too_small(
     error
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn unrecognized_keys(file: Option<&str>, keys: &[String]) -> ValidationError {
     let joined = keys.join(", ");
     let field = if keys.len() == 1 { "field" } else { "fields" };
@@ -4936,6 +4969,7 @@ fn validate_hooks(value: &serde_json::Value, errors: &mut Vec<ValidationError>) 
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SettingsContentValidation {
     pub is_valid: bool,
     pub error: Option<String>,
@@ -4944,6 +4978,7 @@ pub struct SettingsContentValidation {
 
 /// `validateSettingsFileContent` — strict validation used before a settings
 /// file edit is accepted: unknown top-level fields are errors here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn validate_settings_file_content(content: &str) -> SettingsContentValidation {
     let data: serde_json::Value = match serde_json::from_str(content) {
         Ok(data) => data,
@@ -5000,6 +5035,7 @@ pub fn validate_settings_file_content(content: &str) -> SettingsContentValidatio
 }
 
 /// `generateSettingsJSONSchema` — a JSON Schema document for the field table.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn settings_json_schema() -> serde_json::Value {
     let mut properties = serde_json::Map::new();
     for (key, kind) in SETTINGS_FIELD_KINDS {
@@ -5038,6 +5074,7 @@ pub fn settings_json_schema() -> serde_json::Value {
 /// case-insensitively on either separator, then membership in the resolved
 /// settings file set (the user file, managed settings and a `--settings` path
 /// land there).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_claude_settings_path(path: &Path, paths: &SettingsPaths) -> bool {
     let normalized = |value: &Path| value.to_string_lossy().replace('\\', "/").to_lowercase();
     let candidate = normalized(path);
@@ -5055,12 +5092,14 @@ pub fn is_claude_settings_path(path: &Path, paths: &SettingsPaths) -> bool {
 /// A refused settings-file edit, shaped like the edit tool's
 /// `{ result: false, message, errorCode }` (`validateEditTool.ts:31-38`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SettingsEditRefusal {
     pub message: String,
     pub error_code: u32,
 }
 
 /// `errorCode: 10` — the edit tool's settings-validation error code.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SETTINGS_EDIT_ERROR_CODE: u32 = 10;
 
 /// `validateInputForSettingsFileEdit` — the edit-time gate built on
@@ -5071,6 +5110,7 @@ pub const SETTINGS_EDIT_ERROR_CODE: u32 = 10;
 /// trying to repair. When the original validates, the edited result must too;
 /// otherwise the refusal carries the strict validation message and the full
 /// schema, exactly as legacy composes it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn validate_settings_file_edit(
     paths: &SettingsPaths,
     file_path: &Path,
@@ -5475,6 +5515,7 @@ pub struct PolicySources {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyOrigin {
     Remote,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Plist,
     Hklm,
     File,
@@ -5482,6 +5523,7 @@ pub enum PolicyOrigin {
 }
 
 impl PolicyOrigin {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Remote => "remote",
@@ -5592,6 +5634,7 @@ impl SettingsWithErrors {
         self.settings.get(key)
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn string(&self, key: &str) -> Option<&str> {
         self.get(key).and_then(serde_json::Value::as_str)
     }
@@ -5930,6 +5973,7 @@ fn reported_settings_refusals() -> &'static Mutex<HashSet<String>> {
 
 /// `getSettingsWithSources` — the effective merge plus each non-empty source,
 /// in merge-priority order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn settings_with_sources(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -5988,6 +6032,7 @@ const TRUSTED_DIALOG_SOURCES: [SettingSource; 4] = [
     SettingSource::Policy,
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn trusted_source_flag(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -6011,6 +6056,7 @@ fn trusted_source_flag(
 }
 
 /// `hasSkipDangerousModePermissionPrompt`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_skip_dangerous_mode_permission_prompt(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -6020,6 +6066,7 @@ pub fn has_skip_dangerous_mode_permission_prompt(
 }
 
 /// `hasAutoModeOptIn`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_auto_mode_opt_in(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -6029,6 +6076,7 @@ pub fn has_auto_mode_opt_in(
 }
 
 /// `getUseAutoModeDuringPlan` — default true; any trusted source may opt out.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_use_auto_mode_during_plan(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -6231,6 +6279,7 @@ pub fn cleanup_old_files_in_dir(dir: &Path, cutoff_ms: u64, extension: &str) -> 
 /// the documented contract (`settings/types.ts:331`) arriving through the same
 /// age rule legacy uses. The skip guard above is applied first, as it is in
 /// `cleanupOldMessageFilesInBackground`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cleanup_old_native_sessions(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -6334,6 +6383,7 @@ pub fn is_restricted_to_plugin_only(
 }
 
 /// `isSourceAdminTrusted`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_source_admin_trusted(source: Option<&str>) -> bool {
     matches!(
         source,
@@ -6343,6 +6393,7 @@ pub fn is_source_admin_trusted(source: Option<&str>) -> bool {
 
 /// `getManagedSettingsKeysForLogging` — top-level keys, with one level of
 /// expansion for `permissions`, `sandbox` and `hooks`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_managed_settings_keys_for_logging(settings: &serde_json::Value) -> Vec<String> {
     let valid_nested: [(&str, &[&str]); 3] = [
         (
@@ -6617,6 +6668,7 @@ pub fn mark_internal_write(path: &Path) {
 
 /// `consumeInternalWrite` — the mark is consumed on a match so the next real
 /// external change to the same file is not suppressed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn consume_internal_write(path: &Path, window_ms: u64) -> bool {
     let now = now_millis();
     let Ok(mut writes) = internal_writes().lock() else {
@@ -6631,6 +6683,7 @@ pub fn consume_internal_write(path: &Path, window_ms: u64) -> bool {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_internal_writes() {
     if let Ok(mut writes) = internal_writes().lock() {
         writes.clear();
@@ -6647,6 +6700,7 @@ pub const WINDOWS_REGISTRY_VALUE_NAME: &str = "Settings";
 
 /// `parseRegQueryStdout` — extract the `Settings` value from `reg query`
 /// output. Matches both `REG_SZ` and `REG_EXPAND_SZ`, case-insensitively.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_reg_query_stdout(stdout: &str, value_name: &str) -> Option<String> {
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -6914,6 +6968,7 @@ pub fn local_policy_sources_with_eligibility(
 // ---------------------------------------------------------------------------
 
 /// Keys `/config` can edit in the global config file.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const GLOBAL_CONFIG_KEYS: [&str; 41] = [
     "customApiEndpoint",
     "customApiProviders",
@@ -6958,16 +7013,19 @@ pub const GLOBAL_CONFIG_KEYS: [&str; 41] = [
     "remoteDialogSeen",
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_global_config_key(key: &str) -> bool {
     GLOBAL_CONFIG_KEYS.contains(&key)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PROJECT_CONFIG_KEYS: [&str; 3] = [
     "allowedTools",
     "hasTrustDialogAccepted",
     "hasCompletedProjectOnboarding",
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_project_config_key(key: &str) -> bool {
     PROJECT_CONFIG_KEYS.contains(&key)
 }
@@ -7082,6 +7140,7 @@ pub fn check_has_trust_dialog_accepted(
 }
 
 /// `isPathTrusted` — the ancestor walk for an arbitrary directory.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_path_trusted(config: &serde_json::Value, dir: &Path) -> bool {
     let Some(projects) = config.get("projects").and_then(|value| value.as_object()) else {
         return false;
@@ -7353,6 +7412,7 @@ pub fn migrate_repl_bridge_enabled_to_remote_control_at_startup(
 }
 
 /// `removeProjectHistory` — history moved to `history.jsonl`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remove_project_history(projects: &mut serde_json::Value) {
     let Some(object) = projects.as_object_mut() else {
         return;
@@ -7365,6 +7425,7 @@ pub fn remove_project_history(projects: &mut serde_json::Value) {
 }
 
 /// `wouldLoseAuthState` — refuse to write defaults over a good cached config.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn would_lose_auth_state(
     cached: Option<&serde_json::Value>,
     fresh: &serde_json::Value,
@@ -8404,13 +8465,16 @@ fn startup_eligibility_facts(paths: &SettingsPaths) -> crate::model_runtime::Eli
 }
 
 /// `enableConfigs` gate: reading configuration before startup finished is a bug.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 static CONFIG_READING_ALLOWED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn enable_configs() {
     CONFIG_READING_ALLOWED.store(true, std::sync::atomic::Ordering::Release);
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn config_reading_allowed() -> bool {
     CONFIG_READING_ALLOWED.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -8492,6 +8556,7 @@ pub fn is_env_truthy(value: &str) -> bool {
 }
 
 /// `isAutoUpdaterDisabled`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_auto_updater_disabled(
     lookup: impl Fn(&str) -> Option<String>,
     config: &serde_json::Value,
@@ -8500,6 +8565,7 @@ pub fn is_auto_updater_disabled(
 }
 
 /// `shouldSkipPluginAutoupdate`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_skip_plugin_autoupdate(
     lookup: impl Fn(&str) -> Option<String>,
     config: &serde_json::Value,
@@ -8517,6 +8583,7 @@ pub enum CustomApiKeyStatus {
 }
 
 impl CustomApiKeyStatus {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Approved => "approved",
@@ -8553,6 +8620,7 @@ pub fn get_custom_api_key_status(
 }
 
 /// `getRemoteControlAtStartup` — an explicit config value always wins.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_remote_control_at_startup(config: &serde_json::Value) -> bool {
     config
         .get("remoteControlAtStartup")
@@ -8719,6 +8787,7 @@ pub fn record_first_start_time(config: &mut serde_json::Value, now_iso: &str) ->
 }
 
 /// The `agent` setting from the merged chain — the main-thread agent name.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn settings_agent_name(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -16203,6 +16272,7 @@ pub fn promote_github_repo_path_in(config: &mut serde_json::Value, repo: &str, p
 
 /// `removePathFromRepo` (`:133-165`): drop one path, remove the repo key when
 /// the list becomes empty. Returns true when something changed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remove_github_repo_path_in(config: &mut serde_json::Value, repo: &str, path: &str) -> bool {
     let key = repo.to_lowercase();
     let existing = github_repo_paths_in(config, repo);

@@ -1,4 +1,4 @@
-
+﻿
 //! Claude in Chrome — browser tables, native-host install, and the
 //! native-messaging protocol.
 //!
@@ -120,6 +120,7 @@ pub enum ChromePlatform {
 }
 
 impl ChromePlatform {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Windows => "windows",
@@ -329,6 +330,7 @@ fn windows_app_data_base(home: &Path, use_roaming: bool) -> PathBuf {
 /// On Windows this pushes NOTHING — Windows resolves hosts through the
 /// registry, so the manifest goes to a single location chosen by
 /// `getNativeMessagingHostsDirs` in `setup.ts` instead.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn all_native_messaging_hosts_dirs(
     _platform: ChromePlatform,
     _home: &Path,
@@ -378,6 +380,7 @@ pub fn extension_ids(is_ant: bool) -> Vec<&'static str> {
 /// `detectAvailableBrowser`'s macOS probe (`common.ts:352-367`): the
 /// `/Applications/{appName}.app` **directory** must exist. Pure predicate so
 /// the filesystem check stays at one call site.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn macos_app_path(app_name: &str) -> PathBuf {
     Path::new("/Applications").join(format!("{app_name}.app"))
 }
@@ -480,6 +483,7 @@ pub fn detect_extension_installation(
 /// rejection the caller at `setup.ts:399` would surface as a rejected promise;
 /// `isChromeExtensionInstalled` never catches it, so a hard I/O failure means
 /// "not installed" for every consumer downstream (`shouldAutoEnable` etc.).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_chrome_extension_installed_portable(
     browser_paths: &[(ChromiumBrowser, PathBuf)],
     list_profiles: impl FnMut(&Path) -> ProbeResult<Vec<String>>,
@@ -598,6 +602,7 @@ pub fn is_claude_in_chrome_mcp_server(name: &str) -> bool {
 }
 
 /// `MAX_TRACKED_TABS` (`common.ts:415`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_TRACKED_TABS: usize = 200;
 
 /// The tab-id set (`common.ts:416-427`).
@@ -608,11 +613,13 @@ pub const MAX_TRACKED_TABS: usize = 200;
 /// clear — the `&& !trackedTabIds.has(tabId)` guard is what makes that true, and
 /// it is why the cap is not a hard rejection of a long session.
 #[derive(Debug, Default, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TrackedTabs {
     ids: HashSet<i64>,
 }
 
 impl TrackedTabs {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -661,6 +668,7 @@ pub fn socket_name(username: &str) -> String {
 /// opens the SAME pipe. The unix `<dir>/<pid>.sock` arm, its `/tmp` template and
 /// the POSIX re-spelling helper were deleted with the non-Windows targets
 /// (round 120); `socket_dir` was their only consumer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn all_socket_paths(
     _platform: ChromePlatform,
     username: &str,
@@ -1725,6 +1733,7 @@ pub fn send_chrome_message(output: &mut impl std::io::Write, message: &str) -> s
 /// `Err(ChromeFrameRead::InvalidLength)` for a length outside
 /// `1..=CHROME_MAX_MESSAGE_SIZE`, which the legacy reader treats as a
 /// disconnect rather than an error to report (see [`read_chrome_frame`]).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ChromeFrameRead {
     /// Clean EOF before any header byte: the peer closed the pipe.
     Eof,
@@ -1738,6 +1747,7 @@ pub enum ChromeFrameRead {
 
 /// One frame's worth of bytes read from a transport: the body, nothing else.
 /// Kept separate from decoding so a caller can feed a partial read.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_chrome_frame_bytes(input: &mut impl std::io::Read) -> Result<Vec<u8>, ChromeFrameRead> {
     let mut header = [0u8; 4];
     // Legacy reads the whole stream through one accumulator and only consumes 4
@@ -1757,6 +1767,7 @@ pub fn read_chrome_frame_bytes(input: &mut impl std::io::Read) -> Result<Vec<u8>
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn read_exact_or_eof(
     input: &mut impl std::io::Read,
     buf: &mut [u8],
@@ -1867,6 +1878,7 @@ impl ChromeMessageReader {
     /// Bytes currently in `buffer` — the exact state legacy's `this.buffer`
     /// holds. Exposed because the class has no accessor and the value is the
     /// assertion: it proves a rejected length consumed nothing.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn buffered(&self) -> &[u8] {
         &self.buffer
     }
@@ -1944,6 +1956,7 @@ pub enum ChromePumpEnd {
 /// because a `ping` reply stamps its timestamp at that moment and nothing else
 /// reads a clock. Both closures rather than values so a test can hand over a
 /// script and production can hand over the real stream and clock.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn pump_chrome_stdin<S, F, N>(
     reader: &mut ChromeMessageReader,
     clients: &mut ChromeMcpClients,
@@ -2563,6 +2576,7 @@ impl ShutdownSignal {
 /// caller can decide (with `stop` already done) whether to exit 0 or propagate.
 #[derive(Debug)]
 pub struct ChromeHostRun {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub end: ChromePumpEnd,
 }
 
@@ -2600,6 +2614,7 @@ impl ChromeHost {
     }
 
     /// `isRunning()` (`:237`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_running(&self) -> bool {
         self.running
     }
@@ -2995,6 +3010,7 @@ impl AsyncRead for BlockingStdin {
 /// `Unknown` question for leases; reusing its answer is deliberate rather than a
 /// second FFI site. The caller's contract keeps `pid` in `1..=i32::MAX`, so the
 /// cast is safe.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn process_alive(pid: i64) -> bool {
     crate::lifecycle::process_probe(pid as u32).is_alive()
 }
@@ -3305,6 +3321,7 @@ impl JsValue {
     /// (`String::from_utf16_lossy`). Lossy by construction: a Rust `String`
     /// cannot hold what a JS string can. Use [`JsValue::as_units`] when the
     /// exact code units matter.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(&self) -> Option<String> {
         self.as_units().map(|u| String::from_utf16_lossy(u))
     }
@@ -3471,6 +3488,7 @@ pub fn js_escape_string_into(units: &[u16], out: &mut String) {
 /// measured — grep `jsonStringify(` / `jsonParse(` over `chromeNativeHost.ts`
 /// gives 11 and 2 — not copied from CHROME_MERGE_DECISION.md, whose "five other
 /// calls … are hand-built literals" enumerates seven line numbers instead.)
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_escape_str(text: &str, out: &mut String) {
     let units: Vec<u16> = text.encode_utf16().collect();
     js_escape_string_into(&units, out);

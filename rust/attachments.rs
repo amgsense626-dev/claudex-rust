@@ -1,4 +1,4 @@
-
+﻿
 //! The attachment/digest layer: `src/utils/attachments.ts` (3,643 lines) plus the
 //! helpers it delegates to (`readFileInRange.ts`, `fileStateCache.ts`,
 //! `memdir/memoryAge.ts`, `utils/path.ts`, `utils/messagePredicates.ts`,
@@ -64,14 +64,19 @@ pub const AUTO_FULL_REMINDER_EVERY_N: u64 = 5;
 /// `VERIFY_PLAN_REMINDER_CONFIG.TURNS_BETWEEN_REMINDERS` (attachments.ts:292).
 pub const VERIFY_PLAN_TURNS_BETWEEN_REMINDERS: u64 = 10;
 /// `MAX_MEMORY_LINES` (attachments.ts:269).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_MEMORY_LINES: usize = 200;
 /// `MAX_MEMORY_BYTES` (attachments.ts:277).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_MEMORY_BYTES: usize = 4096;
 /// `RELEVANT_MEMORIES_CONFIG.MAX_SESSION_BYTES` (attachments.ts:288).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const RELEVANT_MEMORIES_MAX_SESSION_BYTES: usize = 60 * 1024;
 /// Per-turn cap on surfaced memories: `.slice(0, 5)` (attachments.ts:2232).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const RELEVANT_MEMORIES_MAX_PER_TURN: usize = 5;
 /// `FILTERED_LISTING_MAX` (attachments.ts:2639).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FILTERED_LISTING_MAX: usize = 30;
 /// `MAX_LINES_TO_READ` (`src/tools/FileReadTool/prompt.ts:10`), the line cap for
 /// a truncated re-read (attachments.ts:3151).
@@ -86,6 +91,7 @@ pub const PDF_BYTES_PER_PAGE: u64 = 100 * 1024;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 25_000;
 /// `MAX_OUTPUT_SIZE`-class pre-read gate default, `maxSizeBytes`
 /// (`src/tools/FileReadTool/limits.ts:6` documents 256 KB).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_MAX_SIZE_BYTES: u64 = 256 * 1024;
 /// `FAST_PATH_MAX_SIZE` (`src/utils/readFileInRange.ts:44`).
 pub const FAST_PATH_MAX_SIZE: u64 = 10 * 1024 * 1024;
@@ -165,6 +171,7 @@ fn is_js_word(c: char) -> bool {
 
 /// ECMAScript `\b` between the character before `index` and the one at it,
 /// where word-ness is [`is_js_word`] and out-of-range counts as non-word.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_js_word_boundary(chars: &[char], before: usize, after: usize) -> bool {
     let left = chars.get(before).copied().is_some_and(is_js_word);
     let right = chars.get(after).copied().is_some_and(is_js_word);
@@ -501,6 +508,7 @@ pub fn is_env_truthy(value: Option<&str>) -> bool {
 /// local date, so the port never reads a wall clock inside a pure function.
 /// The `CLAUDE_CODE_OVERRIDE_DATE` branch (common.ts:3-5) is honoured by the
 /// caller passing the override string straight in.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn local_iso_date(year: i32, month: u32, day: u32) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
@@ -1129,6 +1137,7 @@ pub struct MemoryFileInfo {
 /// `createAttachmentMessage` (attachments.ts:3199-3208): the envelope every
 /// attachment travels in. Key order is attachment, type, uuid, timestamp.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AttachmentMessage {
     pub attachment: Attachment,
     pub r#type: &'static str,
@@ -1139,6 +1148,7 @@ pub struct AttachmentMessage {
 /// `createAttachmentMessage` (attachments.ts:3199-3208). `uuid` and `timestamp`
 /// come from the caller-supplied clock/randomness so the getter stays pure and
 /// testable; [`create_attachment_message`] supplies the production pair.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_attachment_message_with(
     attachment: Attachment,
     uuid: impl Into<String>,
@@ -1154,6 +1164,7 @@ pub fn create_attachment_message_with(
 
 /// `createAttachmentMessage` exactly: `randomUUID()` and
 /// `new Date().toISOString()`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_attachment_message(attachment: Attachment) -> AttachmentMessage {
     create_attachment_message_with(attachment, new_uuid(), now_iso8601())
 }
@@ -1632,6 +1643,7 @@ impl FileStateCache {
     }
 
     /// `get size`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -1791,6 +1803,7 @@ pub const READ_SNAPSHOT_TIMESTAMP_UNKNOWN: f64 = -1.0;
 /// mtime we are forced to invent would promote exactly the false hit legacy
 /// avoids, and `get_changed_file_for_path` would then diff stripped bytes
 /// against raw ones.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn file_state_cache_from_read_snapshots<'a, I>(snapshots: I, is_windows: bool) -> FileStateCache
 where
     I: IntoIterator<Item = (&'a Path, &'a str, bool)>,
@@ -2012,6 +2025,7 @@ impl TurnMessage {
     /// Read one transcript record. Missing/odd keys degrade to the same defaults
     /// legacy's optional chaining produces (`message.message?.content`,
     /// `'message' in message`, `Array.isArray`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_value(value: &Value) -> Self {
         let kind = match value.get("type").and_then(Value::as_str) {
             Some("user") => TurnKind::User,
@@ -2371,6 +2385,7 @@ impl PromptTurnHistory {
     }
 
     /// The recorded attachment turns, in turn order, batches flattened.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn recorded(&self) -> impl Iterator<Item = &TurnMessage> {
         self.batches.iter().flatten()
     }
@@ -2768,6 +2783,7 @@ pub fn get_verify_plan_reminder_turn_count(messages: &[TurnMessage]) -> u64 {
 /// session byte total, both read back out of the transcript so compaction resets
 /// them for free.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SurfacedMemories {
     pub paths: HashSet<String>,
     pub total_bytes: usize,
@@ -2777,6 +2793,7 @@ pub struct SurfacedMemories {
 /// UTF-16 code units, not Rust's UTF-8 bytes, because legacy sums
 /// `mem.content.length` and the session throttle is compared against a 60 KB
 /// budget in those units.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn collect_surfaced_memories(messages: &[TurnMessage]) -> SurfacedMemories {
     let mut paths = HashSet::new();
     let mut total_bytes = 0usize;
@@ -2812,6 +2829,7 @@ pub fn collect_surfaced_memories(messages: &[TurnMessage]) -> SurfacedMemories {
 /// Emission order is `succeeded`'s insertion order, and `useIdToName` is a JS Map
 /// iterated in **insertion** order — which, after a backwards scan, means newest
 /// first. Rust's `HashSet` would scramble that, so a `Vec` + index map keeps it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn collect_recent_successful_tools(
     messages: &[TurnMessage],
     last_user_message: Option<&TurnMessage>,
@@ -3331,6 +3349,7 @@ pub fn memory_freshness_text(mtime_ms: f64, now_ms: f64) -> String {
 
 /// `memoryFreshnessNote` (`memoryAge.ts:49-53`): the same text inside a
 /// `<system-reminder>` wrapper plus a newline, empty when the text is empty.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn memory_freshness_note(mtime_ms: f64, now_ms: f64) -> String {
     let text = memory_freshness_text(mtime_ms, now_ms);
     if text.is_empty() {
@@ -3357,6 +3376,7 @@ pub fn memory_header(path: &str, mtime_ms: f64, now_ms: f64) -> String {
 /// interpolates `FILE_READ_TOOL_NAME`. `limit` is the number of lines actually
 /// kept, and only when truncated: the caller threads it into `readFileState` so
 /// `getChangedFiles` skips these entries (`attachments.ts:518-521`, `:2074`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_memory_for_surfacing(
     path: &str,
     mtime_ms: f64,
@@ -3379,6 +3399,7 @@ pub fn read_memory_for_surfacing(
 
 /// The pure half of [`read_memory_for_surfacing`], so the truncation text is
 /// testable without a filesystem.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn surfaced_memory_from_read(
     path: &str,
     mtime_ms: f64,
@@ -3411,6 +3432,7 @@ pub fn surfaced_memory_from_read(
 /// `readMemoriesForSurfacing` (attachments.ts:2277-2319) over an already-ranked
 /// selection. A file that cannot be read is dropped by the `catch { return null }`
 /// at attachments.ts:2313-2315, and the input order survives.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_memories_for_surfacing(selected: &[(String, f64)], now_ms: f64) -> Vec<SurfacedMemory> {
     selected
         .iter()
@@ -3426,6 +3448,7 @@ pub fn read_memories_for_surfacing(selected: &[(String, f64)], now_ms: f64) -> V
 /// during the prefetch made the filter drop everything it had just selected). A
 /// `relevant_memories` attachment whose every memory is a duplicate is removed
 /// whole, not emitted empty.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn filter_duplicate_memory_attachments(
     attachments: Vec<Attachment>,
     read_file_state: &mut FileStateCache,
@@ -3546,6 +3569,7 @@ pub struct FileReadEnv<'a> {
     pub pdf_page_count: &'a dyn Fn(&str) -> Option<u64>,
     /// `pathInAllowedWorkingPath` (`src/utils/permissions/filesystem.ts:683`) —
     /// needed by the nested-memory path.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub path_in_allowed_working_path: &'a dyn Fn(&str) -> bool,
     /// `getFileModificationTimeAsync` (`attachments.ts:2086`, `:3079`). `None`
     /// models the read having thrown.
@@ -3657,6 +3681,7 @@ pub fn try_get_pdf_reference_at(
 /// (attachments.ts:1950, and `compact.ts:40`'s import of the same function).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerateMode {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Compact,
     AtMention,
 }
@@ -3805,6 +3830,7 @@ fn read_truncated_file(
 /// A directory listing produced by the `@dir` branch
 /// (attachments.ts:1912-1940).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DirectoryListing {
     pub names: Vec<String>,
     pub truncated: bool,
@@ -4086,6 +4112,7 @@ pub fn get_changed_files(
 
 /// The two directory lists `getDirectoriesToProcess` returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DirectoriesToProcess {
     /// CWD → target, parent first.
     pub nested_dirs: Vec<String>,
@@ -4112,6 +4139,7 @@ pub struct DirectoriesToProcess {
 ///   `posix` probe case returns **empty** `nestedDirs` (the target's win32 dirname
 ///   never starts with the cwd after `resolve`) while `cwdLevelDirs` still lists
 ///   `/repo` and `/repo/project`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_directories_to_process(
     target_path: &str,
     original_cwd: &str,
@@ -4152,6 +4180,7 @@ pub fn get_directories_to_process(
 /// `path.resolve(p)` — the platform cwd is not consulted by legacy here (its cwd
 /// is a separate global), so an absolute input is returned normalised and a
 /// relative one is left alone rather than being glued to a real directory.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn resolve_against(original_cwd: &str, target: &str, is_windows: bool) -> String {
     let candidate = Path::new(target);
     if candidate.is_absolute() || (is_windows && looks_like_windows_drive(target)) {
@@ -4165,6 +4194,7 @@ fn resolve_against(original_cwd: &str, target: &str, is_windows: bool) -> String
 }
 
 /// `path.dirname` for the shapes this function sees.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn dirname(path: &str, is_windows: bool) -> String {
     let sep = if is_windows { '\\' } else { '/' };
     let text = if is_windows {
@@ -4202,6 +4232,7 @@ pub fn dirname(path: &str, is_windows: bool) -> String {
     head.to_owned()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn trim_trailing_separators(text: &str, sep: char) -> String {
     let mut end = text.len();
     while end > 0 && text[..end].ends_with(sep) {
@@ -4220,6 +4251,7 @@ fn trim_trailing_separators(text: &str, sep: char) -> String {
 }
 
 /// `path.parse(p).root`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_root(path: &str, is_windows: bool) -> String {
     if is_windows {
         if path.starts_with("\\\\") {
@@ -4248,6 +4280,7 @@ fn parse_root(path: &str, is_windows: bool) -> String {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn root_of(path: &str, is_windows: bool) -> String {
     let root = parse_root(path, is_windows);
     if root.is_empty() {
@@ -4263,12 +4296,14 @@ fn root_of(path: &str, is_windows: bool) -> String {
 
 /// `isInstructionsMemoryType` (attachments.ts:1696-1705). Only these four types
 /// feed the `InstructionsLoaded` hook.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_instructions_memory_type(memory_type: &str) -> bool {
     matches!(memory_type, "User" | "Project" | "Local" | "Managed")
 }
 
 /// `loadReason` the hook receives (`attachments.ts:1753-1757`): glob match beats
 /// include beats nested traversal, decided by which provenance fields are set.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn instructions_load_reason(file: &MemoryFileInfo) -> &'static str {
     if file.globs.as_ref().is_some_and(|globs| !globs.is_empty()) {
         "path_glob_match"
@@ -4283,6 +4318,7 @@ pub fn instructions_load_reason(file: &MemoryFileInfo) -> &'static str {
 /// `loadedNestedMemoryPaths`, a non-evicting set, because (per the comment at
 /// attachments.ts:1717-1719) relying on the 100-entry LRU alone re-injects the same
 /// CLAUDE.md every eviction cycle.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct NestedMemoryDedup {
     pub loaded_paths: HashSet<String>,
 }
@@ -4303,6 +4339,7 @@ pub struct NestedMemoryDedup {
 /// every `InstructionsLoaded` hook this emits (`:1764`). It is `None` for the
 /// startup/nested-traversal callers and the changed file's path for the
 /// file-edit callers.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn memory_files_to_attachments(
     memory_files: &[MemoryFileInfo],
     dedup: &mut NestedMemoryDedup,
@@ -4367,6 +4404,7 @@ pub fn memory_files_to_attachments(
 /// returned rather than dispatched so the gate and the `loadReason` selection are
 /// observable in a test.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HookInstructionsLoaded {
     pub file_path: String,
     pub memory_type: String,
@@ -4378,6 +4416,7 @@ pub struct HookInstructionsLoaded {
 
 impl HookInstructionsLoaded {
     /// Attach the `triggerFilePath` the caller knows (`:1764`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_trigger(mut self, trigger: Option<String>) -> Self {
         self.trigger_file_path = trigger;
         self
@@ -4924,6 +4963,7 @@ pub fn get_dynamic_skill_attachments(
 /// turn-0 listing is limited to Anthropic-curated and MCP-provided skills; if even
 /// those exceed [`FILTERED_LISTING_MAX`], MCP is dropped and bundled alone is kept
 /// — the bundled set is the one that must never overflow.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn filter_to_bundled_and_mcp<'a, I>(loaded_from: I) -> Vec<&'a str>
 where
     I: IntoIterator<Item = &'a str>,
@@ -4961,6 +5001,7 @@ impl SkillListingState {
     /// genuinely changes (plugin reload, file watch). **Not** called on compaction:
     /// the comment at `:2607-2609` records that post-compact re-injection costs
     /// ~4K tokens for marginal benefit.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn reset(&mut self) {
         self.sent.clear();
         self.suppress_next = false;
@@ -5339,6 +5380,7 @@ pub fn process_agent_mentions(input: &str, agent_types: &[&str]) -> Vec<Attachme
 /// `agent-x` for the first strip and keeps any later `agent-`. Both
 /// `processAgentMentions` (`:1972`) and `getRelevantMemoryAttachments` (`:2205`)
 /// use the same single-replacement semantics.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn agent_type_from_mention(mention: &str) -> String {
     match mention.find("agent-") {
         Some(index) => {
@@ -5364,6 +5406,7 @@ pub fn agent_type_from_mention(mention: &str) -> String {
 /// stops prefetching entirely once hit — which is why the count is recomputed by
 /// scanning messages rather than kept in a counter, so compaction resets it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PrefetchSkip {
     /// `!isAutoMemoryEnabled()` or the `tengu_moth_copse` GrowthBook gate is off.
     Disabled,
@@ -5379,6 +5422,7 @@ pub enum PrefetchSkip {
 
 /// See [`PrefetchSkip`]. `input` is the last human turn's text (`None` when it has
 /// no text content).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn start_relevant_memory_prefetch_gate(
     input: Option<&str>,
     auto_memory_enabled: bool,
@@ -5407,6 +5451,7 @@ pub fn start_relevant_memory_prefetch_gate(
 /// into the main thread. With no such mention the auto-memory directory is used.
 /// Selection itself (the Sonnet call) and the read are separate: this is the
 /// routing decision only.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn memory_dirs_to_search(
     input: &str,
     agent_defs: &[(String, Option<String>)],
@@ -5436,6 +5481,7 @@ pub fn memory_dirs_to_search(
 /// surfaced this session, cap at [`RELEVANT_MEMORIES_MAX_PER_TURN`], and produce
 /// the single `relevant_memories` attachment — or nothing when every candidate was
 /// already visible.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn select_memories_for_turn(
     selected: &[(String, f64)],
     read_file_state: &FileStateCache,
@@ -5450,6 +5496,7 @@ pub fn select_memories_for_turn(
 }
 
 /// Wrap read memories into the attachment, or nothing if all failed to read.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn relevant_memories_attachment(memories: Vec<SurfacedMemory>) -> Option<Attachment> {
     (!memories.is_empty()).then_some(Attachment::RelevantMemories { memories })
 }
@@ -5461,6 +5508,7 @@ pub fn relevant_memories_attachment(memories: Vec<SurfacedMemory>) -> Option<Att
 /// (`findRelevantMemories`) is injected by the caller as `selected`. Empty
 /// selection or all-filtered input yields `Vec::new()`, matching legacy's
 /// `if (memories.length === 0) return []`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn relevant_memories_turn_attachments(
     selected: &[(String, f64)],
     read_file_state: &mut FileStateCache,
@@ -5481,6 +5529,7 @@ pub fn relevant_memories_turn_attachments(
 /// ceiling first, then the @-mention → agent-memory-dir (or auto-mem fallback)
 /// decision for the input. `Err(PrefetchSkip)` is legacy's `undefined` (no
 /// prefetch); `Ok(dirs)` feeds `findRelevantMemories` per dir.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn relevant_memories_prefetch_dirs(
     input: Option<&str>,
     auto_memory_enabled: bool,
@@ -6148,6 +6197,7 @@ pub const CYBER_RISK_MITIGATION_REMINDER: &str = "\n\n<system-reminder>\nWheneve
 /// `MITIGATION_EXEMPT_MODELS` (`FileReadTool.ts:733`) — the only model whose
 /// canonical name suppresses the reminder (`shouldIncludeFileReadMitigation`,
 /// `:735-738`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FILE_READ_MITIGATION_EXEMPT_MODELS: [&str; 1] = ["claude-opus-4-6"];
 
 /// `BINARY_EXTENSIONS` (`src/constants/files.ts:5-112`) — `FileReadTool`'s
@@ -6557,6 +6607,7 @@ static NEVER_DENIED: fn(&str) -> bool = |_| false;
 /// state. Its output is therefore byte-identical to what it was before the
 /// reminder family was wired: every producer that needs state contributes
 /// nothing without it. New call sites should use the `_with_state` entry point.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn prompt_turn_attachments(
     input: Option<&str>,
     read_file_state: &mut FileStateCache,
@@ -7033,6 +7084,7 @@ pub fn process_skill_listing_state() -> &'static std::sync::Arc<std::sync::Mutex
 /// `resetSentSkillNames()` (`:2610-2613`) against the process-wide state: the
 /// skill set genuinely changed (plugin reload, file watch), so the next turn
 /// re-announces it. Not called on compaction — see [`SkillListingState::reset`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn reset_process_skill_listing_state() {
     let mut guard = process_skill_listing_state()
         .lock()
@@ -8172,8 +8224,10 @@ pub enum PewterLedgerVariant {
 /// `EXPLORE_AGENT.agentType` (`src/tools/AgentTool/built-in/exploreAgent.ts:65`)
 /// and `PLAN_AGENT.agentType` (`planAgent.ts:74`), both `"Explore"`/`"Plan"` —
 /// the strings the full workflow interpolates.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const EXPLORE_AGENT_TYPE: &str = "Explore";
 /// See [`EXPLORE_AGENT_TYPE`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PLAN_AGENT_TYPE: &str = "Plan";
 /// `GLOB_TOOL_NAME` (`src/tools/GlobTool/prompt.ts`) — interpolated by the plan
 /// interview workflow's read-only tool list.
@@ -8334,6 +8388,7 @@ impl PlanModeRenderEnv {
     /// settings document, which is where legacy's disk cache lands
     /// (`cachedGrowthBookFeatures`, the same channel `auto_dream` reads its own
     /// gate from — this build never talks to GrowthBook itself).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_settings(merged: &Value) -> Self {
         Self::from_inputs(merged.get("cachedGrowthBookFeatures"), None, None, None)
     }
@@ -9667,6 +9722,7 @@ pub struct PromptTurnOutcome {
 /// attachment turn is pushed after it, which is where legacy's scan leaves it.
 ///
 /// This is the function the handoff asks `main.rs` to call.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn inject_prompt_attachments(
     conversation: &mut Vec<crate::api::RichMessage>,
     input: Option<&str>,

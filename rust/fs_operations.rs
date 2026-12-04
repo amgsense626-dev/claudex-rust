@@ -1,4 +1,4 @@
-
+﻿
 //! The chunked file readers of `src/utils/fsOperations.ts` (633-770): reads
 //! bounded by bytes instead of lines, so a caller can touch the head or tail of
 //! a file that never fits in memory.
@@ -83,6 +83,7 @@ pub struct ReadFileRangeResult {
 /// `content` decodes with `String::from_utf8_lossy`, which is
 /// `Buffer.toString('utf8')`'s replacement semantics: a multi-byte sequence
 /// split by the edge of the window becomes U+FFFD rather than panicking.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_file_range(
     path: &Path,
     offset: u64,
@@ -284,6 +285,7 @@ fn read_into(file: &mut std::fs::File, buffer: &mut [u8]) -> usize {
 
 /// `FILE_NOT_FOUND_CWD_NOTE` (`src/utils/file.ts:209`). UI renderers check for
 /// this marker to shorten a file-not-found error.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FILE_NOT_FOUND_CWD_NOTE: &str = "Note: your current working directory is";
 
 /// File encodings the editor round-trips (`BufferEncoding` as far as
@@ -296,6 +298,7 @@ pub enum TextEncoding {
 
 /// `LineEndingType` (`src/utils/fileRead.ts:18`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum LineEndingType {
     Crlf,
     Lf,
@@ -306,12 +309,14 @@ pub enum LineEndingType {
 /// The GrowthBook killswitch is a caller argument because this build has no
 /// GrowthBook. `killswitch_on = false` (the 3P default) enables the compact
 /// `N\t` prefix.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_compact_line_prefix_enabled(killswitch_on: bool) -> bool {
     !killswitch_on
 }
 
 /// `stripLineNumberPrefix` (`src/utils/file.ts:328-332`): strips a leading
 /// `\s*<digits>→` or `\s*<digits>\t` prefix; a line without one is unchanged.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn strip_line_number_prefix(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut index = 0;
@@ -338,6 +343,7 @@ pub fn strip_line_number_prefix(line: &str) -> &str {
 /// ECMAScript whitespace for the byte-level prefix scan above. The characters
 /// are all ASCII up to U+FEFF, and `strip_line_number_prefix` only walks ASCII
 /// leading whitespace in practice; the wider set is kept for parity.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_js_whitespace(character: char) -> bool {
     matches!(
         character,
@@ -356,6 +362,7 @@ fn is_js_whitespace(character: char) -> bool {
 ///
 /// `expandPath` is reused from `attachments`, including its `~/` and
 /// drive-letter handling.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_absolute_and_relative_paths(
     path: Option<&str>,
     cwd: &Path,
@@ -375,6 +382,7 @@ pub fn get_absolute_and_relative_paths(
 /// 1. a relative path that does not start with `..`;
 /// 2. `~`-notation for a path under the home directory;
 /// 3. otherwise the ORIGINAL string, not the expanded absolute path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_display_path(file_path: &str, cwd: &Path, home: &Path, is_windows: bool) -> String {
     let (_, relative) = get_absolute_and_relative_paths(Some(file_path), cwd, home, is_windows);
     if let Some(relative) = relative
@@ -393,6 +401,7 @@ pub fn get_display_path(file_path: &str, cwd: &Path, home: &Path, is_windows: bo
 }
 
 /// `pathExists` (`src/utils/file.ts:29-36`): `stat` succeeding is existence.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn path_exists(path: &Path) -> bool {
     std::fs::metadata(path).is_ok()
 }
@@ -402,6 +411,7 @@ pub fn path_exists(path: &Path) -> bool {
 /// stay injectable so the legacy macOS and Linux/unknown fallbacks are testable
 /// without touching the host's desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum DesktopPlatform {
     Macos,
     Windows,
@@ -415,6 +425,7 @@ impl DesktopPlatform {
     /// `/mnt/c` probes fail and the shared home fallback answers. The arm is
     /// preserved as-is rather than "fixed", because the native result is the
     /// same `%USERPROFILE%\Desktop` the fallback produces.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn current() -> Self {
         if cfg!(target_os = "macos") {
             Self::Macos
@@ -443,6 +454,7 @@ impl DesktopPlatform {
 /// `%USERPROFILE%` otherwise. `exists` and `list_dir` are injected because the
 /// legacy probes are the whole test surface and a unit test must never consult
 /// the real desktop.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_desktop_path_with(
     platform: DesktopPlatform,
     home: &Path,
@@ -497,6 +509,7 @@ pub fn get_desktop_path_with(
 /// `USERPROFILE` are read the way `homedir()` and `process.env.USERPROFILE`
 /// are. No directory is created and the returned path need not exist — legacy
 /// returns `homedir()` in that case.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_desktop_path() -> PathBuf {
     let home = crate::config::home_dir().unwrap_or_default();
     let user_profile = std::env::var("USERPROFILE")
@@ -521,12 +534,14 @@ pub fn get_desktop_path() -> PathBuf {
 /// `readFileSafe` (`src/utils/file.ts:43-50`): read as UTF-8, `None` on any
 /// I/O error. `Buffer.toString('utf8')` replaces invalid sequences, so
 /// `from_utf8_lossy` is the matching decode.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_file_safe(path: &Path) -> Option<String> {
     std::fs::read(path)
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn millis_since_epoch(modified: std::io::Result<std::time::SystemTime>) -> Option<i64> {
     let modified = modified.ok()?;
     match modified.duration_since(UNIX_EPOCH) {
@@ -538,11 +553,13 @@ fn millis_since_epoch(modified: std::io::Result<std::time::SystemTime>) -> Optio
 
 /// `getFileModificationTime` (`src/utils/file.ts:57-61`): floor to whole
 /// milliseconds, which is what suppresses sub-millisecond IDE touches.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_file_modification_time(path: &Path) -> Option<i64> {
     millis_since_epoch(std::fs::metadata(path).and_then(|metadata| metadata.modified()))
 }
 
 /// `getFileModificationTimeAsync` (`src/utils/file.ts:70-75`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub async fn get_file_modification_time_async(path: &Path) -> Option<i64> {
     millis_since_epoch(
         tokio::fs::metadata(path)
@@ -554,6 +571,7 @@ pub async fn get_file_modification_time_async(path: &Path) -> Option<i64> {
 /// `detectFileEncoding` (`src/utils/file.ts:100-120`): UTF-16LE only when the
 /// first two bytes are `FF FE`; everything else, including an empty file and a
 /// UTF-8 BOM, is UTF-8. Unreadable files fall back to UTF-8.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_file_encoding(path: &Path) -> TextEncoding {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -569,12 +587,14 @@ pub fn detect_file_encoding(path: &Path) -> TextEncoding {
 }
 
 /// `fileReadCache.ts`'s `maxCacheSize` (`:16`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FILE_READ_CACHE_MAX_ENTRIES: usize = 1000;
 
 /// One cache entry: the decoded LF-normalised text, its detected encoding and
 /// the `mtimeMs` the entry was built from (`CachedFileData`,
 /// `src/utils/fileReadCache.ts:4-8`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct CachedFileData {
     content: String,
     encoding: TextEncoding,
@@ -585,6 +605,7 @@ struct CachedFileData {
 /// `{ content, encoding }` (`fileReadCache.ts:22-67`). `readFileSyncCached`
 /// discards the encoding and returns only `content`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CachedFileRead {
     pub content: String,
     pub encoding: TextEncoding,
@@ -592,6 +613,7 @@ pub struct CachedFileRead {
 
 /// `getStats()` (`fileReadCache.ts:87-92`): entry count and insertion order.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FileReadCacheStats {
     pub size: usize,
     pub entries: Vec<String>,
@@ -615,6 +637,7 @@ pub struct FileReadCacheStats {
 ///   refresh recency, and overwriting a stale entry does not move it either —
 ///   that is JavaScript `Map` insertion order, which `order` reproduces.
 #[derive(Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FileReadCache {
     entries: HashMap<String, CachedFileData>,
     order: VecDeque<String>,
@@ -622,6 +645,7 @@ pub struct FileReadCache {
 }
 
 impl FileReadCache {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::with_max_entries(FILE_READ_CACHE_MAX_ENTRIES)
     }
@@ -710,6 +734,7 @@ impl FileReadCache {
 
 /// `readFileSyncCached(filePath)` (`src/utils/file.ts:349-352`): the cached
 /// read's content, discarding the encoding.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_file_sync_cached(cache: &mut FileReadCache, path: &Path) -> std::io::Result<String> {
     Ok(cache.read_file(path)?.content)
 }
@@ -720,6 +745,7 @@ pub fn read_file_sync_cached(cache: &mut FileReadCache, path: &Path) -> std::io:
 /// line endings are read from a 4096-byte head because the cache normalises
 /// CRLF before callers see the content.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FileReadMetadata {
     pub content: String,
     pub encoding: TextEncoding,
@@ -728,6 +754,7 @@ pub struct FileReadMetadata {
 
 /// The cached read behind [`crate::tools::file_tools`]'s editor round-trip:
 /// `readFileSyncWithMetadata` with [`FileReadCache`]'s stat-backed invalidation.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_file_sync_with_metadata(
     cache: &mut FileReadCache,
     path: &Path,
@@ -748,6 +775,7 @@ pub fn read_file_sync_with_metadata(
 /// `detectEncodingForResolvedPath` distinguishes (`fileRead.ts:20-49`).
 /// Replacement semantics match Node: invalid UTF-8 bytes become U+FFFD and a
 /// trailing odd UTF-16 byte is dropped (`Buffer.toString('utf16le')`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
     match encoding {
         TextEncoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
@@ -763,6 +791,7 @@ fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
 
 /// `detectLineEndingsForString` (`src/utils/fileRead.ts:51-66`): CRLF wins
 /// only when it is the majority ending.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_line_endings_for_string(content: &str) -> LineEndingType {
     let mut crlf = 0usize;
     let mut lf = 0usize;
@@ -786,6 +815,7 @@ pub fn detect_line_endings_for_string(content: &str) -> LineEndingType {
 
 /// `detectLineEndings` (`src/utils/file.ts:122-135`): sample the first 4096
 /// bytes and decode with the file's own encoding.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_line_endings(path: &Path, encoding: TextEncoding) -> LineEndingType {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -811,6 +841,7 @@ pub fn detect_line_endings(path: &Path, encoding: TextEncoding) -> LineEndingTyp
 ///
 /// Normalises existing CRLF first, so a `new_string` that already contains
 /// `\r\n` cannot become `\r\r\n`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn apply_line_endings_for_write(content: &str, endings: LineEndingType) -> String {
     match endings {
         LineEndingType::Lf => content.to_owned(),
@@ -822,6 +853,7 @@ pub fn apply_line_endings_for_write(content: &str, endings: LineEndingType) -> S
 /// endings, then hand the document to
 /// [`write_file_sync_and_flush`] — which is exactly what legacy does at
 /// `file.ts:97`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_text_content(
     path: &Path,
     content: &str,
@@ -986,6 +1018,7 @@ fn legacy_write_error(error: std::io::Error, path: &Path) -> std::io::Error {
 
 /// `isDirEmpty` (`src/utils/file.ts:337-348`): a missing directory is empty;
 /// any other error means "not empty".
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_dir_empty(path: &Path) -> bool {
     match std::fs::read_dir(path) {
         Ok(mut entries) => entries.next().is_none(),
@@ -1025,6 +1058,7 @@ pub fn find_similar_file_from_entries(
 ///
 /// Detects the "dropped repo folder" pattern: a requested absolute path that
 /// does not exist, but whose tail under `cwd.parent()` does exist under `cwd`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn suggest_path_under_cwd(
     requested_path: &Path,
     cwd: &Path,
@@ -1056,6 +1090,7 @@ pub fn suggest_path_under_cwd(
     std::fs::metadata(&corrected).ok().map(|_| corrected)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn canonical_without_verbatim(path: &Path) -> PathBuf {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let text = canonical.to_string_lossy();
@@ -1132,6 +1167,7 @@ fn normalize_path_lexically(path: &str, is_windows: bool) -> String {
 }
 
 /// `pathsEqual` (`src/utils/file.ts:581-583`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn paths_equal(path1: &str, path2: &str, is_windows: bool) -> bool {
     normalize_path_for_comparison(path1, is_windows)
         == normalize_path_for_comparison(path2, is_windows)

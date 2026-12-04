@@ -1,4 +1,4 @@
-//! Port of `src/utils/computerUse/mcpServer.ts`.
+﻿//! Port of `src/utils/computerUse/mcpServer.ts`.
 //!
 //! This is the **reachable entry point for the `computer_use::app_names`
 //! module**: legacy's only importer of `appNames.ts` is this file
@@ -319,6 +319,7 @@ fn platform_name() -> &'static str {
 /// (`shutdown1PEventLogging`/`shutdownDatadog`) live in the `cli.tsx`/`main.rs`
 /// subprocess entry points, which are orchestrator-contended, so this returns
 /// the server for them to `connect`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ComputerUseMcpSubprocessHandoff {
     pub server: ComputerUseMcpServer,
     /// `createComputerUseMcpServerForCli` is the first debug line the subprocess
@@ -333,6 +334,7 @@ impl ComputerUseMcpSubprocessHandoff {
     ///
     /// The production entry: it reads the process-frozen mode and delegates.
     /// Tests build through [`Self::with_coordinate_mode`] instead.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn create(
         host: &dyn ComputerUseMcpHost,
         home_dir: Option<&str>,

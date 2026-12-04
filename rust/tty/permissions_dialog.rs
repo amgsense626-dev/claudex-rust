@@ -1,4 +1,4 @@
-//! The `/permissions` dialog, following doge's
+﻿//! The `/permissions` dialog, following doge's
 //! `src/components/permissions/rules/PermissionRuleList.tsx`.
 //!
 //! It loads the rule list through [`crate::commands::permission_editor_rules`]
@@ -272,6 +272,7 @@ impl PermissionsDialogState {
     ///
     /// Kept public for callers that cache the settings chain, and used by the
     /// tests so they do not depend on the host's real settings.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_rules(project: &Path, rules: Vec<PermissionEditorRule>) -> Self {
         let mut state = Self::from_parts(project, rules, Vec::new());
         state.workspace_dirs = configured_additional_directories(project);

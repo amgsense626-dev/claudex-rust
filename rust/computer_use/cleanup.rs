@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/computerUse/cleanup.ts`.
 //!
 //! Turn-end cleanup for the computer-use MCP surface: auto-unhide the apps
@@ -94,6 +94,7 @@ pub struct CleanupContext {
 }
 
 /// `stopHooks.ts:163` — main-thread-only guard.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_run_cleanup(agent_id: Option<&str>) -> bool {
     agent_id.is_none()
 }

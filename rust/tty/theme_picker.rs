@@ -1,4 +1,4 @@
-//! ThemePicker selection model, ported from `src/components/ThemePicker.tsx`.
+﻿//! ThemePicker selection model, ported from `src/components/ThemePicker.tsx`.
 //!
 //! This is the `/theme` dialog's model **and** its rendered body
 //! (`src/commands/theme/theme.tsx`): the option list, the focused row, the
@@ -191,6 +191,7 @@ pub fn color_module_unavailable_reason(env_value: Option<&str>) -> Option<ColorM
 /// Whether the colour module is available for a live environment read.
 /// Thin wrapper over [`color_module_unavailable_reason`] for callers that
 /// cannot thread the value.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn color_module_available() -> bool {
     color_module_unavailable_reason_from_env().is_none()
 }
@@ -445,6 +446,7 @@ impl ThemePreviewMachine {
     }
 
     /// Whether a preview is staged.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn has_preview(&self) -> bool {
         self.preview.is_some()
     }
@@ -521,6 +523,7 @@ impl PickerInput {
     /// `use-select-navigation` ignores keys with no binding. `alt+…` is never
     /// bound in either block, so it resolves to `None` however the character
     /// arrives.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_key_event(key: &KeyEvent) -> Option<Self> {
         if key.modifiers.contains(KeyModifiers::ALT) {
             return None;
@@ -613,6 +616,7 @@ pub enum PickerOutcome {
 /// caller that owns the settings path set needs to know whether the write
 /// happened, and whether it failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PickerKeyOutcome {
     /// Repaint; nothing to persist.
     Redraw,
@@ -699,6 +703,7 @@ impl ThemePickerState {
 
     /// How many rows are always visible — `visibleOptionCount=
     /// {themeOptions.length}` (`ThemePicker.tsx:212`). No scrolling, ever.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn visible_option_count(&self) -> usize {
         self.options.len()
     }
@@ -951,9 +956,11 @@ pub const DEMO_PATCH_LINES: [&str; 4] = [
 ];
 
 /// The demo file path and first line (`:245-251`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEMO_FILE_PATH: &str = "demo.js";
 
 /// The `oldStart/newStart/oldLines/newLines` quadruple (`:234-237`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEMO_PATCH_RANGE: (usize, usize, usize, usize) = (1, 1, 3, 3);
 
 // ---------------------------------------------------------------------------

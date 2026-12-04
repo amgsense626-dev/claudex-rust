@@ -1,4 +1,4 @@
-
+﻿
 //! Policy limits service — the `src/services/policyLimits/` port.
 //!
 //! Legacy: `index.ts` (663 L) + `types.ts` (27 L). The service fetches
@@ -107,6 +107,7 @@ pub struct PolicyState {
 }
 
 impl PolicyState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -305,6 +306,7 @@ pub fn is_policy_allowed(
 /// over the load state. Legacy's order is eligibility → session cache →
 /// file, and the file hit is written back into the session cache
 /// (`:543-546`) — the write-back is the `&mut` on `state`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_restrictions_from_cache(
     state: &mut PolicyState,
     load_file: &dyn Fn() -> Option<Restrictions>,
@@ -707,11 +709,13 @@ pub fn fetch_and_load(
 /// Legacy `loadPolicyLimits` (`index.ts:556-575`) plus the clear/refresh pair
 /// (`refreshPolicyLimits` `:581-590`, `clearPolicyLimitsCache` `:595-608`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TrackedPolicyLoad {
     pub state: PolicyState,
 }
 
 impl TrackedPolicyLoad {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -763,6 +767,7 @@ impl TrackedPolicyLoad {
 }
 
 /// The remote-session refusal (`src/main.tsx:3410-3414`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remote_session_denial(
     state: &PolicyState,
     essential_traffic_only: bool,

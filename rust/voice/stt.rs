@@ -1,4 +1,4 @@
-
+﻿
 //! Blocking `voice_stream` WebSocket client (`src/services/voiceStreamSTT.ts`).
 //!
 //! Legacy's client is callback-driven on a Node `ws` socket; this one is a
@@ -110,6 +110,7 @@ pub enum ConnectError {
 impl ConnectError {
     /// Legacy marks 4xx upgrades fatal (`voiceStreamSTT.ts:514-521`): the same
     /// token and TLS fingerprint will not start working on retry.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_client_error(&self) -> bool {
         matches!(self, Self::UpgradeRejected { status } if (400..500).contains(status))
     }

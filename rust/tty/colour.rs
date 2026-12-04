@@ -1,4 +1,4 @@
-//! The colour-support decision: does this terminal get SGR at all, and how deep a
+﻿//! The colour-support decision: does this terminal get SGR at all, and how deep a
 //! palette.
 //!
 //! This ports the ladder legacy ACTUALLY ran on, which is NOT the `NO_COLOR`
@@ -80,6 +80,7 @@ use ratatui::style::{Color, Modifier, Style};
 /// chalk's `supports-color` stdout level.
 pub(crate) const LEVEL_NONE: i8 = 0;
 /// Basic 16-colour support. chalk's `levelMapping` calls this `ansi`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) const LEVEL_BASIC: i8 = 1;
 /// 256 colours.
 pub(crate) const LEVEL_256: i8 = 2;

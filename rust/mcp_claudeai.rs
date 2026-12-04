@@ -1,4 +1,4 @@
-//! Claude.ai MCP configs — the `src/services/mcp/claudeai.ts` port (170 L).
+﻿//! Claude.ai MCP configs — the `src/services/mcp/claudeai.ts` port (170 L).
 //!
 //! Legacy answers one question per CLI session: which MCP servers does the
 //! user's claude.ai organization expose? `fetchClaudeAIMcpConfigsIfEligible`
@@ -118,11 +118,13 @@ pub const CLAUDE_AI_MCP_SCOPE: &str = "claudeai";
 /// OAuth token can still reach claude.ai MCPs in print mode.
 pub const CLAUDE_AI_MCP_SERVERS_SCOPE: &str = "user:mcp_servers";
 /// Global-config key for the connector-seen marker (`claudeai.ts:156-158`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLAUDE_AI_MCP_EVER_CONNECTED_KEY: &str = "claudeAiMcpEverConnected";
 /// Analytics event legacy emits for each eligibility verdict
 /// (`claudeai.ts:44`). Kept as a name, not a dispatch: the Rust analytics
 /// service is inert by parity (`rust/analytics.rs` module docs) and legacy's
 /// `logEvent` body is itself gutted in this restore.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLAUDE_AI_MCP_ELIGIBILITY_EVENT: &str = "tengu_claudeai_mcp_eligibility";
 /// Prefix legacy prepends to every display name (`claudeai.ts:100`).
 pub const CLAUDE_AI_SERVER_PREFIX: &str = "claude.ai ";
@@ -167,6 +169,7 @@ pub enum ClaudeAiMcpEligibility {
 impl ClaudeAiMcpEligibility {
     /// The `state` value legacy attaches to `tengu_claudeai_mcp_eligibility`
     /// (`claudeai.ts:45-72`), verbatim.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn analytics_state(self) -> &'static str {
         match self {
             Self::DisabledEnvVar => "disabled_env_var",
@@ -407,6 +410,7 @@ pub fn build_claude_ai_mcp_configs(servers: &[ClaudeAiMcpServer]) -> BTreeMap<St
 ///
 /// Ineligible states never call `fetch` (legacy returns before the axios call),
 /// and a fetch error is the empty map (`claudeai.ts:129-133`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_claude_ai_mcp_configs<T>(
     env_value: Option<&str>,
     tokens: Option<&ClaudeAiOauthTokens>,
@@ -450,6 +454,7 @@ impl ClaudeAiMcpConfigsCache {
 
     /// `None` until the first fetch (or after a clear); the empty map is
     /// `Some({})`, never `None`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn cached(&self) -> Option<&BTreeMap<String, Value>> {
         self.cached.as_ref()
     }
@@ -551,6 +556,7 @@ fn scopes_label(tokens: Option<&ClaudeAiOauthTokens>) -> String {
 /// configs and the MCP needs-auth cache, so freshly-authorized connectors get
 /// re-connected. The auth-cache path is resolved here as
 /// `getMcpAuthCachePath()` does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_claude_ai_mcp_configs_cache(
     cache: &mut ClaudeAiMcpConfigsCache,
     registry: &mut crate::mcp::McpRegistry,
@@ -561,6 +567,7 @@ pub fn clear_claude_ai_mcp_configs_cache(
 
 /// [`clear_claude_ai_mcp_configs_cache`] with the cache path injected; `None`
 /// wipes only the in-memory entries, which keeps tests hermetic.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_claude_ai_mcp_configs_cache_with_path(
     cache: &mut ClaudeAiMcpConfigsCache,
     registry: &mut crate::mcp::McpRegistry,
@@ -574,6 +581,7 @@ pub fn clear_claude_ai_mcp_configs_cache_with_path(
 /// in-memory config document. Missing, non-array and non-string entries are all
 /// "not seen"; legacy's `?? []` covers the missing case and `includes` is
 /// strict equality, so `["1"]` never matches the string `"1"`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_claude_ai_mcp_ever_connected_in_config(config: &Value, name: &str) -> bool {
     config
         .get(CLAUDE_AI_MCP_EVER_CONNECTED_KEY)
@@ -590,6 +598,7 @@ pub fn has_claude_ai_mcp_ever_connected_in_config(config: &Value, name: &str) ->
 /// Legacy's type says `string[]`; this is the only place the restore can meet
 /// a hand-edited document, and replacing is the behaviour that cannot lose the
 /// connector being recorded.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mark_claude_ai_mcp_connected_in_config(config: &mut Value, name: &str) -> bool {
     let Some(object) = config.as_object_mut() else {
         return false;
@@ -610,6 +619,7 @@ pub fn mark_claude_ai_mcp_connected_in_config(config: &mut Value, name: &str) ->
     true
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -620,6 +630,7 @@ fn now_millis() -> u64 {
 /// The global-config ladder (`getGlobalConfig`): the Rust port's faithful
 /// `.claude.json` / `.config.json` / OAuth-suffixed fallback, plus the backup
 /// directory the writer uses.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn global_config_ladder() -> Result<(PathBuf, Value, PathBuf)> {
     let paths = crate::config::SettingsPaths::resolve()?;
     Ok((
@@ -631,6 +642,7 @@ fn global_config_ladder() -> Result<(PathBuf, Value, PathBuf)> {
 
 /// `markClaudeAiMcpConnected` (`claudeai.ts:154-160`) against the live global
 /// config. Returns `true` only when the file was written.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mark_claude_ai_mcp_connected(name: &str) -> Result<bool> {
     let (file, defaults, backup_dir) = global_config_ladder()?;
     mark_claude_ai_mcp_connected_in_file(&file, &defaults, &backup_dir, now_millis(), name)
@@ -638,6 +650,7 @@ pub fn mark_claude_ai_mcp_connected(name: &str) -> Result<bool> {
 
 /// [`mark_claude_ai_mcp_connected`] with every path injected, so a test never
 /// touches the host's real config.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mark_claude_ai_mcp_connected_in_file(
     file: &Path,
     defaults: &Value,
@@ -656,6 +669,7 @@ pub fn mark_claude_ai_mcp_connected_in_file(
 /// `hasClaudeAiMcpEverConnected` (`claudeai.ts:162-164`) against the live
 /// global config. A config that cannot be resolved or read answers `false`,
 /// matching `getGlobalConfig()`'s defaults fallback.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_claude_ai_mcp_ever_connected(name: &str) -> bool {
     let Ok((file, defaults, backup_dir)) = global_config_ladder() else {
         return false;
@@ -664,6 +678,7 @@ pub fn has_claude_ai_mcp_ever_connected(name: &str) -> bool {
 }
 
 /// [`has_claude_ai_mcp_ever_connected`] with every path injected.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_claude_ai_mcp_ever_connected_in_file(
     file: &Path,
     defaults: &Value,
@@ -801,6 +816,7 @@ pub fn live_mcp_proxy_config() -> Result<McpProxyConfig> {
 }
 
 /// The full proxy endpoint for one connector, from the live OAuth config.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn claude_ai_proxy_url(connector_id: &str) -> Result<String> {
     Ok(live_mcp_proxy_config()?.proxy_url(connector_id))
 }
@@ -902,6 +918,7 @@ pub struct ClaudeAiProxyServerConfig {
 impl ClaudeAiProxyServerConfig {
     /// [`McpClaudeAIProxyServerConfigSchema`](Self) over a `mcpServers` value,
     /// the way `parse_server_configs` parses every other transport.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_value(name: &str, value: &Value) -> Result<Self> {
         let mut document = value.clone();
         document
@@ -1016,6 +1033,7 @@ pub fn live_claude_ai_proxy_auth() -> std::result::Result<ClaudeAiProxyAuth, Cla
 /// token that would be sent is DIFFERENT from the one that just failed —
 /// otherwise a connector whose downstream service genuinely wants its own auth
 /// would pay two round trips for every request (`:394-397`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn proxy_retry_token_after_401(
     sent_token: &str,
     refreshed: Option<&str>,
@@ -1031,6 +1049,7 @@ pub fn proxy_retry_token_after_401(
 
 /// [`proxy_retry_token_after_401`] over the port's credential store: the
 /// forced-refresh outcome plus legacy's contention re-read.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn refresh_claude_ai_proxy_token_after_401(
     config_dir: &Path,
     sent_token: &str,

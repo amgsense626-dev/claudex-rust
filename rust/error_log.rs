@@ -1,4 +1,4 @@
-
+﻿
 //! `src/utils/log.ts`'s in-memory error ring and error-log sink contract.
 //!
 //! Legacy keeps the last 100 errors in `inMemoryErrorLog` (`log.ts:63-84`),
@@ -315,6 +315,7 @@ pub(crate) fn redact_json_for_log(value: &Value) -> Value {
 /// Valid JSON gets a structural pass so `messages[].content`, prompts, file
 /// bodies, and image data are all replaced even when they are nested; arbitrary
 /// text still gets the textual scrub.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn redact_api_request_body(request: &str) -> String {
     let scrubbed = redact_for_log(request);
     match serde_json::from_str::<Value>(&scrubbed) {
@@ -354,6 +355,7 @@ pub trait ErrorLogSink: Send + Sync {
     fn log_error(&self, error: &str);
     fn log_mcp_error(&self, server_name: &str, error: &str);
     fn log_mcp_debug(&self, server_name: &str, message: &str);
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn get_errors_path(&self) -> String;
     fn get_mcp_logs_path(&self, server_name: &str) -> String;
 }
@@ -375,6 +377,7 @@ struct ErrorLogState {
     /// [`dropped_event_count`] so an operator can tell "no sink was attached"
     /// from "the sink was attached only after a flood".
     dropped_events: u64,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     last_api_request: Option<String>,
 }
 
@@ -492,6 +495,7 @@ pub fn attach_error_log_sink(sink: Arc<dyn ErrorLogSink>) {
 /// Number of events dropped from the pre-sink queue because it was full. Stays
 /// monotonic for the process lifetime (the queue is only drained, never reset
 /// in production).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn dropped_event_count() -> u64 {
     state()
         .lock()
@@ -733,6 +737,7 @@ pub fn in_memory_errors() -> Vec<ErrorLogEntry> {
 /// refresh token or a provider key, and a later debug dump is a place those
 /// must not reappear verbatim. Non-credential content (model, messages) is
 /// preserved for diagnosis.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn capture_api_request(request: &str) -> Option<String> {
     state()
         .lock()
@@ -741,6 +746,7 @@ pub fn capture_api_request(request: &str) -> Option<String> {
         .replace(redact_api_request_body(request))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn last_api_request() -> Option<String> {
     state()
         .lock()
@@ -753,6 +759,7 @@ pub fn last_api_request() -> Option<String> {
 /// `{event}_started` before the operation and `{event}_completed` with
 /// `duration_ms` after it, or `{event}_failed` at error level when it returns
 /// an error.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn with_diagnostics_timing<T, E>(
     event: &str,
     run: impl FnOnce() -> Result<T, E>,
@@ -763,6 +770,7 @@ pub fn with_diagnostics_timing<T, E>(
 /// [`with_diagnostics_timing`] with legacy's `getData` callback. Its object is
 /// spread after `duration_ms`, so an extra `duration_ms` key would overwrite
 /// the measured one, exactly like the JS spread.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn with_diagnostics_timing_with<T, E>(
     event: &str,
     run: impl FnOnce() -> Result<T, E>,
@@ -842,6 +850,7 @@ pub struct BufferedWriter {
 }
 
 impl BufferedWriter {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(write_fn: impl Fn(&str) -> io::Result<()> + Send + Sync + 'static) -> Self {
         Self::with_options(write_fn, BufferedWriterOptions::default())
     }
@@ -939,8 +948,10 @@ impl BufferedWriter {
 /// entry's identity. `None` means the ring was empty when captured, which
 /// legacy treats like a missing entry (`start = 0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ErrorLogWatermark(Option<u64>);
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn error_log_watermark() -> ErrorLogWatermark {
     let state = state()
         .lock()
@@ -951,6 +962,7 @@ pub fn error_log_watermark() -> ErrorLogWatermark {
 /// `errors[]` slicing (`QueryEngine.ts:1104-1112`): entries logged after the
 /// watermark, or every entry when the watermark's entry has rotated out of the
 /// 100-slot ring (`lastIndexOf` returns -1, and `-1 + 1` is the fallback 0).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn errors_since(watermark: ErrorLogWatermark) -> Vec<String> {
     let state = state()
         .lock()

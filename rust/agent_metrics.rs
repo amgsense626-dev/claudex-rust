@@ -1,4 +1,4 @@
-//! Agent metrics collection and analysis system
+﻿//! Agent metrics collection and analysis system
 //!
 //! Tracks execution metrics, performance indicators, and health signals
 //! for monitoring and diagnostics during and after agent runs.
@@ -70,6 +70,7 @@ impl ToolCallMetrics {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn success_rate(&self) -> f64 {
         if self.call_count == 0 {
             0.0
@@ -288,6 +289,7 @@ impl AgentMetrics {
     }
 
     /// Record recovery attempt
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn record_recovery_attempt(&mut self, success: bool) {
         self.snapshot.recovery_attempts += 1;
 
@@ -470,6 +472,7 @@ impl MetricsCollector {
     }
 
     /// Get all active agents
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn active_agents(&self) -> Vec<String> {
         self.agents.keys().cloned().collect()
     }
@@ -531,6 +534,7 @@ fn unix_millis() -> u64 {
 
 /// Summary of system-wide agent metrics
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AgentSystemSummary {
     pub total_agents: usize,
     pub active_agents: usize,
@@ -543,6 +547,7 @@ pub struct AgentSystemSummary {
 }
 
 impl AgentSystemSummary {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn system_health_score(&self) -> u32 {
         if self.total_agents == 0 {
             return 100;

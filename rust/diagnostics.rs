@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/diagLogs.ts` plus the uncaught-exception handler in
 //! `src/utils/gracefulShutdown.ts:301-309`.
 //!
@@ -27,6 +27,7 @@ use time::OffsetDateTime;
 
 pub const DIAGNOSTICS_FILE_ENV: &str = "CLAUDE_CODE_DIAGNOSTICS_FILE";
 const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_ERROR_STACK_CHARS: usize = 4000;
 
 /// Whether the interactive TUI currently owns the terminal modes this process
@@ -152,6 +153,7 @@ pub fn install_panic_hook() {
 /// Truncation counts `char`s here (the same documented divergence the
 /// module header already takes for `error_message`); the caps are the
 /// legacy 2000/4000.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn unhandled_rejection_data(reason: &Value) -> Value {
     match reason {
         Value::Object(map) => {
@@ -178,6 +180,7 @@ pub fn unhandled_rejection_data(reason: &Value) -> Value {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn log_unhandled_rejection(reason: &Value) {
     log_for_diagnostics_no_pii(
         "error",
@@ -248,6 +251,7 @@ static RUNTIME_DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 static HAS_FORMATTED_OUTPUT: AtomicBool = AtomicBool::new(false);
 
 /// `getHasFormattedOutput`/`setHasFormattedOutput` (`debug.ts:127-133`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_has_formatted_output(value: bool) {
     HAS_FORMATTED_OUTPUT.store(value, Ordering::SeqCst);
     // Legacy reads the global per `logForDebugging` call (`debug.ts:217`);
@@ -284,6 +288,7 @@ pub enum DebugLogLevel {
 }
 
 impl DebugLogLevel {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Verbose => "verbose",
@@ -573,6 +578,7 @@ impl DebugLogConfig {
 
     /// `enableDebugLogging` (`debug.ts:64-69`): returns whether logging was
     /// already active before the call.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn enable_debug_logging(&mut self) -> bool {
         let was_active = self.debug_mode() || self.user_type.as_deref() == Some("ant");
         RUNTIME_DEBUG_ENABLED.store(true, Ordering::SeqCst);
@@ -630,6 +636,7 @@ fn update_latest_symlink(log_path: &std::path::Path) {
 pub struct DebugLogWriter {
     config: DebugLogConfig,
     writer: Option<crate::error_log::BufferedWriter>,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     log_path: Option<PathBuf>,
 }
 
@@ -672,6 +679,7 @@ impl DebugLogWriter {
     /// Production constructor: the real argv and environment, like legacy's
     /// module-level `logForDebugging` reads them. `session_id` is the
     /// `getSessionId()` leg of the default log path (`debug.ts:234`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_process(session_id: &str) -> Self {
         Self::new(DebugLogConfig::from_process(session_id))
     }
@@ -802,6 +810,7 @@ pub fn flush_debug_logs() -> std::io::Result<()> {
 
 /// Tick the buffered path's ~1/sec timer (`bufferedWriter.ts:49-53`): the
 /// caller-driven half of `scheduleFlush`, for the run loop to call.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn flush_debug_logs_if_due() -> std::io::Result<()> {
     process_debug_log().as_ref().map_or(Ok(()), |state| {
         state
@@ -819,6 +828,7 @@ pub fn dispose_debug_logging() -> std::io::Result<()> {
 
 /// Flush and disarm. The reset seam for tests and re-arming; legacy has no
 /// disarm (the process exits), so this is Rust-only surface.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn disarm_debug_logging() -> std::io::Result<()> {
     let flushed = flush_debug_logs();
     *process_debug_log() = None;
@@ -828,6 +838,7 @@ pub fn disarm_debug_logging() -> std::io::Result<()> {
 /// `enableDebugLogging` (`debug.ts:64-69`) for the armed process log: returns
 /// whether logging was already active. Unarmed, it still flips the runtime
 /// flag and answers from the live argv/environment.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn enable_debug_logging() -> bool {
     let mut guard = process_debug_log();
     match guard.as_mut() {

@@ -1,4 +1,4 @@
-
+﻿
 //! `rg` resolution: legacy's chain, ported (`src/utils/ripgrep.ts:31-65`).
 //!
 //! ## Legacy's real order (measured, not inferred)
@@ -326,6 +326,7 @@ pub fn config() -> &'static Config {
 ///
 /// `checkDependencies` (`sandbox-adapter.ts:451-457`) probes `ripgrepCommand()`,
 /// so a vendored binary satisfies it even when nothing named `rg` is on `PATH`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolves_to_something() -> bool {
     let path_var = std::env::var_os("PATH");
     let pathext = std::env::var("PATHEXT").ok();

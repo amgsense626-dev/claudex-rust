@@ -1,4 +1,4 @@
-//! Structured diff rendering for the terminal transcript.
+﻿//! Structured diff rendering for the terminal transcript.
 //!
 //! This is the Rust counterpart of the legacy chain
 //! `getPatchForDisplay`/`getPatchFromContents` (`src/utils/diff.ts:128`, `:81`) →
@@ -56,6 +56,7 @@ pub(crate) const CONTEXT_LINES: usize = 3;
 /// `MAX_LINES_PER_FILE` — `src/utils/gitDiff.ts:38`. Only the `/diff` dialog
 /// path (which *does* shell out to git) uses this; the tool-result path that
 /// this module mirrors has no row cap at all.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) const MAX_LINES_PER_FILE: usize = 400;
 
 /// The notice the dialog appends when it hit that cap —
@@ -153,6 +154,7 @@ pub(crate) fn max_line_number(hunk: &PatchHunk) -> u64 {
 
 /// `computeGutterWidth` — `src/components/StructuredDiff.tsx:46-49`:
 /// `marker (1) + space + right-aligned line number + space`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn gutter_width(hunk: &PatchHunk) -> usize {
     max_line_number(hunk).to_string().len() + 3
 }
@@ -322,6 +324,7 @@ fn render_hunk_rows(hunk: &PatchHunk, options: &DiffRenderOptions) -> Vec<(RowKi
     rows
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn row_prefix(kind: RowKind, style: &DiffStyle) -> &'static str {
     match kind {
         RowKind::Added => style.added,
@@ -526,6 +529,7 @@ fn edit_diff_hunks(name: &str, input: &serde_json::Value) -> Option<Vec<PatchHun
 
 /// [`edit_diff_hunks`] rendered as plain strings. Used by callers that apply their own
 /// style to the whole row; it embeds no SGR whatever the terminal supports.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn edit_diff_rows(
     name: &str,
     input: &serde_json::Value,
@@ -562,6 +566,7 @@ fn string_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> 
 /// [`DIFF_TRUNCATED_NOTICE`]. `src/utils/gitDiff.ts:38` bounds *input* lines
 /// before rendering; capping rendered rows is what a terminal writer actually
 /// needs, and the two coincide for a one-row-per-line renderer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn cap_rows(rows: Vec<String>, max_rows: usize) -> (Vec<String>, bool) {
     if rows.len() <= max_rows {
         return (rows, false);

@@ -1,4 +1,4 @@
-
+﻿
 //! NotebookEdit: replace, insert and delete cells in a `.ipynb` file.
 //!
 //! Ported from `src/tools/NotebookEditTool/NotebookEditTool.ts`. Validation
@@ -852,6 +852,7 @@ pub(crate) fn cells_to_blocks(cells: &[NotebookCellSource]) -> Vec<Value> {
 }
 
 /// Structured output for callers that need the notebook bookkeeping fields.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn outcome_json(
     new_source: &str,
     cell_type: Option<&str>,

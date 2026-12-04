@@ -1,4 +1,4 @@
-//! Memory consolidation ("auto dream") — pure decision core plus the wired
+﻿//! Memory consolidation ("auto dream") — pure decision core plus the wired
 //! turn-end driver.
 //!
 //! Port of `src/services/autoDream/` (`autoDream.ts` 324 physical lines,
@@ -159,6 +159,7 @@ pub fn gate_open(g: &GateInputs) -> bool {
 
 /// Which gate stopped a turn. The variants are in evaluation order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum GateStop {
     /// `autoDream.ts:128` — `!force && !isGateOpen()`. Silent in legacy: it
     /// returns before the first `logForDebugging`, which is why a disabled
@@ -218,6 +219,7 @@ pub struct ScanState {
 /// the ant-build-only test override the file describes at `:102-104`). It is
 /// kept as a parameter so the force branch's distinct lock behaviour stays
 /// pinned, but no external build can reach `force == true`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn evaluate_gates(
     now_ms: i64,
     last_consolidated_at_ms: i64,
@@ -471,6 +473,7 @@ pub fn rollback_consolidation_lock(memory_dir: &Path, prior_mtime: i64) {
 
 /// `consolidationLock.ts:130-140` — the optimistic stamp used by a manual
 /// `/dream`: best-effort write of the PID body (which moves the mtime to now).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn record_consolidation(memory_dir: &Path, holder_pid: i64) {
     fs::create_dir_all(memory_dir).ok();
     fs::write(memory_dir.join(LOCK_FILE_NAME), holder_pid.to_string()).ok();

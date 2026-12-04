@@ -1,4 +1,4 @@
-//! Compatibility with Doge's global metadata and secure provider store.
+﻿//! Compatibility with Doge's global metadata and secure provider store.
 //! Selection writes change IDs only; provider credentials never enter public DTOs.
 
 use std::{fs, path::Path};
@@ -259,6 +259,7 @@ pub(super) fn read_all(root: &Path) -> anyhow::Result<Providers> {
     ))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(super) fn read_current(root: &Path) -> anyhow::Result<Option<Provider>> {
     Ok(read_all(root)?.current().cloned())
 }

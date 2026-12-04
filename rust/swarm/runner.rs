@@ -1,4 +1,4 @@
-
+﻿
 //! In-process teammate runtime and task state: the *registration and lifecycle*
 //! half of `src/utils/swarm/spawnInProcess.ts` (294), plus the mailbox/format
 //! helpers of `src/utils/swarm/inProcessRunner.ts` (1,441).
@@ -87,6 +87,7 @@ pub struct RunnerIdentity {
 
 impl RunnerIdentity {
     /// The `TeammateContext` shape the mailbox and permission paths take.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_context(&self) -> TeammateContext {
         TeammateContext {
             agent_id: self.agent_id.clone(),
@@ -102,6 +103,7 @@ impl RunnerIdentity {
 /// `systemPromptMode?: 'default' | 'replace' | 'append'`
 /// (`inProcessRunner.ts:491`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SystemPromptMode {
     /// Compose the base prompt + the teammate addendum (+ the agent's own prompt).
     #[default]
@@ -113,6 +115,7 @@ pub enum SystemPromptMode {
 }
 
 impl SystemPromptMode {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn parse(value: Option<&str>) -> Self {
         match value.unwrap_or("default") {
             "replace" => Self::Replace,
@@ -129,6 +132,7 @@ impl SystemPromptMode {
 /// `agentDefinition?.model`) plus [`RunnerConfig::agent_prompt`]/[`RunnerConfig::agent_memory`]
 /// for `:941-962`. The rest of a definition belongs to the agents lane.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RunnerConfig {
     pub identity: RunnerIdentity,
     /// `taskId` — the key in the task registry.
@@ -167,6 +171,7 @@ pub struct RunnerConfig {
 /// accumulated transcript, so it is the JSON form of each message this tree can
 /// already represent.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RunnerResult {
     pub success: bool,
     pub error: Option<String>,
@@ -179,6 +184,7 @@ pub struct RunnerResult {
 
 /// `PERMISSION_POLL_INTERVAL_MS` (`inProcessRunner.ts:114`) and the loop's own
 /// `POLL_INTERVAL_MS` (`:697`) — the only cadence the prompt loop has.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TURN_POLL_INTERVAL_MS: u64 = 500;
 
 /// `runAgent()` (`src/tools/AgentTool/runAgent.ts`) as the prompt loop consumes
@@ -188,12 +194,14 @@ pub const TURN_POLL_INTERVAL_MS: u64 = 500;
 /// The real tool loop lives in `subagent_runner.rs`; injecting it keeps the
 /// message pump, the two abort scopes and the terminal bookkeeping testable
 /// without a model.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait TurnExecutor {
     fn run_turn(&mut self, request: &TurnRequest<'_>) -> Result<Vec<Json>, String>;
 }
 
 /// The per-turn arguments of `runAgent({...})` (`inProcessRunner.ts:1175-1203`)
 /// the loop owns.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TurnRequest<'a> {
     pub identity: &'a RunnerIdentity,
     /// `currentPrompt` — the XML-wrapped teammate message, or a raw user prompt.
@@ -220,6 +228,7 @@ pub struct TurnRequest<'a> {
 /// The two knobs legacy hard-codes: the 500 ms poll and
 /// `tryClaimNextTask(taskListId, agentName)` (`:624-657`, `:854-861`). Both are
 /// injected so a test runs the pump without sleeping and observes the claims.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TurnLoopOptions {
     pub poll_interval: Duration,
     pub claim_next_task: Option<Box<dyn FnMut(&str, &str) -> Option<String> + Send>>,
@@ -260,6 +269,7 @@ impl PartialEq for AbortHandle {
 impl Eq for AbortHandle {}
 
 impl AbortHandle {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -281,10 +291,12 @@ impl AbortHandle {
 /// kill path drains.
 #[derive(Clone, Default)]
 struct IdleCallbacks {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     items: Arc<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl IdleCallbacks {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn push(&self, callback: Arc<dyn Fn() + Send + Sync>) {
         if let Ok(mut guard) = self.items.lock() {
             guard.push(callback);
@@ -311,10 +323,12 @@ impl IdleCallbacks {
 
 /// `TASK_ID_ALPHABET` (`Task.ts:96`) — digits + lowercase, so ids survive
 /// case-insensitive comparison.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const TASK_ID_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// `TASK_ID_PREFIXES` (`Task.ts:79-87`) with `getTaskIdPrefix`'s `?? 'x'`
 /// fallback (`:90-92`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn task_id_prefix(task_type: &str) -> &'static str {
     match task_type {
         "local_bash" => "b",
@@ -330,6 +344,7 @@ pub fn task_id_prefix(task_type: &str) -> &'static str {
 
 /// `generateTaskId(type)` (`Task.ts:98-106`): prefix + 8 characters taken from
 /// 8 random bytes modulo the alphabet length.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn generate_task_id(task_type: &str, bytes: &[u8; 8]) -> String {
     let mut id = String::with_capacity(9);
     id.push_str(task_id_prefix(task_type));
@@ -341,6 +356,7 @@ pub fn generate_task_id(task_type: &str, bytes: &[u8; 8]) -> String {
 
 /// The `randomBytes(8)` of `Task.ts:100`. Falls back to a clock-derived value if
 /// the OS RNG is unavailable — an id collision is not worth aborting a spawn.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn random_task_bytes() -> [u8; 8] {
     let mut bytes = [0u8; 8];
     if getrandom::fill(&mut bytes).is_err() {
@@ -358,12 +374,14 @@ pub enum TaskStatus {
     #[default]
     Pending,
     Running,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Completed,
     Failed,
     Killed,
 }
 
 impl TaskStatus {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
@@ -391,6 +409,7 @@ impl TaskStatus {
 pub struct TeammateRuntime {
     // TaskStateBase
     pub task_id: String,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub task_type: &'static str,
     pub status: TaskStatus,
     pub description: String,
@@ -469,6 +488,7 @@ impl PartialEq for TeammateRuntime {
 impl TeammateRuntime {
     /// `createTeammateContext` (`teammateContext.ts`) as the plain record the
     /// runner installs around a turn.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn context(&self) -> TeammateContext {
         RunnerIdentity {
             ..self.identity.clone()
@@ -510,6 +530,7 @@ fn task_registry() -> &'static Mutex<BTreeMap<String, TeammateRuntime>> {
 }
 
 /// `registerTask` (`src/utils/task/framework.ts`): insert under `task.id`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn register_task(runtime: TeammateRuntime) {
     if let Ok(mut tasks) = task_registry().lock() {
         tasks.insert(runtime.task_id.clone(), runtime);
@@ -517,6 +538,7 @@ pub fn register_task(runtime: TeammateRuntime) {
 }
 
 /// `getTask(taskId)`; `None` for an unknown id.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_task(task_id: &str) -> Option<TeammateRuntime> {
     task_registry()
         .lock()
@@ -542,6 +564,7 @@ pub fn list_teammate_tasks() -> Vec<TeammateRuntime> {
 /// * otherwise the record is replaced.
 ///
 /// Returns whether the updater ran, which is what the guards in the runner need.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn update_task_state<F>(task_id: &str, updater: F) -> bool
 where
     F: FnOnce(&mut TeammateRuntime) -> bool,
@@ -566,6 +589,7 @@ where
 /// `identity.agentName` matches. Agent names are unique per team, so the first
 /// match is the only match; ids are visited in `BTreeMap` order rather than
 /// legacy's insertion order, the one difference the registry's shape forces.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_in_process_teammate_task_id(agent_name: &str) -> Option<String> {
     list_teammate_tasks()
         .into_iter()
@@ -581,6 +605,7 @@ pub fn find_in_process_teammate_task_id(agent_name: &str) -> Option<String> {
 /// the record and reports `true`; the `false` return is reserved for a task id
 /// the registry does not hold (or holds under another type), matching
 /// `updateTaskState`'s guard (`:526`–`:528`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_awaiting_plan_approval(task_id: &str, awaiting: bool) -> bool {
     update_task_state(task_id, |task| {
         task.awaiting_plan_approval = awaiting;
@@ -591,12 +616,14 @@ pub fn set_awaiting_plan_approval(task_id: &str, awaiting: bool) -> bool {
 /// `handlePlanApprovalResponse` (`src/utils/inProcessTeammateHelpers.ts:77`–`:83`):
 /// a response always clears the flag. The response payload itself is unused
 /// there (`_response`) and is not threaded here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn handle_plan_approval_response(task_id: &str) -> bool {
     set_awaiting_plan_approval(task_id, false)
 }
 
 /// `evictTerminalTask` (`src/utils/task/framework.ts`): drop the record so the
 /// pill stops showing it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn evict_terminal_task(task_id: &str) -> bool {
     task_registry()
         .lock()
@@ -605,6 +632,7 @@ pub fn evict_terminal_task(task_id: &str) -> bool {
 }
 
 /// Everything the registry holds, for a lane that needs to reset between cases.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_task_registry() {
     if let Ok(mut tasks) = task_registry().lock() {
         tasks.clear();
@@ -638,6 +666,7 @@ pub(crate) fn registry_guard() -> std::sync::MutexGuard<'static, ()> {
 
 /// `appendCappedMessage` (`types.ts:93-101`): always a new vec; at the cap, keep
 /// the last `CAP-1` and append.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn append_capped_message(messages: &[Json], message: Json) -> Vec<Json> {
     let cap = super::state::TEAMMATE_MESSAGES_UI_CAP;
     if messages.is_empty() {
@@ -660,6 +689,7 @@ pub fn append_capped_message(messages: &[Json], message: Json) -> Vec<Json> {
 /// `InProcessSpawnConfig` (`spawnInProcess.ts:59-72`), minus `name`/`teamName`
 /// which the caller already has as the resolved `agentId`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct InProcessSpawnConfig {
     pub name: String,
     pub team_name: String,
@@ -682,6 +712,7 @@ pub struct InProcessSpawnConfig {
 ///
 /// `parent_session_id` is legacy's `getSessionId()` (`:125`); `tool_use_id` is
 /// `context.toolUseId` (`:52-54`, `:162`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn spawn_in_process_teammate(
     config: &InProcessSpawnConfig,
     parent_session_id: &str,
@@ -822,6 +853,7 @@ impl TeammateRuntime {
     /// `toolUseId` is not passed: legacy reads `context.toolUseId`
     /// (`:485`, `:699`) and this lane's [`super::spawn::SpawnContext`] does not
     /// carry it yet. The caller that wires the tool use can set the field.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn register_out_of_process(
         teammate_id: &str,
         sanitized_name: &str,
@@ -937,12 +969,14 @@ impl TeammateRuntime {
 /// teammate state stores: the path string under the swarm home, so the shape is
 /// assertable without touching the disk. `framework.rs` in the session lane owns
 /// the real writer; this lane only records the field.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn task_output_path(task_id: &str) -> String {
     let dir = super::state::task_output_dir_override().unwrap_or_else(|| "tasks".to_owned());
     format!("{dir}/{task_id}.output")
 }
 
 /// `lodash sample()` over an injected slice and RNG bytes (`:171-172`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn sample(items: &[String], random: Option<&[u8]>, offset: usize) -> Option<String> {
     if items.is_empty() {
         return None;
@@ -961,6 +995,7 @@ fn sample(items: &[String], random: Option<&[u8]>, offset: usize) -> Option<Stri
 /// unregisters cleanup, drains idle callbacks, drops the `teamContext.teammates`
 /// entry, stamps the terminal state, removes the member from the team file, and
 /// reports the SDK bookend + eviction the source schedules.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn kill_in_process_teammate(
     task_id: &str,
     store: Option<&SwarmStore>,
@@ -1035,6 +1070,7 @@ pub fn kill_in_process_teammate(
 impl TeammateRuntime {
     /// Field-level access to the cleanup unregister for the paths in this file
     /// that call it through the task record.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn unregister_cleanup_inner(&self) {
         self.unregister_cleanup()
     }
@@ -1046,6 +1082,7 @@ impl TeammateRuntime {
 /// the bookend without a deferred eviction (`spawnInProcess.ts:316-319` is the
 /// only site that schedules one).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SdkTaskTerminated {
     pub task_id: String,
     pub status: String,
@@ -1063,6 +1100,7 @@ pub struct SdkTaskTerminated {
 /// `type, from, timestamp, idleReason, summary, completedTaskId,
 /// completedStatus, failureReason`; an `undefined` field is dropped by
 /// `JSON.stringify`, which is what [`Object::set_some`] models.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_idle_notification(
     agent_id: &str,
     idle_reason: Option<&str>,
@@ -1089,6 +1127,7 @@ pub fn create_idle_notification(
 /// legacy's *literal key order* (`teammateMailbox.ts`'s object-literal shape).
 /// Leaving the clock to the wall clock here would make that assertion
 /// order-sensitive by one millisecond.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_idle_notification_at(
     clock: &Clock,
     agent_id: &str,
@@ -1113,6 +1152,7 @@ pub fn create_idle_notification_at(
 /// `sendMessageToLeader(from, text, color, teamName)`
 /// (`inProcessRunner.ts:547-563`): a plain [`MailboxEntry`] to `team-lead`'s
 /// inbox. `read` is added by the store, matching legacy's `{...message, read:false}`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn send_message_to_leader(
     store: &SwarmStore,
     from: &str,
@@ -1125,6 +1165,7 @@ pub fn send_message_to_leader(
 
 /// The clock-injected form: the entry's `timestamp` is the only field that is
 /// not a function of the arguments.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn send_message_to_leader_at(
     clock: &Clock,
     store: &SwarmStore,
@@ -1150,6 +1191,7 @@ pub fn send_message_to_leader_at(
 /// (`inProcessRunner.ts:569-589`). The payload is `jsonStringify(notification)`
 /// — compact, not pretty — and the sender is `agentName`, not `agentId`
 /// (`:567`'s comment: consistency with process-based teammates).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn send_idle_notification(
     store: &SwarmStore,
     agent_name: &str,
@@ -1178,6 +1220,7 @@ pub fn send_idle_notification(
 /// The clock-injected form, so a test can pin both the payload `timestamp` and
 /// the enclosing mailbox entry `timestamp` from one instant.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn send_idle_notification_at(
     clock: &Clock,
     store: &SwarmStore,
@@ -1213,6 +1256,7 @@ pub fn send_idle_notification_at(
 /// (`inProcessRunner.ts:457-466`). Attribute order and the two newlines are
 /// model-facing text, so they are byte-exact; `teammateMailbox.ts:386` builds the
 /// same tag for the mailbox-read path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_as_teammate_message(
     from: &str,
     content: &str,
@@ -1234,11 +1278,13 @@ pub fn format_as_teammate_message(
 
 /// `isShutdownRequest(text)` (`teammateMailbox.ts:868-880`): unvalidated, so any
 /// object with the matching `type` passes and the caller reads `from`/`requestId`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_shutdown_request(text: &str) -> Option<Json> {
     parse_typed_message(text, "shutdown_request")
 }
 
 /// `waitForNextPromptOrShutdown`'s return (`inProcessRunner.ts:662-677`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum WaitOutcome {
     ShutdownRequest {
         from: String,
@@ -1264,6 +1310,7 @@ enum WaitOutcome {
 /// `emit` is `emitTaskTerminatedSdk` (`src/utils/sdkEventQueue.ts`), invoked
 /// once with the terminal `completed`/`failed` status exactly as the source's
 /// two `catch`/success tails do.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_in_process_teammate(
     store: &SwarmStore,
     config: &RunnerConfig,
@@ -1482,6 +1529,7 @@ pub fn run_in_process_teammate(
 /// `startInProcessTeammate` (`inProcessRunner.ts:1544-1552`): fire-and-forget
 /// execution. The returned handle is the thread's `RunnerResult`, which legacy
 /// only logs.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn start_in_process_teammate(
     store: SwarmStore,
     config: RunnerConfig,
@@ -1502,6 +1550,7 @@ pub fn start_in_process_teammate(
 
 /// The `catch` tail (`inProcessRunner.ts:1465-1533`): failed status, SDK
 /// bookend and the failure idle notification.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn fail_in_process_teammate(
     store: &SwarmStore,
     config: &RunnerConfig,
@@ -1568,6 +1617,7 @@ fn fail_in_process_teammate(
 /// then unread shutdown requests are prioritised over regular messages, then
 /// team-lead messages over peer messages, then FIFO, then the team task list.
 /// Every consumed mailbox entry is marked read.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn wait_for_next_prompt(
     store: &SwarmStore,
     identity: &RunnerIdentity,
@@ -1667,6 +1717,7 @@ fn wait_for_next_prompt(
 
 /// `updateProgressFromMessage`'s in-progress half (`inProcessRunner.ts:1235-1262`):
 /// assistant `tool_use` ids are added, user `tool_result` ids removed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn next_in_progress_tool_use_ids(current: &[String], message: &Json) -> Vec<String> {
     let mut ids = current.to_vec();
     let blocks = message
@@ -1707,6 +1758,7 @@ fn next_in_progress_tool_use_ids(current: &[String], message: &Json) -> Vec<Stri
 /// `getLastPeerDmSummary` (`teammateMailbox.ts:1149-1183`): the last
 /// `SendMessage` to a peer before the newest string user prompt, rendered
 /// `[to <name>] <summary>`; the summary falls back to the first 80 UTF-16 units.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn get_last_peer_dm_summary(messages: &[Json]) -> Option<String> {
     for message in messages.iter().rev() {
         let message_type = message.get("type").and_then(Json::as_str);
@@ -1754,6 +1806,7 @@ fn get_last_peer_dm_summary(messages: &[Json]) -> Option<String> {
 /// `... prompt.length > 50 ? '...' : ''` guard after it compares the same unit
 /// count. A Rust `chars().take(50)` would disagree for any astral character, so
 /// both halves go through this pair.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn truncate_js(value: &str, limit: usize) -> String {
     let units: Vec<u16> = value.encode_utf16().collect();
     if units.len() <= limit {
@@ -1762,6 +1815,7 @@ fn truncate_js(value: &str, limit: usize) -> String {
     String::from_utf16_lossy(&units[..limit])
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn chars_utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
 }
@@ -1770,11 +1824,13 @@ fn chars_utf16_len(value: &str) -> usize {
 /// scoped identity. Dropping the guard restores the previous value, so a nested
 /// teammate (a subagent inside a teammate) behaves like legacy's frame stack.
 #[must_use = "the guard restores the previous teammate context when dropped"]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeammateContextGuard {
     previous: Option<TeammateContext>,
 }
 
 impl TeammateContextGuard {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn enter(context: TeammateContext) -> Self {
         let previous = super::teammate::get_in_process_teammate_context();
         super::teammate::set_in_process_teammate_context(Some(context));
@@ -1791,6 +1847,7 @@ impl Drop for TeammateContextGuard {
 /// `setDynamicTeamContext`'s counterpart for the leader-side path
 /// (`teammate.ts:56-67`), which `spawnMultiAgent` never touches but the runner's
 /// badge/identity readers fall back to.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn current_dynamic_context() -> Option<DynamicTeamContext> {
     super::teammate::get_dynamic_team_context()
 }

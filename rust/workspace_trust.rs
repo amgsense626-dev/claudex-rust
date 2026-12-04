@@ -1,4 +1,4 @@
-
+﻿
 //! Workspace-trust enforcement seam: **is this workspace trusted, and may this
 //! trust-sensitive action run?**
 //!
@@ -88,6 +88,7 @@ impl WorkspaceTrust {
     /// expression, not evidence of trust. Folding it into `Trusted` here would
     /// silently grant the `otelHeadersHelper` gate, which has no headless
     /// escape.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_outcome(outcome: &TrustOutcome) -> Self {
         match outcome {
             TrustOutcome::Trusted => Self::Trusted,
@@ -119,6 +120,7 @@ impl WorkspaceTrust {
 
 /// What one gate needs before it may run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TrustRequirement {
     /// Not trust-sensitive at this source — legacy applies no check at all.
     None,
@@ -138,6 +140,7 @@ pub enum TrustRequirement {
 /// fileSuggestion, apiKeyHelper, awsAuthRefresh/awsCredentialExport,
 /// gcpAuthRefresh, otelHeadersHelper).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TrustSensitiveAction {
     /// `_executeApiKeyHelper` — `src/utils/auth.ts:550-560`.
     ApiKeyHelper,
@@ -168,6 +171,7 @@ pub enum TrustSensitiveAction {
 
 impl TrustSensitiveAction {
     /// The gate legacy applies to this action *when it is project-scoped*.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn requirement(self) -> TrustRequirement {
         match self {
             // No headless escape (`src/utils/auth.ts:1793-1799`).
@@ -229,6 +233,7 @@ impl TrustSensitiveAction {
 /// say which of the two cases it hit — a silent boolean would report "untrusted"
 /// for a directory nobody ever asked about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TrustDenyReason {
     /// `checkHasTrustDialogAccepted()` said false for a resolved workspace.
     WorkspaceUntrusted,
@@ -238,12 +243,14 @@ pub enum TrustDenyReason {
 
 /// The seam's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TrustDecision {
     Allow,
     Deny(TrustDenyReason),
 }
 
 impl TrustDecision {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn is_allowed(self) -> bool {
         matches!(self, Self::Allow)
     }
@@ -259,12 +266,14 @@ impl TrustDecision {
 /// controls, and the only ones legacy trust-gates
 /// (`src/utils/auth.ts:370-382`, `:401-406`, `:426-431`,
 /// `src/services/mcp/headersHelper.ts:44`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const fn is_project_scoped(source: SettingSource) -> bool {
     matches!(source, SettingSource::Project | SettingSource::Local)
 }
 
 /// The requirement for one action at one setting source: a user-scope or
 /// managed value is never gated, whatever the action.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const fn requirement_for(
     action: TrustSensitiveAction,
     source: SettingSource,
@@ -278,6 +287,7 @@ pub const fn requirement_for(
 
 /// Evaluate a requirement against the trust state and the session's
 /// interactivity. Total — every combination has an answer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn may_run(
     requirement: TrustRequirement,
     trust: WorkspaceTrust,
@@ -306,6 +316,7 @@ pub fn may_run(
 }
 
 /// The one call a consumer needs: action + source + trust + interactivity.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn may_run_trust_sensitive(
     action: TrustSensitiveAction,
     source: SettingSource,
@@ -323,6 +334,7 @@ pub fn may_run_trust_sensitive(
 /// must use [`TrustRequirement::WorkspaceTrustStrict`] instead — see
 /// [`may_run`] and `crate::auth::api_key_helper_gate::prefetch_may_run`, which
 /// is the rule the port's single credential site already applies.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn api_key_helper_may_run(
     source: SettingSource,
     trust: WorkspaceTrust,
@@ -336,6 +348,7 @@ pub fn api_key_helper_may_run(
     )
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const fn deny_reason(trust: WorkspaceTrust) -> TrustDenyReason {
     match trust {
         WorkspaceTrust::Untrusted => TrustDenyReason::WorkspaceUntrusted,

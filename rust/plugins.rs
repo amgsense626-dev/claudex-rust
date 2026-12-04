@@ -1,4 +1,4 @@
-
+﻿
 //! Plugin discovery, marketplace resolution, installation state and activation.
 //!
 //! Three layers, mirroring the legacy TypeScript modules:
@@ -2290,6 +2290,7 @@ pub fn get_versioned_cache_path(plugins_dir: &Path, plugin_id: &str, version: &s
 /// `getVersionedZipCachePath` (`pluginLoader.ts:183-188`): the same path with
 /// `.zip` appended — the reason an unsuppressed directory sweep would destroy
 /// the cache (`cacheUtils.ts:75-80`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_versioned_zip_cache_path(plugins_dir: &Path, plugin_id: &str, version: &str) -> PathBuf {
     let mut path = get_versioned_cache_path(plugins_dir, plugin_id, version).into_os_string();
     path.push(".zip");
@@ -2457,6 +2458,7 @@ pub fn discover(directories: &[PathBuf]) -> DiscoveryReport {
 /// knows the marketplace, `load()` only knows the manifest.
 ///
 /// Rewrites nothing but the id, which is why it takes `&mut self`-free shape.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn with_plugin_id(mut descriptor: PluginDescriptor, plugin_id: &str) -> PluginDescriptor {
     descriptor.plugin_id = Some(plugin_id.to_owned());
     descriptor
@@ -2743,6 +2745,7 @@ pub fn load_plugin_mcp_servers_with_diagnostics(
 
 /// Stdio-only view of a plugin's MCP servers, retained for callers that have
 /// not yet moved to [`load_plugin_mcp_servers`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn load_stdio_mcp_configs(
     descriptor: &PluginDescriptor,
 ) -> Result<Vec<crate::mcp::McpServerConfig>> {
@@ -5323,6 +5326,7 @@ pub fn lsp_server_configs_for_advertising(
 
 /// Boolean view of [`lsp_server_configs_for_advertising`] for a caller that only
 /// gates and does not need the pool.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn lsp_server_configs_present(
     directories: &[PathBuf],
     config_root: &Path,
@@ -7751,6 +7755,7 @@ impl InstalledPlugins {
     }
 
     /// The installation matching a scope, if any.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn installation(&self, id: &str, scope: PluginScope) -> Option<&PluginInstallationEntry> {
         self.plugins
             .get(id)?
@@ -7874,6 +7879,7 @@ pub fn installed_plugin_ids(config_root: &Path) -> Vec<String> {
 /// disk. Legacy distinguishes the two cases (`plugin-cache-miss` is reported
 /// with the recorded path, `pluginLoader.ts:2130-2138`), so callers that must
 /// check containment before touching the filesystem need the raw value.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn recorded_content_path(config_root: &Path, plugin_id: &str) -> Option<PathBuf> {
     resolve_installed_content_path(&load_installed_plugins(config_root).ok()?, plugin_id)
 }
@@ -8042,6 +8048,7 @@ impl PublishedPluginCache {
 
     /// Undo publication while retaining the previous tree. Used when recording
     /// the installation fails after the content has already been swapped in.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub(crate) fn rollback(mut self) -> Result<()> {
         remove_tree(&self.destination)?;
         if let Some(previous) = self.previous.take() {
@@ -8134,6 +8141,7 @@ pub(crate) fn publish_staged_plugin_cache(
 /// `installPath` values to decide what the sweep must not delete), so every
 /// writer of version-cache content has to go through here or the sweep will
 /// reap a live plugin.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn record_installation(
     config_root: &Path,
     plugin_id: &str,
@@ -8152,6 +8160,7 @@ pub fn record_installation(
 /// (`cacheUtils.ts:133-147`) and what the loader reads back
 /// (`pluginLoader.ts:2051-2059`). Timestamps are the legacy ISO-8601 strings
 /// (`getCurrentTimestamp`, `pluginInstallationHelpers.ts:73-75`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn record_user_installation(
     config_root: &Path,
     plugin_id: &str,
@@ -8168,6 +8177,7 @@ pub fn record_user_installation(
 /// `registerPluginInstallation`, fed by `getGitCommitSha`/the cached
 /// `gitCommitSha`). The fetcher captures it before the scratch clone is
 /// removed, so the install path can record it here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn record_user_installation_with_sha(
     config_root: &Path,
     plugin_id: &str,
@@ -8256,6 +8266,7 @@ pub fn update_installation_path(
 }
 
 /// Drop every installation record for a plugin id, persisting the state file.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn forget_installation(config_root: &Path, plugin_id: &str) -> Result<usize> {
     parse_plugin_identifier(plugin_id)?;
     let mut installed = load_installed_plugins(config_root)?;
@@ -8699,6 +8710,7 @@ pub fn strip_git_directory(staged: &Path) -> Result<()> {
 /// scope (`pluginOperations.ts:90-98`), and zip-cache mode
 /// (`CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE`) is refused because this CLI cannot
 /// reproduce it — see [`ensure_zip_cache_mode_supported`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn install_plugin(
     config_root: &Path,
     plugin_id: &str,
@@ -8768,6 +8780,7 @@ pub fn install_plugin(
 /// `assertInstallableScope` (`pluginOperations.ts:90-98`): plugins cannot be
 /// installed to `managed` scope (that one is written only from managed
 /// settings), and the message lists the three scopes that can.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn ensure_installable_scope(scope: PluginScope) -> Result<()> {
     if matches!(scope, PluginScope::Managed) {
         bail!(
@@ -8850,6 +8863,7 @@ pub fn ensure_zip_cache_mode_supported(env: &PluginDirEnv) -> Result<()> {
 }
 
 /// The body of [`install_plugin`], once the staging directory exists.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn install_staged_plugin(
     config_root: &Path,
     plugin_id: &str,
@@ -8948,6 +8962,7 @@ fn install_staged_plugin(
 }
 
 /// Remove a plugin's installed directory and installation records.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn uninstall_plugin(config_root: &Path, plugin_id: &str) -> Result<usize> {
     uninstall_plugin_scope(config_root, plugin_id, false).map(|outcome| outcome.removed_scopes)
 }
@@ -8977,6 +8992,7 @@ pub fn uninstall_plugin(config_root: &Path, plugin_id: &str) -> Result<usize> {
 ///
 /// `last_scope` is always true because this CLI exposes only the `user` scope
 /// for uninstall (`commands.rs:1244`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn uninstall_plugin_scope(
     config_root: &Path,
     plugin_id: &str,
@@ -8998,6 +9014,7 @@ pub fn uninstall_plugin_scope(
 /// [`PluginDirEnv::plugin_data_dir_path`] — the same pure path
 /// `getPluginDataDirSize`/`deletePluginDataDir` operate on
 /// (`pluginDirectories.ts:92-100`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn uninstall_plugin_scope_in(
     config_root: &Path,
     plugin_id: &str,
@@ -9214,6 +9231,7 @@ fn read_config(config_root: &Path) -> Result<Value> {
     ))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn write_config(config_root: &Path, value: &Value) -> Result<()> {
     let path = config_path(config_root);
     if let Some(parent) = path.parent() {
@@ -9251,6 +9269,7 @@ pub fn enabled_plugin_ids(config_root: &Path) -> Result<BTreeSet<String>> {
 
 /// Enable or disable a plugin by writing `enabledPlugins` in `config.json`.
 /// A disabled plugin keeps its `false` entry so the choice survives restarts.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_plugin_enabled(config_root: &Path, plugin_id: &str, enabled: bool) -> Result<()> {
     parse_plugin_identifier(plugin_id)?;
     let mut value = read_config(config_root)?;
@@ -9274,6 +9293,7 @@ pub fn set_plugin_enabled(config_root: &Path, plugin_id: &str, enabled: bool) ->
 }
 
 /// Enable or disable every installed plugin at once.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_all_plugins_enabled(config_root: &Path, enabled: bool) -> Result<Vec<String>> {
     let installed = load_installed_plugins(config_root)?;
     let ids = installed.installed_ids();
@@ -9406,6 +9426,7 @@ fn active_plugin_dirs_from(
 /// marketplace plugins and can be enabled or disabled by the user; their id is
 /// `{name}@builtin`.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BuiltinPluginDefinition {
     pub name: String,
     pub description: String,
@@ -9417,6 +9438,7 @@ pub struct BuiltinPluginDefinition {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BuiltinPluginState {
     pub id: String,
     pub name: String,
@@ -9449,6 +9471,7 @@ pub fn is_builtin_plugin_id(plugin_id: &str) -> bool {
 /// schema and makes the whole settings source unreadable (so legacy falls back
 /// to the default). This CLI reads `config.json` raw, so a malformed value
 /// counts as present-and-disabled — one step stricter, never silently enabling.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn builtin_plugin_states(
     config_root: &Path,
     definitions: &[BuiltinPluginDefinition],
@@ -9482,6 +9505,7 @@ pub fn builtin_plugin_states(
 
 /// Turn an enabled built-in plugin's skill names into skill documents by
 /// resolving them against the bundled skill registry.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn builtin_plugin_skills(
     config_root: &Path,
     definitions: &[BuiltinPluginDefinition],
@@ -9505,6 +9529,7 @@ pub fn builtin_plugin_skills(
 // dependencies
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn dependency_conflicts(descriptors: &[PluginDescriptor]) -> Vec<String> {
     let versions: BTreeMap<&str, BTreeSet<Option<&str>>> = descriptors
         .iter()
@@ -9521,6 +9546,7 @@ pub fn dependency_conflicts(descriptors: &[PluginDescriptor]) -> Vec<String> {
 }
 
 /// Plugin dependencies that no enabled plugin satisfies.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn missing_dependencies(
     descriptors: &[PluginDescriptor],
     enabled: &BTreeSet<String>,
@@ -9791,6 +9817,7 @@ impl PluginDirEnv {
     }
 
     /// `getPluginCachePath` (`pluginLoader.ts:126-128`) for this environment.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn cache_path(&self, config_root: &Path) -> PathBuf {
         self.plugins_directory(config_root)
             .join(PLUGIN_CACHE_SUBDIR)
@@ -9810,6 +9837,7 @@ pub fn plugins_directory_from_env(config_root: &Path) -> PathBuf {
 }
 
 /// `getPluginSeedDirs()` on the live environment.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plugin_seed_dirs() -> Vec<PathBuf> {
     PluginDirEnv::from_env().seed_dirs()
 }
@@ -9848,6 +9876,7 @@ pub fn sanitize_plugin_id(plugin_id: &str) -> String {
 /// Unlike the version-scoped cache it survives plugin updates and is only
 /// removed on a last-scope uninstall. Legacy creates the directory on call, so
 /// a failure is a real error here rather than a silent skip.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_plugin_data_dir(plugins_dir: &Path, plugin_id: &str) -> Result<PathBuf> {
     let dir = plugin_data_dir_path(plugins_dir, plugin_id);
     fs::create_dir_all(&dir)
@@ -10332,6 +10361,7 @@ pub fn cache_plugin_settings(descriptors: &[PluginDescriptor]) -> Option<Value> 
 /// contributes.
 pub struct PluginPass {
     pub report: DiscoveryReport,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub settings: Option<Value>,
     pub hooks: crate::hooks::ProcessHooks,
 }
@@ -10431,6 +10461,7 @@ pub fn reload_plugin_pass(
 /// One recognized marketplace source, mirroring `MarketplaceSourceSchema`'s
 /// discriminated union (`schemas.ts:906-976`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum MarketplaceSourceInput {
     /// `{ source: 'git', url, ref? }`
     Git {
@@ -10457,6 +10488,7 @@ pub enum MarketplaceSourceInput {
 /// [`MarketplaceInput::Error`], and a usable source is
 /// [`MarketplaceInput::Source`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum MarketplaceInput {
     Source(MarketplaceSourceInput),
     Error(String),
@@ -10469,6 +10501,7 @@ pub enum MarketplaceInput {
 /// "format unrecognized" (legacy's `null`), which is deliberately distinct
 /// from [`MarketplaceInput::Error`] — only the local-path arm stats the
 /// filesystem and can produce an error message.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_marketplace_input(input: &str) -> Option<MarketplaceInput> {
     let trimmed = input.trim();
     if let Some((url, git_ref)) = ssh_marketplace_source(trimmed) {
@@ -10518,6 +10551,7 @@ pub fn parse_marketplace_input(input: &str) -> Option<MarketplaceInput> {
 /// `user@host:path(#ref)?` — any username matching `[a-zA-Z0-9._-]+`
 /// (`parseMarketplaceInput.ts:52-65`), which covers GitHub Enterprise
 /// certificate identities and self-hosted hosts.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn ssh_marketplace_source(trimmed: &str) -> Option<(String, Option<String>)> {
     let (body, git_ref) = match trimmed.split_once('#') {
         Some((body, reference)) => (body, Some(reference.to_owned())),
@@ -10541,6 +10575,7 @@ fn ssh_marketplace_source(trimmed: &str) -> Option<(String, Option<String>)> {
     Some((body.to_owned(), git_ref))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn url_marketplace_source(trimmed: &str) -> MarketplaceInput {
     let (url, git_ref) = match trimmed.split_once('#') {
         Some((url, reference)) => (url, Some(reference.to_owned())),
@@ -10579,6 +10614,7 @@ fn url_marketplace_source(trimmed: &str) -> MarketplaceInput {
 
 /// `new URL(url).hostname`: authority with userinfo and port removed,
 /// lowercased (WHATWG URL property).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn url_hostname(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let authority = rest.split(['/', '?', '#']).next()?;
@@ -10594,6 +10630,7 @@ fn url_hostname(url: &str) -> Option<String> {
 
 /// `url.pathname.match(/^\/([^/]+\/[^/]+?)(\/|\.git|$)/)` — the first two path
 /// segments, with a `.git` suffix stripped off the second.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn github_repo_from_url(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let slash = rest.find('/')?;
@@ -10609,6 +10646,7 @@ fn github_repo_from_url(url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn local_marketplace_source(trimmed: &str) -> MarketplaceInput {
     let expanded = if let Some(rest) = trimmed.strip_prefix('~') {
         match crate::config::home_dir() {
@@ -10655,6 +10693,7 @@ fn local_marketplace_source(trimmed: &str) -> MarketplaceInput {
 /// `path.resolve` without filesystem access: make absolute against the cwd,
 /// then fold `.` and `..` lexically (symlinks are not resolved, matching
 /// Node's `resolve`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn resolve_lexical(path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -10689,6 +10728,7 @@ fn resolve_lexical(path: &Path) -> PathBuf {
 /// what the TypeScript returns for the same input. Legacy exports this helper
 /// with no in-tree consumer; the twin exists so a future Windows caller cannot
 /// silently disagree with the reference implementation.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_version_from_path(install_path: &Path) -> Option<String> {
     let text = install_path.to_string_lossy();
     let parts = text
@@ -10708,6 +10748,7 @@ pub fn get_version_from_path(install_path: &Path) -> Option<String> {
 }
 
 /// `isVersionedPath` (`pluginVersioning.ts:150-152`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_versioned_path(path: &Path) -> bool {
     get_version_from_path(path).is_some()
 }
@@ -10721,6 +10762,7 @@ pub fn is_versioned_path(path: &Path) -> bool {
 /// `enabledPlugins[pluginId] === false` blocks install and enable at every
 /// scope. `policy_settings` is the document
 /// `getSettingsForSource('policySettings')` returns.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_plugin_blocked_by_policy(policy_settings: Option<&Value>, plugin_id: &str) -> bool {
     policy_settings
         .and_then(|settings| settings.get("enabledPlugins"))
@@ -10731,6 +10773,7 @@ pub fn is_plugin_blocked_by_policy(policy_settings: Option<&Value>, plugin_id: &
 
 /// [`is_plugin_blocked_by_policy`] against the live policy chain
 /// (`config.rs::settings_for_source` for `policySettings`, first source wins).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_plugin_blocked_by_policy_in(
     paths: &crate::config::SettingsPaths,
     plugin_id: &str,
@@ -10749,6 +10792,7 @@ pub fn is_plugin_blocked_by_policy_in(
 ///
 /// Only `name@marketplace` boolean keys are protected; array-valued
 /// `owner/repo` forms are not (`:19-27`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn managed_plugin_names(policy_settings: Option<&Value>) -> Option<BTreeSet<String>> {
     let enabled = policy_settings?.get("enabledPlugins")?.as_object()?;
     let mut names = BTreeSet::new();
@@ -10769,6 +10813,7 @@ pub fn managed_plugin_names(policy_settings: Option<&Value>) -> Option<BTreeSet<
 /// Legacy iterates the `installedPlugins.plugins` object in insertion order;
 /// [`InstalledPlugins`] keeps a `BTreeMap`, so the result is ordered by id.
 /// Callers consume the set, not the order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_delisted_plugins(
     installed: &InstalledPlugins,
     manifest: &MarketplaceManifest,
@@ -10800,6 +10845,7 @@ pub fn detect_delisted_plugins(
 /// `memoize`d `checkGitAvailable` (`gitAvailability.ts:43-45`). `None` means
 /// "not probed yet"; `Some(false)` is also what [`mark_git_unavailable`]
 /// installs for the rest of the session.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn git_availability_cache() -> &'static std::sync::Mutex<Option<bool>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<bool>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
@@ -10807,6 +10853,7 @@ fn git_availability_cache() -> &'static std::sync::Mutex<Option<bool>> {
 
 /// `checkGitAvailable` (`gitAvailability.ts:43-45`): PATH lookup only, never
 /// executes `git`, memoized for the process.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn check_git_available() -> bool {
     let mut cache = git_availability_cache()
         .lock()
@@ -10821,6 +10868,7 @@ pub fn check_git_available() -> bool {
 
 /// `markGitUnavailable` (`gitAvailability.ts:56-58`): force the memoized
 /// answer to `false` after an exec-time failure the PATH probe cannot see.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mark_git_unavailable() {
     *git_availability_cache()
         .lock()
@@ -10828,6 +10876,7 @@ pub fn mark_git_unavailable() {
 }
 
 /// `clearGitAvailabilityCache` (`gitAvailability.ts:63-65`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_git_availability_cache() {
     *git_availability_cache()
         .lock()
@@ -10841,6 +10890,7 @@ pub fn clear_git_availability_cache() {
 /// `LspInfo` (`lspRecommendation.ts:46-49`): the extensions and command an
 /// inline `lspServers` declaration advertises.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LspPluginLspInfo {
     pub extensions: BTreeSet<String>,
     pub command: String,
@@ -10854,6 +10904,7 @@ pub struct LspPluginLspInfo {
 /// collected from every server record's `extensionToLanguage` keys, lowercased;
 /// the command is the first string `command` found. A declaration without both
 /// a command and at least one extension yields `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_lsp_info_from_manifest(lsp_servers: Option<&Value>) -> Option<LspPluginLspInfo> {
     let lsp_servers = lsp_servers?;
     match lsp_servers {
@@ -10867,6 +10918,7 @@ pub fn extract_lsp_info_from_manifest(lsp_servers: Option<&Value>) -> Option<Lsp
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn extract_lsp_info_from_server_records(
     records: &serde_json::Map<String, Value>,
 ) -> Option<LspPluginLspInfo> {
@@ -10902,13 +10954,16 @@ fn extract_lsp_info_from_server_records(
 // ===========================================================================
 
 /// `OFFICIAL_MARKETPLACE_NAME` (`officialMarketplace.ts:17`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_NAME: &str = "claude-plugins-official";
 
 /// The event `logPluginFetch` reports (`fetchTelemetry.ts:92`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PLUGIN_FETCH_EVENT_NAME: &str = "tengu_plugin_remote_fetch";
 
 /// `PluginFetchSource` (`fetchTelemetry.ts:20-26`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PluginFetchSource {
     InstallCounts,
     MarketplaceClone,
@@ -10919,6 +10974,7 @@ pub enum PluginFetchSource {
 }
 
 impl PluginFetchSource {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InstallCounts => "install_counts",
@@ -10933,6 +10989,7 @@ impl PluginFetchSource {
 
 /// `PluginFetchOutcome` (`fetchTelemetry.ts:28`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PluginFetchOutcome {
     Success,
     Failure,
@@ -10940,6 +10997,7 @@ pub enum PluginFetchOutcome {
 }
 
 impl PluginFetchOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Success => "success",
@@ -10952,6 +11010,7 @@ impl PluginFetchOutcome {
 /// `KNOWN_PUBLIC_HOSTS` (`fetchTelemetry.ts:36-47`): the only hosts reported
 /// by name. Everything else is bucketed so internal hostnames never reach
 /// telemetry.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const KNOWN_PUBLIC_HOSTS: [&str; 10] = [
     "github.com",
     "raw.githubusercontent.com",
@@ -10968,6 +11027,7 @@ const KNOWN_PUBLIC_HOSTS: [&str; 10] = [
 /// The scp-style spec arm of `extractHost` (`fetchTelemetry.ts:56-58`):
 /// `/^[^@/]+@([^:/]+):/`. The host may itself contain `@` (the regex's
 /// character class only excludes `:` and `/`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn scp_host(url_or_spec: &str) -> Option<&str> {
     let (user, rest) = url_or_spec.split_once('@')?;
     if user.is_empty() || user.contains('/') {
@@ -10983,6 +11043,7 @@ fn scp_host(url_or_spec: &str) -> Option<&str> {
 /// userinfo and port, and keep an IPv6 literal's brackets off the host.
 /// Inputs Node rejects (local paths, relative specs) yield `None`; that is the
 /// legacy `catch { return 'unknown' }` arm.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn fetch_url_hostname(url_or_spec: &str) -> Option<&str> {
     let (scheme, rest) = url_or_spec.split_once("://")?;
     let mut scheme_chars = scheme.chars();
@@ -11006,6 +11067,7 @@ fn fetch_url_hostname(url_or_spec: &str) -> Option<&str> {
 /// `extractHost` (`fetchTelemetry.ts:52-69`): a known public host, `other`
 /// for a parseable but unlisted host (do not leak private hostnames), or
 /// `unknown` for a local path / unparseable spec.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plugin_fetch_host(url_or_spec: &str) -> String {
     let Some(host) = scp_host(url_or_spec).or_else(|| fetch_url_hostname(url_or_spec)) else {
         return "unknown".to_owned();
@@ -11020,6 +11082,7 @@ pub fn plugin_fetch_host(url_or_spec: &str) -> String {
 
 /// `isOfficialRepo` (`fetchTelemetry.ts:76-78`): a substring test, so it is
 /// true for both the GitHub repo and any URL path containing it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plugin_fetch_is_official_repo(url_or_spec: &str) -> bool {
     url_or_spec.contains(&format!("anthropics/{OFFICIAL_MARKETPLACE_NAME}"))
 }
@@ -11028,6 +11091,7 @@ pub fn plugin_fetch_is_official_repo(url_or_spec: &str) -> bool {
 /// DNS before timeout because `gitClone` rewrites DNS failures to include the
 /// word "timeout". Matching is case-insensitive substring, like the `/i`
 /// regexes it stands in for.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_plugin_fetch_error(error: &str) -> &'static str {
     let message = error.to_lowercase();
     let has_any = |needles: &[&str]| needles.iter().any(|needle| message.contains(needle));
@@ -11073,6 +11137,7 @@ pub fn classify_plugin_fetch_error(error: &str) -> &'static str {
 ///
 /// The caller owns the analytics sink: this returns the record to hand to
 /// `analytics.rs`, whose `logEvent` twin takes an event name plus metadata.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plugin_fetch_event(
     source: PluginFetchSource,
     url_or_spec: Option<&str>,
@@ -11117,12 +11182,14 @@ pub fn plugin_fetch_event(
 /// the background install always starts for a trusted directory. The `catch`
 /// around the install only logs, so no failure changes this plan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct StartupPluginPlan {
     pub install_in_background: bool,
     pub clear_caches: bool,
     pub mark_needs_refresh: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plan_startup_plugin_checks(
     trusted: bool,
     seed_changed: bool,
@@ -11140,6 +11207,7 @@ pub fn plan_startup_plugin_checks(
 
 /// `installPluginsForHeadless`'s metrics (`headlessPluginInstall.ts:103-106`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HeadlessInstallMetrics {
     pub marketplaces_installed: usize,
     pub delisted_count: usize,
@@ -11149,6 +11217,7 @@ pub struct HeadlessInstallMetrics {
 /// (`headlessPluginInstall.ts:41-197`): whether callers must refresh plugin
 /// state, which caches the function cleared, and the analytics metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HeadlessInstallOutcome {
     pub plugins_changed: bool,
     pub clear_marketplaces_cache: bool,
@@ -11167,6 +11236,7 @@ pub struct HeadlessInstallOutcome {
 /// `plugins_changed` and clears the plugin cache (`:172-180`). The trailing
 /// `catch` returns `false` with the metrics collected so far; callers reach
 /// that arm through [`headless_install_error_outcome`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn headless_install_outcome(
     seed_changed: bool,
     declared_marketplaces: usize,
@@ -11200,6 +11270,7 @@ pub fn headless_install_outcome(
 /// `installPluginsForHeadless`'s `catch` arm (`headlessPluginInstall.ts:
 /// 191-195`): the function reports `false` and the `finally` still logs the
 /// metrics collected before the failure.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn headless_install_error_outcome(metrics: HeadlessInstallMetrics) -> HeadlessInstallOutcome {
     HeadlessInstallOutcome {
         metrics,
@@ -11214,6 +11285,7 @@ pub fn headless_install_error_outcome(metrics: HeadlessInstallMetrics) -> Headle
 /// One plugin `detectAndUninstallDelistedPlugins` would uninstall
 /// (`pluginBlocklist.ts:75-139`): the id, and the scopes to remove.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DelistedPluginAction {
     pub plugin_id: String,
     pub scopes: Vec<PluginScope>,
@@ -11230,6 +11302,7 @@ pub struct DelistedPluginAction {
 /// stay put (`:98-103`). Only `user`/`project`/`local` scopes are removed
 /// (`:106-110`). The caller flags each returned id afterwards, which is what
 /// makes the next pass skip it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plan_delisted_plugin_uninstalls(
     installed: &InstalledPlugins,
     marketplaces: &[(String, MarketplaceManifest)],
@@ -11283,6 +11356,7 @@ pub fn plan_delisted_plugin_uninstalls(
 /// *raises*, never lowers (`:50-59`). They live in AppState and in the trust
 /// store, so the caller supplies them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PluginLifecycleInputs {
     pub trusted: bool,
     pub seed_changed: bool,
@@ -11292,6 +11366,7 @@ pub struct PluginLifecycleInputs {
 /// One run of the startup check: the plan it produced and whether *this* call
 /// is the one that ran it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct StartupCheckRun {
     /// [`plan_startup_plugin_checks`]'s outcome — the legacy shape: install in
     /// the background, clear the caches, raise `needsRefresh`.
@@ -11306,12 +11381,14 @@ pub struct StartupCheckRun {
 /// per session start; a second run would re-clear the caches and re-raise
 /// `needsRefresh` for no reason.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PluginStartupGate {
     plan: Option<StartupPluginPlan>,
 }
 
 impl PluginStartupGate {
     #[must_use]
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -11341,6 +11418,7 @@ impl PluginStartupGate {
 /// `logPluginLoadErrors`) and the installed ids managed settings force-disable
 /// (`isPluginBlockedByPolicy`, `pluginPolicy.ts:17-20`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PluginPolicyReport {
     pub managed_names: Option<BTreeSet<String>>,
     pub blocked: Vec<String>,
@@ -11348,6 +11426,7 @@ pub struct PluginPolicyReport {
 
 /// `getSettingsForSource('policySettings')` from the live chain — one reader so
 /// the install gate, the enable path and this report cannot drift apart.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn policy_settings_in(paths: &crate::config::SettingsPaths) -> Option<Value> {
     crate::config::settings_for_source(
         paths,
@@ -11358,6 +11437,7 @@ pub fn policy_settings_in(paths: &crate::config::SettingsPaths) -> Option<Value>
 
 /// The managed/policy view of an installed set, from an already-resolved policy
 /// document.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plugin_policy_report(
     policy_settings: Option<&Value>,
     installed: &InstalledPlugins,
@@ -11374,6 +11454,7 @@ pub fn plugin_policy_report(
 }
 
 /// [`plugin_policy_report`] against the live policy chain.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plugin_policy_report_in(
     paths: &crate::config::SettingsPaths,
     installed: &InstalledPlugins,
@@ -11389,6 +11470,7 @@ pub fn plugin_policy_report_in(
 /// (`pluginBlocklist.ts:72-123`). A marketplace whose manifest will not parse is
 /// therefore skipped here too, not surfaced as an error — a corrupt marketplace
 /// must not void the whole delisting pass.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn known_marketplace_manifests(config_root: &Path) -> Vec<(String, MarketplaceManifest)> {
     let Ok(known) = read_known_marketplaces(config_root) else {
         return Vec::new();
@@ -11418,45 +11500,61 @@ pub fn known_marketplace_manifests(config_root: &Path) -> Vec<(String, Marketpla
 
 /// `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL`
 /// (`officialMarketplaceStartupCheck.ts:49`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_AUTOINSTALL_DISABLE_ENV: &str =
     "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL";
 
 /// `OFFICIAL_MARKETPLACE_SOURCE.repo` (`officialMarketplace.ts:17`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_REPO: &str = "anthropics/claude-plugins-official";
 
 /// The GrowthBook kill switch around the git fallback (`:256`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_GIT_FALLBACK_FEATURE: &str =
     "tengu_plugin_official_mkt_git_fallback";
 
 /// `logEvent` name for every branch (`:174`, `:208`, `:245`, `:278`, `:321`,
 /// `:353`, `:375`, `:425`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_INSTALL_EVENT: &str = "tengu_official_marketplace_auto_install";
 
 /// `RETRY_CONFIG.MAX_ATTEMPTS` (`:57`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_RETRY_MAX_ATTEMPTS: u64 = 10;
 /// `RETRY_CONFIG.INITIAL_DELAY_MS` (`:58`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_RETRY_INITIAL_DELAY_MS: u64 = 60 * 60 * 1000;
 /// `RETRY_CONFIG.BACKOFF_MULTIPLIER` (`:59`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_RETRY_BACKOFF_MULTIPLIER: u64 = 2;
 /// `RETRY_CONFIG.MAX_DELAY_MS` (`:60`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_RETRY_MAX_DELAY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Global-config keys the state machine reads and writes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_ATTEMPTED_KEY: &str = "officialMarketplaceAutoInstallAttempted";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_INSTALLED_KEY: &str = "officialMarketplaceAutoInstalled";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_FAIL_REASON_KEY: &str = "officialMarketplaceAutoInstallFailReason";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_RETRY_COUNT_KEY: &str = "officialMarketplaceAutoInstallRetryCount";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_LAST_ATTEMPT_KEY: &str =
     "officialMarketplaceAutoInstallLastAttemptTime";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OFFICIAL_MARKETPLACE_NEXT_RETRY_KEY: &str = "officialMarketplaceAutoInstallNextRetryTime";
 
 /// `OFFICIAL_MARKETPLACE_SOURCE` (`officialMarketplace.ts:15-18`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn official_marketplace_source() -> Value {
     serde_json::json!({ "source": "github", "repo": OFFICIAL_MARKETPLACE_REPO })
 }
 
 /// `OfficialMarketplaceSkipReason` (`:36-42`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum OfficialMarketplaceSkipReason {
     AlreadyAttempted,
     AlreadyInstalled,
@@ -11467,6 +11565,7 @@ pub enum OfficialMarketplaceSkipReason {
 }
 
 impl OfficialMarketplaceSkipReason {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AlreadyAttempted => "already_attempted",
@@ -11493,6 +11592,7 @@ impl OfficialMarketplaceSkipReason {
 
 /// `OfficialMarketplaceCheckResult` (`:122-131`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct OfficialMarketplaceCheckResult {
     pub installed: bool,
     pub skipped: bool,
@@ -11501,6 +11601,7 @@ pub struct OfficialMarketplaceCheckResult {
 }
 
 impl OfficialMarketplaceCheckResult {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn skipped(reason: OfficialMarketplaceSkipReason) -> Self {
         Self {
             installed: false,
@@ -11525,6 +11626,7 @@ impl OfficialMarketplaceCheckResult {
 /// the `{ level: 'error' }` variant on the two save-failure messages and on
 /// `Failed to refresh marketplace`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum OfficialMarketplaceLogLevel {
     Debug,
     Warn,
@@ -11533,6 +11635,7 @@ pub enum OfficialMarketplaceLogLevel {
 
 impl OfficialMarketplaceLogLevel {
     /// The `diagnostics::DebugLogLevel` this maps onto (`debug.ts:18-26`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_diagnostics(self) -> crate::diagnostics::DebugLogLevel {
         match self {
             Self::Debug => crate::diagnostics::DebugLogLevel::Debug,
@@ -11546,6 +11649,7 @@ impl OfficialMarketplaceLogLevel {
 /// conditional spread: a key is reported only when legacy sets it to `true`,
 /// and `retry_count` only when the branch carries one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct OfficialMarketplaceInstallEvent {
     pub installed: bool,
     pub skipped: bool,
@@ -11559,6 +11663,7 @@ pub struct OfficialMarketplaceInstallEvent {
 }
 
 impl OfficialMarketplaceInstallEvent {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn metadata(self) -> Value {
         let mut event = serde_json::Map::new();
         event.insert("installed".into(), self.installed.into());
@@ -11587,6 +11692,7 @@ impl OfficialMarketplaceInstallEvent {
 /// The first retry uses `retryCount = 1` because both callers increment the
 /// stored count *before* computing the delay (`:265`, `:293`, `:394`), so the
 /// first backoff step is two hours, not one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn calculate_next_retry_delay(retry_count: u64) -> u64 {
     let exponent = u32::try_from(retry_count).unwrap_or(u32::MAX);
     let multiplier = 1u64.checked_shl(exponent).unwrap_or(u64::MAX);
@@ -11595,20 +11701,24 @@ pub fn calculate_next_retry_delay(retry_count: u64) -> u64 {
         .min(OFFICIAL_MARKETPLACE_RETRY_MAX_DELAY_MS)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn config_bool(config: &Value, key: &str) -> bool {
     config.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn config_u64(config: &Value, key: &str) -> u64 {
     config.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn config_set(config: &mut Value, key: &str, value: Value) {
     if let Some(object) = config.as_object_mut() {
         object.insert(key.to_owned(), value);
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn config_clear(config: &mut Value, key: &str) {
     if let Some(object) = config.as_object_mut() {
         object.remove(key);
@@ -11616,6 +11726,7 @@ fn config_clear(config: &mut Value, key: &str) {
 }
 
 /// `shouldRetryInstallation` (`:76-117`), in legacy's order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_retry_official_marketplace_install(config: &Value, now_ms: u64) -> bool {
     if !config_bool(config, OFFICIAL_MARKETPLACE_ATTEMPTED_KEY) {
         return true;
@@ -11648,6 +11759,7 @@ pub fn should_retry_official_marketplace_install(config: &Value, now_ms: u64) ->
 /// The config writes the four recording branches perform. Each mirrors one
 /// `saveGlobalConfig(current => ({ ...current, ... }))` object exactly —
 /// including the branches that leave the retry metadata untouched.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn record_auto_install_policy_blocked(config: &mut Value) {
     config_set(config, OFFICIAL_MARKETPLACE_ATTEMPTED_KEY, true.into());
     config_set(config, OFFICIAL_MARKETPLACE_INSTALLED_KEY, false.into());
@@ -11658,11 +11770,13 @@ fn record_auto_install_policy_blocked(config: &mut Value) {
     );
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn record_auto_install_already_installed(config: &mut Value) {
     config_set(config, OFFICIAL_MARKETPLACE_ATTEMPTED_KEY, true.into());
     config_set(config, OFFICIAL_MARKETPLACE_INSTALLED_KEY, true.into());
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn record_auto_install_success(config: &mut Value) {
     config_set(config, OFFICIAL_MARKETPLACE_ATTEMPTED_KEY, true.into());
     config_set(config, OFFICIAL_MARKETPLACE_INSTALLED_KEY, true.into());
@@ -11676,6 +11790,7 @@ fn record_auto_install_success(config: &mut Value) {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn record_auto_install_retry(
     config: &mut Value,
     fail_reason: &str,
@@ -11709,6 +11824,7 @@ fn record_auto_install_retry(
 /// with the branch that calls it. `load_known_marketplaces` is called twice on
 /// the GCS-success path (`:183`, `:228`), which is why it is a method rather
 /// than a value handed to the runner.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait OfficialMarketplaceStartupHost {
     /// `isOfficialMarketplaceAutoInstallDisabled()` — `isEnvTruthy` on
     /// [`OFFICIAL_MARKETPLACE_AUTOINSTALL_DISABLE_ENV`].
@@ -11761,6 +11877,7 @@ pub trait OfficialMarketplaceStartupHost {
 /// wrapped in its own `try` (`:299-320`, `:400-424`); a save failure on any
 /// other branch propagates to the outer `catch` and becomes an `unknown`
 /// retry, exactly like legacy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn check_and_install_official_marketplace(
     host: &mut dyn OfficialMarketplaceStartupHost,
     config: &mut Value,
@@ -11854,6 +11971,7 @@ pub fn check_and_install_official_marketplace(
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn run_official_marketplace_install(
     host: &mut dyn OfficialMarketplaceStartupHost,
     config: &mut Value,
@@ -12036,12 +12154,15 @@ fn run_official_marketplace_install(
 // ---------------------------------------------------------------------------
 
 /// `marketplace-config-save-failed` text (`useOfficialMarketplaceNotification.tsx:22`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MARKETPLACE_CONFIG_SAVE_FAILED_TEXT: &str =
     "Failed to save marketplace retry info · Check ~/.claude.json permissions";
 /// `marketplace-installed` text (`:31`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MARKETPLACE_INSTALLED_TEXT: &str =
     "✓ Anthropic marketplace installed · /plugin to see available plugins";
 /// `marketplace-install-failed` text (`:40`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MARKETPLACE_INSTALL_FAILED_TEXT: &str =
     "Failed to install Anthropic marketplace · Will retry on next startup";
 
@@ -12049,6 +12170,7 @@ pub const MARKETPLACE_INSTALL_FAILED_TEXT: &str =
 /// timeout. The React `jsx` becomes plain [`Self::text`]; colours are the
 /// component layer's concern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct MarketplaceStartupNotification {
     pub key: &'static str,
     pub text: &'static str,
@@ -12060,6 +12182,7 @@ pub struct MarketplaceStartupNotification {
 /// first, then install success, else the `unknown` failure line. Nothing is
 /// shown for `already_installed`, `policy_blocked`, `already_attempted` or
 /// `git_unavailable` — the hook's trailing comment says so explicitly.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn official_marketplace_startup_notifications(
     result: &OfficialMarketplaceCheckResult,
 ) -> Vec<MarketplaceStartupNotification> {
@@ -12096,6 +12219,7 @@ pub fn official_marketplace_startup_notifications(
 
 /// `blockedConstraintMatches` (`marketplaceHelpers.ts:371-381`): a missing or
 /// empty constraint is a wildcard.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn marketplace_constraint_matches(blocked: Option<&str>, source: Option<&str>) -> bool {
     match blocked.filter(|value| !value.is_empty()) {
         None => true,
@@ -12106,6 +12230,7 @@ fn marketplace_constraint_matches(blocked: Option<&str>, source: Option<&str>) -
 /// `extractGitHubRepoFromGitUrl` (`marketplaceHelpers.ts:348-364`): the two
 /// GitHub URL spellings policy entries may use, with exactly two path
 /// segments.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn github_repo_from_git_url(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("git@github.com:")
@@ -12121,6 +12246,7 @@ fn github_repo_from_git_url(url: &str) -> Option<String> {
 /// `ref` or `path`). `allow_host_pattern` is set for the allowlist only:
 /// `hostPattern` has no blocklist equivalent (`areSourcesEquivalentForBlocklist`
 /// has no arm for it).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn policy_entry_matches_official_github(entry: &Value, allow_host_pattern: bool) -> bool {
     let Some(object) = entry.as_object() else {
         return false;
@@ -12160,6 +12286,7 @@ fn policy_entry_matches_official_github(entry: &Value, allow_host_pattern: bool)
 /// A `strictKnownMarketplaces` that is not an array cannot appear in a
 /// schema-validated settings file; this returns `false` for it (fail closed)
 /// where legacy's `.some` would throw into the outer `catch`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn official_marketplace_allowed_by_policy(policy_settings: Option<&Value>) -> bool {
     let Some(settings) = policy_settings else {
         return true;
@@ -12190,6 +12317,7 @@ pub fn official_marketplace_allowed_by_policy(policy_settings: Option<&Value>) -
 /// Rust gates read). There is no GrowthBook client here, and the env/config
 /// overrides are ant-only (`growthbook.ts:157-207`), so an absent flag keeps
 /// legacy's `true` default.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn official_marketplace_git_fallback_enabled(
     cached_growth_book_features: Option<&Value>,
 ) -> bool {
@@ -12205,10 +12333,12 @@ pub fn official_marketplace_git_fallback_enabled(
 
 /// `NO_AUTO_UPDATE_OFFICIAL_MARKETPLACES` (`schemas.ts:35`): reserved official
 /// names that opt out of the auto-update default.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const NO_AUTO_UPDATE_OFFICIAL_MARKETPLACES: [&str; 1] = ["knowledge-work-plugins"];
 
 /// `isMarketplaceAutoUpdate` (`schemas.ts:48-58`): the stored value wins,
 /// otherwise only official marketplaces default on, minus the opt-outs.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_marketplace_auto_update(marketplace_name: &str, auto_update: Option<bool>) -> bool {
     auto_update.unwrap_or_else(|| {
         let normalized = marketplace_name.to_lowercase();
@@ -12221,6 +12351,7 @@ pub fn is_marketplace_auto_update(marketplace_name: &str, auto_update: Option<bo
 /// settings intent (`extraKnownMarketplaces[name].autoUpdate`) overrides the
 /// stored entry, which overrides the official default. The result is
 /// lowercased, as legacy stores it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn auto_update_enabled_marketplaces(
     known: &BTreeMap<String, KnownMarketplace>,
     declared_auto_update: &BTreeMap<String, Option<bool>>,
@@ -12248,6 +12379,7 @@ pub fn auto_update_enabled_marketplaces(
 /// the implicit entry could only add an entry the selector never visits. A
 /// caller that also has `--add-dir` extras can merge them into the returned map
 /// before the selection call.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn declared_marketplace_auto_update(
     settings: Option<&Value>,
 ) -> BTreeMap<String, Option<bool>> {
@@ -12271,6 +12403,7 @@ pub fn declared_marketplace_auto_update(
 /// `isInstallationRelevantToCurrentProject`
 /// (`installedPluginsManager.ts:800-808`): user/managed scopes are global;
 /// project/local entries count only in the project they were installed from.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_installation_relevant_to_current_project(
     installation: &PluginInstallationEntry,
     current_project: &Path,
@@ -12282,6 +12415,7 @@ pub fn is_installation_relevant_to_current_project(
 /// One plugin `updatePluginsForMarketplaces` (`pluginAutoupdate.ts:161-200`)
 /// would attempt, with the installations relevant to this project.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PluginAutoUpdateTarget {
     pub plugin_id: String,
     pub installations: Vec<PluginInstallationEntry>,
@@ -12292,6 +12426,7 @@ pub struct PluginAutoUpdateTarget {
 /// auto-update set, and only installations relevant to the current project.
 /// The updates themselves, and the "already up to date" filtering, stay with
 /// the caller (`plugin_update_text_at`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn auto_update_plugin_targets(
     installed: &InstalledPlugins,
     auto_update_marketplaces: &BTreeSet<String>,
@@ -12339,27 +12474,35 @@ pub fn auto_update_plugin_targets(
 // no test reaches the network, git, or the operator's real config home.
 
 /// `GCS_BASE` (`officialMarketplaceGcs.ts:28-29`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const GCS_MARKETPLACE_BASE_URL: &str =
     "https://downloads.claude.ai/claude-code-releases/plugins/claude-plugins-official";
 /// The one host `tengu_plugin_remote_fetch` reports for this source (`:162`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const GCS_MARKETPLACE_HOST: &str = "downloads.claude.ai";
 /// `ARC_PREFIX` (`:34`): the zip is seeded from the same artifact as the
 /// titanium image, so its entries are seed-dir-relative.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const GCS_MARKETPLACE_ARC_PREFIX: &str = "marketplaces/claude-plugins-official/";
 /// The `.gcs-sha` sentinel (`:94`) holding the last extracted SHA.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const GCS_MARKETPLACE_SENTINEL: &str = ".gcs-sha";
 /// `axios.get(latest, { timeout: 10_000 })` (`:81-84`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const GCS_MARKETPLACE_LATEST_TIMEOUT_MS: u64 = 10_000;
 /// `axios.get({sha}.zip, { timeout: 60_000 })` (`:107-110`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const GCS_MARKETPLACE_ZIP_TIMEOUT_MS: u64 = 60_000;
 /// `tempfile` prefix for the unique extraction tree beside the install
 /// location. A crash before the atomic swap leaves the tree behind, so every
 /// fetch sweeps trees with this prefix that are past
 /// [`GCS_MARKETPLACE_STAGING_MAX_AGE`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GCS_MARKETPLACE_STAGING_PREFIX: &str = ".gcs-marketplace-staging-";
 /// A live extraction is bounded by the 60 s download plus local extraction;
 /// an hour is far longer than any legitimate install, so an older tree is a
 /// crash leftover rather than a concurrent peer's work.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GCS_MARKETPLACE_STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// One `tengu_plugin_remote_fetch` error bucket (`classifyGcsError`,
@@ -12367,6 +12510,7 @@ const GCS_MARKETPLACE_STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// because the dashboard keys on it; everything unlisted collapses to
 /// [`Self::FsOther`] so cardinality stays bounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum MarketplaceGcsFailureKind {
     Timeout,
     Http(u16),
@@ -12379,6 +12523,7 @@ pub enum MarketplaceGcsFailureKind {
 }
 
 impl MarketplaceGcsFailureKind {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> String {
         match self {
             Self::Timeout => "timeout".to_owned(),
@@ -12396,12 +12541,14 @@ impl MarketplaceGcsFailureKind {
 /// A failed GCS request with the telemetry bucket already decided by the
 /// transport, the way `axios.isAxiosError` decides it in legacy.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct MarketplaceGcsTransportError {
     pub kind: MarketplaceGcsFailureKind,
     pub message: String,
 }
 
 impl MarketplaceGcsTransportError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(kind: MarketplaceGcsFailureKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -12418,11 +12565,13 @@ impl std::fmt::Display for MarketplaceGcsTransportError {
 
 impl std::error::Error for MarketplaceGcsTransportError {}
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type MarketplaceGcsTransportResult<T> = std::result::Result<T, MarketplaceGcsTransportError>;
 
 /// The two requests `fetchOfficialMarketplaceFromGcs` makes. Production is
 /// [`ReqwestMarketplaceGcsTransport`]; tests inject a recorder so no test
 /// downloads the mirror.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait MarketplaceGcsTransport {
     /// `GCS_BASE` (`officialMarketplaceGcs.ts:28-29`). [`fetch_official_marketplace_gcs_inner`]
     /// builds both request URLs from this rather than from the constant, so the
@@ -12446,12 +12595,14 @@ pub trait MarketplaceGcsTransport {
 /// point this *same* implementation at `http://127.0.0.1:<port>`; production
 /// always goes through [`ReqwestMarketplaceGcsTransport::new`], so the only
 /// value it ever holds there is [`GCS_MARKETPLACE_BASE_URL`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ReqwestMarketplaceGcsTransport {
     client: reqwest::blocking::Client,
     base_url: String,
 }
 
 impl ReqwestMarketplaceGcsTransport {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Result<Self> {
         Self::with_base_url(GCS_MARKETPLACE_BASE_URL)
     }
@@ -12522,6 +12673,7 @@ impl MarketplaceGcsTransport for ReqwestMarketplaceGcsTransport {
 }
 
 /// `axios.isAxiosError`'s three buckets before a response exists (`:197-201`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn map_reqwest_gcs_error(error: reqwest::Error) -> MarketplaceGcsTransportError {
     let kind = if error.is_timeout() {
         MarketplaceGcsFailureKind::Timeout
@@ -12537,6 +12689,7 @@ fn map_reqwest_gcs_error(error: reqwest::Error) -> MarketplaceGcsTransportError 
 /// reports Win32 codes rather than POSIX errno values, so the two codes with a
 /// distinct legacy bucket are matched by number on both platforms
 /// (`ENOSPC`/`ERROR_DISK_FULL`) and the rest fall through `ErrorKind`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn gcs_io_failure_kind(error: &std::io::Error) -> MarketplaceGcsFailureKind {
     match error.raw_os_error() {
         Some(28 | 112) => return MarketplaceGcsFailureKind::Fs("ENOSPC"),
@@ -12553,6 +12706,7 @@ fn gcs_io_failure_kind(error: &std::io::Error) -> MarketplaceGcsFailureKind {
 /// The fs/zip half of `classifyGcsError` (`:202-215`). A message that is not an
 /// `io::Error` but names the zip reader is a `zip_parse`; anything else is
 /// `other`, the bucket legacy measured before splitting it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn gcs_failure_from_error(error: &anyhow::Error) -> (MarketplaceGcsFailureKind, String) {
     let kind = match error.downcast_ref::<std::io::Error>() {
         Some(io) => gcs_io_failure_kind(io),
@@ -12575,12 +12729,14 @@ fn gcs_failure_from_error(error: &anyhow::Error) -> (MarketplaceGcsFailureKind, 
 /// reached exactly as they are for an error that already travelled through
 /// `?`/`with_context`. Wrapping is lossless: `anyhow::Error::new(io)`
 /// downcasts back to `std::io::Error`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn gcs_failure_from_io(error: std::io::Error) -> (MarketplaceGcsFailureKind, String) {
     gcs_failure_from_error(&anyhow::Error::new(error))
 }
 
 /// `outcome` of one fetch (`:73`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum MarketplaceGcsOutcome {
     Noop,
     Updated,
@@ -12588,6 +12744,7 @@ pub enum MarketplaceGcsOutcome {
 }
 
 impl MarketplaceGcsOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Noop => "noop",
@@ -12600,6 +12757,7 @@ impl MarketplaceGcsOutcome {
 /// What [`fetch_official_marketplace_from_gcs`] did, including the fields the
 /// `tengu_plugin_remote_fetch` record carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct MarketplaceGcsFetch {
     /// The SHA the mirror reported — `Some` for `noop` and `updated`, `None`
     /// for every failure.
@@ -12626,6 +12784,7 @@ impl Default for MarketplaceGcsFetch {
 impl MarketplaceGcsFetch {
     /// The trait's contract: `Some(sha)` on success (including the no-op
     /// sentinel hit), `None` on any failure.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn succeeded(&self) -> bool {
         self.sha.is_some()
     }
@@ -12660,6 +12819,7 @@ impl MarketplaceGcsFetch {
 /// `older_than` are candidates, so a concurrent fetch (whose tree is fresh) is
 /// never reaped. Returns how many trees were removed; failures are left for the
 /// next call rather than turning a cleanup problem into a fetch failure.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn cleanup_stale_gcs_staging_dirs(parent: &Path, older_than: Duration) -> usize {
     let Ok(entries) = fs::read_dir(parent) else {
         return 0;
@@ -12695,12 +12855,14 @@ fn cleanup_stale_gcs_staging_dirs(parent: &Path, older_than: Duration) -> usize 
 
 /// The worker of [`fetch_official_marketplace_from_gcs`], with the containment
 /// guard already applied.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct MarketplaceGcsDownload {
     sha: String,
     bytes: Option<u64>,
     updated: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn fetch_official_marketplace_gcs_inner(
     install_location: &Path,
     transport: &mut dyn MarketplaceGcsTransport,
@@ -12818,6 +12980,7 @@ fn fetch_official_marketplace_gcs_inner(
 /// Node's `path.resolve` (used by the guards below) through the in-tree
 /// host-semantics resolver. It makes a path absolute and folds `.`/`..` without
 /// dereferencing symlinks, which is what legacy compares against the cache dir.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn node_resolve_path(path: &Path) -> PathBuf {
     let cwd = std::env::current_dir()
         .map(|cwd| cwd.to_string_lossy().into_owned())
@@ -12831,6 +12994,7 @@ fn node_resolve_path(path: &Path) -> PathBuf {
 
 /// `installLocation` must live inside the marketplaces cache dir (`:57-65`).
 /// Returns the resolved location, or `None` when legacy would refuse.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn install_location_inside_cache(install_location: &Path, cache_dir: &Path) -> Option<PathBuf> {
     let cache = node_resolve_path(cache_dir);
     let location = node_resolve_path(install_location);
@@ -12846,6 +13010,7 @@ fn install_location_inside_cache(install_location: &Path, cache_dir: &Path) -> O
 ///
 /// `waitForScrollIdle` (`:70`) has no counterpart here: the mount runs this on
 /// a background thread, so there is no scroll loop to yield to.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fetch_official_marketplace_from_gcs(
     install_location: &Path,
     marketplaces_cache_dir: &Path,
@@ -12909,6 +13074,7 @@ pub fn fetch_official_marketplace_from_gcs(
 /// The process sinks a production host writes to. Injected so a test can run
 /// the state machine without touching the debug log, the error log or the clock
 /// — the same seam discipline as `PluginDirEnv`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ProcessHostIo<'a> {
     pub log_debug: Box<dyn FnMut(&str, OfficialMarketplaceLogLevel) + 'a>,
     pub log_error: Box<dyn FnMut(&str) + 'a>,
@@ -12926,6 +13092,7 @@ pub struct ProcessHostIo<'a> {
 impl ProcessHostIo<'static> {
     /// `logForDebugging` / `logError` / `logEvent` / `Date.now()` /
     /// `process.env` / the git availability probe.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn production() -> Self {
         Self {
             log_debug: Box::new(|message, level| {
@@ -12960,6 +13127,7 @@ impl ProcessHostIo<'static> {
 ///   'github', repo: 'anthropics/claude-plugins-official'})`, i.e. a git clone
 ///   into the cache. `commands.rs::add_marketplace_text_in` prints CLI text, so
 ///   it cannot be reused; the caller supplies the non-printing equivalent.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ProcessOfficialMarketplaceStartupHost<'a> {
     config_root: PathBuf,
     paths: crate::config::SettingsPaths,
@@ -12971,6 +13139,7 @@ pub struct ProcessOfficialMarketplaceStartupHost<'a> {
 }
 
 impl<'a> ProcessOfficialMarketplaceStartupHost<'a> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
         config_root: impl Into<PathBuf>,
         paths: crate::config::SettingsPaths,
@@ -13099,11 +13268,13 @@ impl OfficialMarketplaceStartupHost for ProcessOfficialMarketplaceStartupHost<'_
 /// The fire-and-forget startup step `useOfficialMarketplaceNotification`
 /// performs: run the decision machine, then derive the notifications
 /// (`officialMarketplaceStartupNotifications`, `:15-47`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct OfficialMarketplaceStartupOutcome {
     pub result: OfficialMarketplaceCheckResult,
     pub notifications: Vec<MarketplaceStartupNotification>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_official_marketplace_startup_check(
     host: &mut dyn OfficialMarketplaceStartupHost,
     config: &mut Value,
@@ -13117,6 +13288,7 @@ pub fn run_official_marketplace_startup_check(
 }
 
 /// `isLocalMarketplaceSource` (`schemas.ts:1236-1240`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_local_marketplace_source(source: &Value) -> bool {
     matches!(
         source.get("source").and_then(Value::as_str),
@@ -13125,6 +13297,7 @@ pub fn is_local_marketplace_source(source: &Value) -> bool {
 }
 
 /// Every side effect of [`refresh_marketplace`], injected.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait MarketplaceRefreshHost {
     fn load_known_marketplaces(&mut self) -> Result<BTreeMap<String, KnownMarketplace>>;
     fn save_known_marketplaces(
@@ -13167,6 +13340,7 @@ pub trait MarketplaceRefreshHost {
 /// Every failure except the not-found guard is reported twice, exactly like
 /// legacy: `Failed to refresh marketplace <name>: <message>` to the debug log at
 /// error level, then the same text wrapped as the returned error.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn refresh_marketplace(
     host: &mut dyn MarketplaceRefreshHost,
     name: &str,
@@ -13200,6 +13374,7 @@ pub fn refresh_marketplace(
     Ok(())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn refresh_marketplace_in(
     host: &mut dyn MarketplaceRefreshHost,
     name: &str,
@@ -13329,6 +13504,7 @@ fn refresh_marketplace_in(
 /// logs the same per-marketplace warning and summary line.
 ///
 /// Returns the number of failed refreshes, which is what the summary counts.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn refresh_auto_update_marketplaces(
     host: &mut dyn MarketplaceRefreshHost,
     marketplaces: &BTreeSet<String>,
@@ -13358,6 +13534,7 @@ pub fn refresh_auto_update_marketplaces(
 /// `refresh_from_source` is the one leg with no implementation in this tree
 /// (`cacheMarketplaceFromGit` / `cacheMarketplaceFromUrl`), so the caller
 /// supplies it; everything else maps onto an existing function.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ProcessMarketplaceRefreshHost<'a> {
     config_root: PathBuf,
     env: PluginDirEnv,
@@ -13368,6 +13545,7 @@ pub struct ProcessMarketplaceRefreshHost<'a> {
 }
 
 impl<'a> ProcessMarketplaceRefreshHost<'a> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
         config_root: impl Into<PathBuf>,
         env: PluginDirEnv,
@@ -13472,6 +13650,7 @@ impl MarketplaceRefreshHost for ProcessMarketplaceRefreshHost<'_> {
 /// the manifest's own name. `url` and `git` have no derivable name in legacy
 /// either, so they get the `temp_<ms>` spelling — which is why the rename step
 /// below always runs for them.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn marketplace_cache_entry_name(source: &Value, now_ms: u64) -> String {
     match source.get("source").and_then(Value::as_str) {
         Some("github") => source
@@ -13514,6 +13693,7 @@ pub fn marketplace_cache_entry_name(source: &Value, now_ms: u64) -> String {
 /// submodules stays resolvable. Non-fatal by contract — legacy logs a warning
 /// and continues — and skipped for sparse clones, which deliberately drop
 /// `--recurse-submodules`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn git_submodule_update(
     git: &str,
     cwd: &Path,
@@ -13557,6 +13737,7 @@ fn git_submodule_update(
 /// no `.git`, which is the stat-before-operate TOCTOU check legacy avoids by
 /// ordering the operations this way. On any pull failure the directory is
 /// removed and re-cloned once; there is no internal retry loop beyond that.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cache_marketplace_from_git(
     git_url: &str,
     cache_path: &Path,
@@ -13673,6 +13854,7 @@ pub fn cache_marketplace_from_git(
 /// `PluginMarketplaceSchema` gate every reader uses —
 /// [`parse_marketplace_manifest`] runs **before** the cache file is written, so
 /// a rejected marketplace leaves nothing behind for the next reader to choke on.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cache_marketplace_from_url(
     url: &str,
     cache_path: &Path,
@@ -13762,6 +13944,7 @@ pub fn cache_marketplace_from_url(
 /// subdirectory guard legacy applies before the `rm` (`:1710-1720`). A rename
 /// failure removes the temp tree rather than leaving two copies behind
 /// (`:1750-1766`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn materialize_marketplace_source(
     cache_dir: &Path,
     source: &Value,
@@ -13908,6 +14091,7 @@ pub fn materialize_marketplace_source(
 /// which is what blocks a network-level MITM on first contact. GitHub answers a
 /// successful `-T` with exit 1 and "successfully authenticated"; any other
 /// outcome (including the 3 s timeout or no `ssh` at all) means "use HTTPS".
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn github_ssh_likely_configured() -> bool {
     if !command_on_path("ssh") {
         return false;
@@ -13941,6 +14125,7 @@ fn github_ssh_likely_configured() -> bool {
 /// Register a marketplace that was materialized on disk, i.e. the config write
 /// `addMarketplaceSource` performs after `loadAndCacheMarketplace`
 /// (`marketplaceManager.ts:1913-1919`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn register_materialized_marketplace(
     config_root: &Path,
     source: &Value,
@@ -13966,6 +14151,7 @@ fn register_materialized_marketplace(
 ///
 /// The GitHub arm keeps legacy's SSH/HTTPS selection and its single fallback;
 /// a `git` source uses its URL verbatim (no fallback is available there).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn refresh_marketplace_source(
     source: &Value,
     install_location: &Path,
@@ -14064,6 +14250,7 @@ pub fn refresh_marketplace_source(
 /// The `addMarketplaceSource(OFFICIAL_MARKETPLACE_SOURCE)` leg the startup
 /// check calls when the GCS mirror fails and git is the fallback: clone
 /// `anthropics/claude-plugins-official` into `install_location` and register it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn add_official_marketplace_source(
     config_root: &Path,
     install_location: &Path,
@@ -14108,6 +14295,7 @@ pub fn add_official_marketplace_source(
 
 /// `fetchOfficialMarketplaceFromGcs` wired to the production transport, which
 /// is exactly what the startup host's `fetch_from_gcs` leg needs.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fetch_official_marketplace_from_gcs_production(
     install_location: &Path,
     cache_dir: &Path,
@@ -14143,6 +14331,7 @@ impl ProcessOfficialMarketplaceStartupHost<'static> {
     /// `diagnostics` directly, so a caller that swaps the sinks keeps the
     /// GCS-failure and git-fallback warnings on the same channel as the rest of
     /// the state machine's output.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn production(
         config_root: PathBuf,
         paths: crate::config::SettingsPaths,
@@ -14176,6 +14365,7 @@ impl ProcessOfficialMarketplaceStartupHost<'static> {
 impl ProcessMarketplaceRefreshHost<'static> {
     /// The refresh host the background autoupdate pass mounts, with the
     /// production GCS mirror, git/url materialization and process sinks.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn production(
         config_root: PathBuf,
         env: PluginDirEnv,
@@ -14217,10 +14407,12 @@ impl ProcessMarketplaceRefreshHost<'static> {
 // ===========================================================================
 
 /// `MAX_IGNORED_COUNT` (`lspRecommendation.ts:43`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_IGNORED_LSP_RECOMMENDATIONS: u32 = 5;
 
 /// `isOfficialMarketplace` (`lspRecommendation.ts:48-50`): the lowercased name
 /// is in `ALLOWED_OFFICIAL_MARKETPLACE_NAMES` (`schemas.ts:19-28`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_official_marketplace(name: &str) -> bool {
     ALLOWED_OFFICIAL_MARKETPLACE_NAMES.contains(&name.to_lowercase().as_str())
 }
@@ -14228,6 +14420,7 @@ pub fn is_official_marketplace(name: &str) -> bool {
 /// `LspPluginInfo` (`lspRecommendation.ts:160-166`) as the marketplace scan
 /// produces it: an entry name/description plus the inline LSP info.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LspRecommendationCandidate {
     pub plugin_id: String,
     pub plugin_name: String,
@@ -14239,6 +14432,7 @@ pub struct LspRecommendationCandidate {
 
 /// `LspPluginRecommendation` (`lspRecommendation.ts:29-38`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LspPluginRecommendation {
     pub plugin_id: String,
     pub plugin_name: String,
@@ -14253,6 +14447,7 @@ pub struct LspPluginRecommendation {
 /// dot of the basename with its leading dot, or `None` when there is no dot
 /// or the basename starts with it (Node's `extname` ignores a leading dot).
 /// Both separators are accepted because this CLI is Windows-targeted.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn recommendation_extension(file_path: &str) -> Option<String> {
     let name = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
     let dot = name.rfind('.')?;
@@ -14261,6 +14456,7 @@ fn recommendation_extension(file_path: &str) -> Option<String> {
 
 /// `isLspRecommendationsDisabled` (`lspRecommendation.ts:351-360`): explicit
 /// disable wins, otherwise the ignored count hitting the threshold does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_lsp_recommendations_disabled(disabled: bool, ignored_count: u32) -> bool {
     disabled || ignored_count >= MAX_IGNORED_LSP_RECOMMENDATIONS
 }
@@ -14268,6 +14464,7 @@ pub fn is_lsp_recommendations_disabled(disabled: bool, ignored_count: u32) -> bo
 /// `addToNeverSuggest`'s list update (`lspRecommendation.ts:307-322`): append
 /// unless already present, preserving order. `false` means the config did not
 /// change.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn add_lsp_never_plugin(never: &mut Vec<String>, plugin_id: &str) -> bool {
     if never.iter().any(|existing| existing == plugin_id) {
         return false;
@@ -14279,6 +14476,7 @@ pub fn add_lsp_never_plugin(never: &mut Vec<String>, plugin_id: &str) -> bool {
 /// `incrementIgnoredCount` (`lspRecommendation.ts:328-340`): the stored count
 /// plus one, saturating at `u32::MAX` (legacy is unbounded; the threshold is
 /// five, so the clamp is unreachable in practice).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn increment_lsp_ignored_count(count: u32) -> u32 {
     count.saturating_add(1)
 }
@@ -14294,6 +14492,7 @@ pub fn increment_lsp_ignored_count(count: u32) -> u32 {
 /// Deviations: `extensions` is a `BTreeSet` here, so the returned list is
 /// sorted rather than legacy's Set insertion order; candidate order is the
 /// caller's marketplace order, which legacy likewise preserves.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn lsp_recommendations_for_file(
     file_path: &str,
     candidates: &[LspRecommendationCandidate],

@@ -1,4 +1,4 @@
-//! The `/mcp` server manager, following doge's `MCPListPanel.tsx` and
+﻿//! The `/mcp` server manager, following doge's `MCPListPanel.tsx` and
 //! `MCPStdioServerMenu.tsx`.
 //!
 //! Rows are supplied by the caller from the live [`crate::mcp::McpRegistry`].
@@ -41,12 +41,14 @@ pub enum McpScope {
     User,
     Enterprise,
     ClaudeAi,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Agent,
     Dynamic,
     Other,
 }
 
 impl McpScope {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const ALL: [Self; 8] = [
         Self::Project,
         Self::Local,
@@ -235,6 +237,7 @@ impl McpDialogRow {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_scope(mut self, scope: McpScope) -> Self {
         self.scope = scope;
         self
@@ -318,6 +321,7 @@ impl McpDialogState {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn empty() -> Self {
         Self::load(Vec::new())
     }

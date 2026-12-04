@@ -1,4 +1,4 @@
-//! Port of the PowerShell **parser value layer** that
+﻿//! Port of the PowerShell **parser value layer** that
 //! [`super::powershell_security`] and the sibling PowerShell validators consume:
 //! the `ParsedPowerShellCommand` / `ParsedCommandElement` / `ParsedStatement`
 //! shapes from `src/utils/powershell/parser.ts`, plus the pure helpers
@@ -413,6 +413,7 @@ fn record_parse_failure(detail: impl Into<String>) {
 /// The last recorded parse failure, or `"no failed attempt recorded"` before
 /// anything has failed.  Read by the seam's own debug line and by the
 /// fail-closed test panic.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn last_parse_failure() -> String {
     LAST_PARSE_FAILURE
         .get()
@@ -1055,6 +1056,7 @@ pub struct PsSecurityFlags {
 
 /// `mapStatementType`: the 15 named statement types, everything else
 /// `UnknownStatementAst`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn map_statement_type(raw_type: &str) -> StatementType {
     match raw_type {
         "PipelineAst" => StatementType::PipelineAst,
@@ -1077,6 +1079,7 @@ pub fn map_statement_type(raw_type: &str) -> StatementType {
 
 /// `mapElementType`: raw .NET AST type name → our union. `expressionType`
 /// re-dispatches `CommandExpressionAst` onto the wrapped expression.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn map_element_type(raw_type: &str, expression_type: Option<&str>) -> CommandElementType {
     match raw_type {
         "ScriptBlockExpressionAst" => CommandElementType::ScriptBlock,
@@ -1110,6 +1113,7 @@ pub fn map_element_type(raw_type: &str, expression_type: Option<&str>) -> Comman
 ///
 /// `/^[A-Za-z]+-[A-Za-z][A-Za-z0-9_]*$/` → cmdlet; otherwise any `.` `\` `/`
 /// → application; otherwise unknown.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_command_name(name: &str) -> String {
     let bytes: Vec<char> = name.chars().collect();
     if is_cmdlet_shape(&bytes) {
@@ -1121,6 +1125,7 @@ pub fn classify_command_name(name: &str) -> String {
     "unknown".to_string()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_cmdlet_shape(chars: &[char]) -> bool {
     // ^[A-Za-z]+-        one or more ASCII letters, then a hyphen
     // [A-Za-z]           then a letter
@@ -1329,6 +1334,7 @@ pub fn get_all_commands(parsed: &PsParsed) -> Vec<&PsCommandElement> {
 
 /// `getAllRedirections` (`parser.ts:1507`) — statement-level plus the
 /// redirections attached to nested commands.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_all_redirections(parsed: &PsParsed) -> Vec<&PsRedirection> {
     let mut out = Vec::new();
     for statement in &parsed.statements {
@@ -1387,6 +1393,7 @@ pub fn has_command_named(parsed: &PsParsed, name: &str) -> bool {
 }
 
 /// `isSingleCommand` (`parser.ts:1594`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_single_command(parsed: &PsParsed) -> bool {
     match parsed.statements.first() {
         Some(stmt) if parsed.statements.len() == 1 => {
@@ -1413,6 +1420,7 @@ pub fn is_null_redirection_target(target: &str) -> bool {
 }
 
 /// `getFileRedirections` (`parser.ts:1713`) — non-merging, non-`$null` targets.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_file_redirections(parsed: &PsParsed) -> Vec<&PsRedirection> {
     get_all_redirections(parsed)
         .into_iter()
@@ -1425,6 +1433,7 @@ pub fn get_file_redirections(parsed: &PsParsed) -> Vec<&PsRedirection> {
 // ============================================================================
 
 /// `commandHasArg` (`parser.ts:1608`) — exact, case-insensitive arg match.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn command_has_arg(command: &PsCommandElement, arg: &str) -> bool {
     let lower_arg = arg.to_lowercase();
     command.args.iter().any(|a| a.to_lowercase() == lower_arg)
@@ -1557,6 +1566,7 @@ fn check_elements(cmd: &PsCommandElement, flags: &mut PsSecurityFlags) {
 /// `DEPTH_RULES` (`src/utils/shell/specPrefix.ts:22`). Legacy asks the bundled
 /// fig registry first; native builds have no registry, so this table is the
 /// whole depth oracle there — and therefore here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DEPTH_RULES: &[(&str, usize)] = &[
     ("rg", 2),
     ("pre-commit", 2),
@@ -1574,6 +1584,7 @@ const DEPTH_RULES: &[(&str, usize)] = &[
 /// Roots whose fig spec declares subcommands. The spec registry is absent
 /// here, so without this set the bare-root guard would suggest `git` — a
 /// wildcard that auto-allows `git push --force`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const SUBCOMMAND_ROOTS: &[&str] = &[
     "git",
     "npm",
@@ -1597,6 +1608,7 @@ const SUBCOMMAND_ROOTS: &[&str] = &[
 /// `NEVER_SUGGEST` (`src/utils/powershell/dangerousCmdlets.ts:158`), expanded
 /// from the validator lists in the same file. Aliases are added below from
 /// [`common_aliases`], matching `aliasesOf`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const NEVER_SUGGEST_CORE: &[&str] = &[
     // SHELLS_AND_SPAWNERS
     "pwsh",
@@ -1682,6 +1694,7 @@ const NEVER_SUGGEST_CORE: &[&str] = &[
 
 /// [`NEVER_SUGGEST_CORE`] plus every alias whose canonical target is in the
 /// set (`dangerousCmdlets.ts:184`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn never_suggest() -> &'static HashMap<&'static str, ()> {
     static SET: OnceLock<HashMap<&'static str, ()>> = OnceLock::new();
     SET.get_or_init(|| {
@@ -1697,10 +1710,12 @@ fn never_suggest() -> &'static HashMap<&'static str, ()> {
     })
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_never_suggested(name: &str) -> bool {
     never_suggest().contains_key(name.to_ascii_lowercase().as_str())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn depth_rule(key: &str) -> Option<usize> {
     DEPTH_RULES
         .iter()
@@ -1708,6 +1723,7 @@ fn depth_rule(key: &str) -> Option<usize> {
         .map(|(_, depth)| *depth)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_subcommand_root(name: &str) -> bool {
     SUBCOMMAND_ROOTS.iter().any(|root| *root == name)
 }
@@ -1715,6 +1731,7 @@ fn is_subcommand_root(name: &str) -> bool {
 /// `findFirstSubcommand` (`specPrefix.ts:71`) without a spec: the first
 /// non-flag argument. Flag values are indistinguishable from positionals here,
 /// so a value is treated as the subcommand just as legacy does with a null spec.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn first_subcommand(args: &[String]) -> Option<&str> {
     args.iter()
         .find(|arg| !arg.is_empty() && !arg.starts_with('-'))
@@ -1723,6 +1740,7 @@ fn first_subcommand(args: &[String]) -> Option<&str> {
 
 /// `calculateDepth` (`specPrefix.ts:150`) on the null-spec path: the
 /// (command, first subcommand) rule, then the command rule, then 2.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn static_max_depth(command_lower: &str, args: &[String]) -> usize {
     if let Some(subcommand) = first_subcommand(args) {
         let key = format!("{command_lower} {}", subcommand.to_ascii_lowercase());
@@ -1735,6 +1753,7 @@ fn static_max_depth(command_lower: &str, args: &[String]) -> usize {
 
 /// `shouldStopAtArg` (`specPrefix.ts:222`): paths, dotted filenames and URLs
 /// end the prefix.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn stops_at_arg(arg: &str) -> bool {
     if arg.starts_with("http://") || arg.starts_with("https://") || arg.starts_with("ftp://") {
         return true;
@@ -1747,6 +1766,7 @@ fn stops_at_arg(arg: &str) -> bool {
 
 /// `buildPrefix` (`specPrefix.ts:101`) on the null-spec path: the command plus
 /// literal args up to the depth, stopping at the first flag.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn build_static_prefix(name: &str, args: &[String]) -> String {
     let command_lower = name.to_ascii_lowercase();
     let max_depth = static_max_depth(&command_lower, args);
@@ -1769,6 +1789,7 @@ fn build_static_prefix(name: &str, args: &[String]) -> String {
 /// `extractPrefixFromElement` (`staticPrefix.ts:25`): cmdlets suggest their
 /// name; external commands suggest command plus literal args; anything dynamic
 /// or never-suggested has no prefix.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn extract_prefix_from_element(cmd: &PsCommandElement) -> Option<String> {
     if cmd.name_type == "application" {
         return None;
@@ -1801,6 +1822,7 @@ fn extract_prefix_from_element(cmd: &PsCommandElement) -> Option<String> {
     Some(prefix)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn first_command_ast(parsed: &PsParsed) -> Option<&PsCommandElement> {
     get_all_commands(parsed)
         .into_iter()
@@ -1810,6 +1832,7 @@ fn first_command_ast(parsed: &PsParsed) -> Option<&PsCommandElement> {
 /// `getCommandPrefixStatic` (`staticPrefix.ts:153`) over an already-parsed
 /// command. `None` means no safe suggestion; the outer `Option` of the
 /// public seam means the parse itself failed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn command_prefix_from_parsed(parsed: &PsParsed) -> Option<String> {
     extract_prefix_from_element(first_command_ast(parsed)?)
 }
@@ -1817,6 +1840,7 @@ pub fn command_prefix_from_parsed(parsed: &PsParsed) -> Option<String> {
 /// `getCommandPrefixStatic` (`staticPrefix.ts:153`). `None` when the parse
 /// failed, mirroring legacy's `null` for an invalid AST; `Some(None)` when the
 /// command parsed but no safe prefix exists.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_command_prefix_static(command: &str) -> Option<Option<String>> {
     let parsed = parse_power_shell_command(command)?;
     if !parsed.valid {
@@ -1827,6 +1851,7 @@ pub fn get_command_prefix_static(command: &str) -> Option<Option<String>> {
 
 /// `wordAlignedLCP` (`staticPrefix.ts:275`): common leading words,
 /// case-insensitive comparison, first string's casing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn word_aligned_lcp(strings: &[String]) -> String {
     let Some(first) = strings.first() else {
         return String::new();
@@ -1853,6 +1878,7 @@ fn word_aligned_lcp(strings: &[String]) -> String {
 /// `getCompoundCommandPrefixesStatic` (`staticPrefix.ts:183`) over an
 /// already-parsed command: per-subcommand prefixes collapsed by word-aligned
 /// LCP within each root group.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn compound_command_prefixes_from_parsed<F>(
     parsed: &PsParsed,
     exclude_subcommand: F,
@@ -1907,6 +1933,7 @@ where
 
 /// `getCompoundCommandPrefixesStatic` (`staticPrefix.ts:183`). A failed parse
 /// yields no suggestions.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_compound_command_prefixes_static<F>(command: &str, exclude_subcommand: F) -> Vec<String>
 where
     F: Fn(&PsCommandElement) -> bool,

@@ -1,4 +1,4 @@
-
+﻿
 //! The pure display formatters of `src/utils/format.ts` (and the one function
 //! of `src/utils/formatBriefTimestamp.ts`), gathered under one named owner.
 //!
@@ -111,18 +111,21 @@ pub fn format_file_size(size_in_bytes: f64) -> String {
 /// `formatSecondsShort` (`src/utils/format.ts:30-32`): seconds with one
 /// decimal, always — unlike [`format_duration`], which floors sub-minute
 /// values. `1` ms is `"0.0s"`, not `"1s"`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_seconds_short(ms: f64) -> String {
     format!("{}s", to_fixed(ms / 1000.0, 1))
 }
 
 /// Options for [`format_duration_with`] (`src/utils/format.ts:34-95`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DurationOptions {
     pub hide_trailing_zeros: bool,
     pub most_significant_only: bool,
 }
 
 /// `formatDuration` (`src/utils/format.ts:34-95`) with legacy's default options.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_duration(ms: f64) -> String {
     format_duration_with(ms, DurationOptions::default())
 }
@@ -133,6 +136,7 @@ pub fn format_duration(ms: f64) -> String {
 /// `"0s"`), except a sub-millisecond duration, which keeps one decimal through
 /// `toFixed(1)`. At a minute and above, seconds are `Math.round`ed and the
 /// carry propagates (`59.5 s` → `"1m 0s"`, `23:59:59.5` → `"1d 0h 0m"`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_duration_with(ms: f64, options: DurationOptions) -> String {
     if ms < 60_000.0 {
         if ms == 0.0 {
@@ -267,6 +271,7 @@ pub fn format_number(number: f64) -> String {
 
 /// `formatTokens` (`src/utils/format.ts:133-135`): [`format_number`] with the
 /// first `.0` removed, so `1000` → `"1k"` and `12345` → `"12.3k"`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_tokens(count: f64) -> String {
     format_number(count).replacen(".0", "", 1)
 }
@@ -277,6 +282,7 @@ pub fn format_tokens(count: f64) -> String {
 
 /// `RelativeTimeStyle` (`src/utils/format.ts:137`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum RelativeStyle {
     Long,
     Short,
@@ -286,6 +292,7 @@ pub enum RelativeStyle {
 
 /// `numeric` (`src/utils/format.ts:141`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum RelativeNumeric {
     #[default]
     Always,
@@ -294,11 +301,13 @@ pub enum RelativeNumeric {
 
 /// `RelativeTimeOptions` (`src/utils/format.ts:139-142`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RelativeTimeOptions {
     pub style: RelativeStyle,
     pub numeric: RelativeNumeric,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const RELATIVE_INTERVALS: [(i64, &str, &str); 7] = [
     (31_536_000, "year", "y"),
     (2_592_000, "month", "mo"),
@@ -309,6 +318,7 @@ const RELATIVE_INTERVALS: [(i64, &str, &str); 7] = [
     (1, "second", "s"),
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn relative_long(value: i64, unit: &str, numeric: RelativeNumeric) -> String {
     if numeric == RelativeNumeric::Auto {
         if unit == "second" && value == 0 {
@@ -342,6 +352,7 @@ fn relative_long(value: i64, unit: &str, numeric: RelativeNumeric) -> String {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn relative_short(value: i64, unit: &str, numeric: RelativeNumeric) -> String {
     if numeric == RelativeNumeric::Auto {
         if unit == "second" && value == 0 {
@@ -398,10 +409,12 @@ fn relative_short(value: i64, unit: &str, numeric: RelativeNumeric) -> String {
 ///
 /// `date_ms`/`now_ms` are epoch milliseconds; the difference is truncated
 /// toward zero before the unit is chosen, exactly like `Math.trunc`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_relative_time(date_ms: i64, now_ms: i64) -> String {
     format_relative_time_with(date_ms, now_ms, RelativeTimeOptions::default())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_relative_time_with(
     date_ms: i64,
     now_ms: i64,
@@ -441,10 +454,12 @@ pub fn format_relative_time_with(
 }
 
 /// `formatRelativeTimeAgo` (`src/utils/format.ts:186-198`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_relative_time_ago(date_ms: i64, now_ms: i64) -> String {
     format_relative_time_ago_with(date_ms, now_ms, RelativeTimeOptions::default())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_relative_time_ago_with(
     date_ms: i64,
     now_ms: i64,
@@ -463,6 +478,7 @@ pub fn format_relative_time_ago_with(
 
 /// The fields `formatLogMetadata` reads (`src/utils/format.ts:203-212`).
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LogMetadata<'a> {
     pub modified_ms: i64,
     pub message_count: u64,
@@ -474,6 +490,7 @@ pub struct LogMetadata<'a> {
     pub pr_repository: Option<&'a str>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn push_truthy<'a>(parts: &mut Vec<String>, value: Option<&'a str>, prefix: &str) {
     if let Some(value) = value.filter(|value| !value.is_empty()) {
         parts.push(format!("{prefix}{value}"));
@@ -484,6 +501,7 @@ fn push_truthy<'a>(parts: &mut Vec<String>, value: Option<&'a str>, prefix: &str
 /// `" · "`. The relative time uses `style: 'short'`, which legacy then renders
 /// through its hard-coded `'long'` table — so the first field reads
 /// `"5 seconds ago"`, not the log selector's `"5 sec. ago"`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_log_metadata(log: &LogMetadata, now_ms: i64) -> String {
     let size_or_count = match log.file_size {
         Some(size) => format_file_size(size),
@@ -517,6 +535,7 @@ pub fn format_log_metadata(log: &LogMetadata, now_ms: i64) -> String {
 // Reset time — `src/utils/format.ts:238-298`
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn clock(hour: u32, minute: u32, include_minute: bool) -> String {
     let hour_12 = match hour % 12 {
         0 => 12,
@@ -534,6 +553,7 @@ fn clock(hour: u32, minute: u32, include_minute: bool) -> String {
 /// it: the IANA name is available through ICU/`TZ` and not through chrono, so
 /// only an explicitly exported `TZ` is returned. Callers that need the label
 /// (the rate-limit UI does) pass it to [`format_reset_time_at`] instead.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn local_timezone_label() -> Option<String> {
     std::env::var("TZ")
         .ok()
@@ -542,6 +562,7 @@ fn local_timezone_label() -> Option<String> {
 }
 
 /// `formatResetTime` (`src/utils/format.ts:238-289`) with the process clock.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_reset_time(
     timestamp_in_seconds: Option<i64>,
     show_timezone: bool,
@@ -562,6 +583,7 @@ pub fn format_reset_time(
 /// Resets more than 24 hours away print a date (`"Nov 13, 8:55pm"`); a minute of
 /// `0` is omitted (`"Nov 13, 9pm"`). Within 24 hours only the time is printed,
 /// and `show_time` is ignored in that branch — legacy behaves the same way.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_reset_time_at<Tz: TimeZone>(
     now: DateTime<Tz>,
     timestamp_in_seconds: Option<i64>,
@@ -618,6 +640,7 @@ pub fn format_reset_time_at<Tz: TimeZone>(
 /// `new Date(invalid)` is `Invalid Date`, whose timestamp is `NaN`; legacy's
 /// falsy check then formats `undefined`, so the literal `"undefined"` is the
 /// parity result rather than an empty string.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_reset_text(resets_at: &str, show_timezone: bool, show_time: bool) -> String {
     let timestamp = parse_local_date(resets_at).map(|date| date.timestamp());
     format_reset_time(timestamp, show_timezone, show_time).unwrap_or_else(|| "undefined".to_owned())
@@ -627,6 +650,7 @@ pub fn format_reset_text(resets_at: &str, show_timezone: bool, show_time: bool) 
 // Brief timestamps — `src/utils/formatBriefTimestamp.ts:16-51`
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_local_date(text: &str) -> Option<DateTime<Local>> {
     if let Ok(parsed) = DateTime::parse_from_rfc3339(text) {
         return Some(parsed.with_timezone(&Local));
@@ -640,6 +664,7 @@ fn parse_local_date(text: &str) -> Option<DateTime<Local>> {
         .or_else(|| Local.from_local_datetime(&naive).single())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_date_at<Tz: TimeZone>(text: &str, now: &DateTime<Tz>) -> Option<DateTime<Tz>> {
     if let Ok(parsed) = DateTime::parse_from_rfc3339(text) {
         return Some(parsed.with_timezone(&now.timezone()));
@@ -651,12 +676,14 @@ fn parse_date_at<Tz: TimeZone>(text: &str, now: &DateTime<Tz>) -> Option<DateTim
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum BriefClock {
     TwelveHour,
     TwentyFourHour,
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum BriefWeekShape {
     WeekdaySpaceTime,
     WeekdayCommaTime,
@@ -665,6 +692,7 @@ enum BriefWeekShape {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum BriefDateShape {
     MonthDay,
     DayMonth,
@@ -677,6 +705,7 @@ enum BriefDateShape {
 /// clock, the names, the within-week layout and the older-date layout. Every
 /// row below was read off the legacy module's `toLocaleString` output.
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct BriefLocale {
     weekdays: [&'static str; 7],
     months: [&'static str; 12],
@@ -685,6 +714,7 @@ struct BriefLocale {
     date: BriefDateShape,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BRIEF_EN_US: BriefLocale = BriefLocale {
     weekdays: [
         "Sunday",
@@ -703,6 +733,7 @@ const BRIEF_EN_US: BriefLocale = BriefLocale {
     date: BriefDateShape::MonthDay,
 };
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BRIEF_EN_GB: BriefLocale = BriefLocale {
     months: [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec",
@@ -712,6 +743,7 @@ const BRIEF_EN_GB: BriefLocale = BriefLocale {
     ..BRIEF_EN_US
 };
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BRIEF_DE: BriefLocale = BriefLocale {
     weekdays: [
         "Sonntag",
@@ -731,6 +763,7 @@ const BRIEF_DE: BriefLocale = BriefLocale {
     date: BriefDateShape::DayMonthDot,
 };
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BRIEF_FR: BriefLocale = BriefLocale {
     weekdays: [
         "dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
@@ -744,6 +777,7 @@ const BRIEF_FR: BriefLocale = BriefLocale {
     date: BriefDateShape::DayMonth,
 };
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BRIEF_ES: BriefLocale = BriefLocale {
     weekdays: [
         "domingo",
@@ -762,6 +796,7 @@ const BRIEF_ES: BriefLocale = BriefLocale {
     date: BriefDateShape::DayMonthComma,
 };
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BRIEF_RU: BriefLocale = BriefLocale {
     weekdays: [
         "воскресенье",
@@ -791,6 +826,7 @@ const BRIEF_RU: BriefLocale = BriefLocale {
     date: BriefDateShape::DayMonthComma,
 };
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BRIEF_JA: BriefLocale = BriefLocale {
     weekdays: [
         "日曜日",
@@ -809,6 +845,7 @@ const BRIEF_JA: BriefLocale = BriefLocale {
     date: BriefDateShape::MonthDayWeekday,
 };
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BRIEF_ZH_CN: BriefLocale = BriefLocale {
     weekdays: [
         "星期日",
@@ -831,6 +868,7 @@ const BRIEF_ZH_CN: BriefLocale = BriefLocale {
 /// `src/utils/formatBriefTimestamp.ts:57-78`): `LC_ALL` > `LC_TIME` > `LANG`,
 /// the first non-empty value wins, `C`/`POSIX` and malformed values mean "no
 /// explicit locale".
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn brief_locale_tag(
     lc_all: Option<&str>,
     lc_time: Option<&str>,
@@ -869,6 +907,7 @@ fn brief_locale_tag(
     Some(tag)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn brief_locale_from_env() -> Option<String> {
     brief_locale_tag(
         std::env::var("LC_ALL").ok().as_deref(),
@@ -877,6 +916,7 @@ fn brief_locale_from_env() -> Option<String> {
     )
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn brief_locale_profile(tag: Option<&str>) -> &'static BriefLocale {
     let Some(tag) = tag else {
         return &BRIEF_EN_US;
@@ -897,6 +937,7 @@ fn brief_locale_profile(tag: Option<&str>) -> &'static BriefLocale {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn brief_time(hour: u32, minute: u32, clock: BriefClock) -> String {
     match clock {
         BriefClock::TwelveHour => {
@@ -911,6 +952,7 @@ fn brief_time(hour: u32, minute: u32, clock: BriefClock) -> String {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn format_brief_at<Tz: TimeZone>(
     date: DateTime<Tz>,
     now: &DateTime<Tz>,
@@ -946,12 +988,14 @@ fn format_brief_at<Tz: TimeZone>(
 
 /// `formatBriefTimestamp` (`src/utils/formatBriefTimestamp.ts:16-51`) at the
 /// process's current time, using the POSIX locale env chain.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_brief_timestamp(iso_string: &str) -> String {
     format_brief_timestamp_with_locale(iso_string, Local::now(), brief_locale_from_env().as_deref())
 }
 
 /// `formatBriefTimestamp` with an injected `now`; the locale still comes from
 /// the env chain.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_brief_timestamp_at<Tz: TimeZone>(iso_string: &str, now: DateTime<Tz>) -> String {
     format_brief_timestamp_with_locale(iso_string, now, brief_locale_from_env().as_deref())
 }
@@ -962,6 +1006,7 @@ pub fn format_brief_timestamp_at<Tz: TimeZone>(iso_string: &str, now: DateTime<T
 /// `"Sunday 4:15 PM"`; older → `"Friday, Feb 20, 4:30 PM"`. An invalid timestamp
 /// returns `""` (`:21-23`). `None` (an unset/`C`/`POSIX`/unsupported locale)
 /// keeps the en-US shape; see the module note.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_brief_timestamp_with_locale<Tz: TimeZone>(
     iso_string: &str,
     now: DateTime<Tz>,

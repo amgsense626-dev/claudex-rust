@@ -1,4 +1,4 @@
-
+﻿
 //! Reversible compatibility mapping between the legacy Doge provider store
 //! and the Rust-native settings profile - audit step 3 of
 //! `docs/rust-rewrite/DOGE_CONFIG_AUDIT.md` ("explicit compatibility source
@@ -138,6 +138,7 @@ pub struct ImportTarget {
     /// Native home (`CLAUDEX_CONFIG_DIR` else `~/.claudex`).
     pub native_home: PathBuf,
     /// Whether `CLAUDEX_CONFIG_DIR` was pinned by the user (an isolated home).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub pinned_home: bool,
 }
 
@@ -187,6 +188,7 @@ pub fn resolve_import_target(allow_pinned: bool) -> anyhow::Result<ImportTarget>
 /// When `CLAUDEX_CONFIG_DIR` is pinned the import is allowed ONLY if the
 /// caller explicitly supplied a legacy path; a default-home lookup would
 /// borrow a different user's legacy home into an isolated native home.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn check_pinned_home_guard(allow_pinned: bool) -> anyhow::Result<()> {
     let pinned =
         std::env::var_os("CLAUDEX_CONFIG_DIR").is_some_and(|value| !value.as_os_str().is_empty());
@@ -218,6 +220,7 @@ pub fn check_pinned_home_guard(allow_pinned: bool) -> anyhow::Result<()> {
 /// `filter_settings_env` is deliberately NOT applied: legacy's host-managed
 /// provider filtering (`:46-60`) is a source-level policy this module does not
 /// own, and `config.rs` already implements it (`is_provider_managed_env_var`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn apply_provider_env_with_layers(
     env: &mut BTreeMap<String, String>,
     global_env: Option<&Value>,
@@ -246,6 +249,7 @@ pub fn apply_provider_env_with_layers(
 /// over the defaults with no schema and no `safeParse`, and the settings document
 /// is coerced by `z.coerce.string()` (`types.ts:35`). Neither throws, so dropping
 /// the value is a plain porting gap rather than a recorded divergence.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn apply_env_layer(env: &mut BTreeMap<String, String>, document: Option<&Value>) {
     let Some(values) = document.and_then(Value::as_object) else {
         return;
@@ -258,12 +262,14 @@ fn apply_env_layer(env: &mut BTreeMap<String, String>, document: Option<&Value>)
 /// Legacy `applyPersistedCustomApiEndpointEnv` (`managedEnv.ts:204-221`): the
 /// selected provider's route CLEARS these three vars first, then re-applies
 /// only nonempty values. Pure over a map so tests never touch `process::env`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PROVIDER_ENV_KEYS: [&str; 3] = ["ANTHROPIC_BASE_URL", "DOGE_API_KEY", "ANTHROPIC_MODEL"];
 
 /// Parse the two legacy JSON documents with the legacy failure semantics:
 /// `plainTextStorage.read` returns null on any read/parse failure
 /// (`plainTextStorage.ts:21-32`) and the global config falls back to its
 /// defaults, so a broken file behaves exactly like an absent one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_legacy_documents(credentials_src: &str, global_src: &str) -> (Value, Value) {
     (
         serde_json::from_str(credentials_src).unwrap_or(Value::Null),
@@ -530,6 +536,7 @@ const KNOWN_LEGACY_KEYS: [&str; 8] = [
     "savedModels",
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn one_string(entry: &Value, key: &str) -> Option<String> {
     entry.get(key).and_then(Value::as_str).map(str::to_owned)
 }
@@ -619,6 +626,7 @@ fn import_entry(entry: &Value) -> (Value, Option<Value>) {
 /// Export: Rust settings documents -> the merged legacy providers document.
 /// `Err` (never a partial rewrite) for anything the importer could not
 /// produce, so a hand-mangled profile cannot silently change shape.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn export_legacy_providers(
     settings_file: &Value,
     secure_entries: &[Value],
@@ -645,6 +653,7 @@ pub fn export_legacy_providers(
     Ok(Value::Object(doc))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn export_entry(profile: &Value, secure_entries: &[Value]) -> std::result::Result<Value, String> {
     let obj = profile
         .as_object()
@@ -738,6 +747,7 @@ fn export_entry(profile: &Value, secure_entries: &[Value]) -> std::result::Resul
 /// clear the three provider vars, then set nonempty strings. The selected
 /// entry comes from the legacy document merge, so this is exactly the
 /// `readCurrentCustomApiProvider()` value feeding `applyPersisted...`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn apply_persisted_provider_env(env: &mut BTreeMap<String, String>, entry: Option<&Value>) {
     for key in PROVIDER_ENV_KEYS {
         env.remove(key);

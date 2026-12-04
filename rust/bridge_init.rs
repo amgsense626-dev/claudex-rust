@@ -1,4 +1,4 @@
-//! Port of `src/bridge/initReplBridge.ts` (569 lines).
+﻿//! Port of `src/bridge/initReplBridge.ts` (569 lines).
 //!
 //! REPL-specific wrapper around `initBridgeCore`. Owns the parts that read
 //! bootstrap state — gates, cwd, session ID, git context, OAuth, title
@@ -57,11 +57,14 @@ use crate::words::{Rng, generate_short_word_slug};
 pub const TITLE_MAX_LEN: usize = 50;
 
 /// `generateSessionTitle(input, AbortSignal.timeout(15_000))` — `initReplBridge.ts:347`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TITLE_GENERATION_TIMEOUT_MS: u64 = 15_000;
 
 /// Default for `tengu_bridge_initial_history_cap` — `initReplBridge.ts:399`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INITIAL_HISTORY_CAP_DEFAULT: u64 = 200;
 /// Refresh TTL for the same GrowthBook value — `initReplBridge.ts:400`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INITIAL_HISTORY_CAP_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// Stored OAuth records and the legacy secure-storage sidecar are small JSON
@@ -98,6 +101,7 @@ fn read_private_json_document(path: &std::path::Path) -> Option<serde_json::Valu
 }
 
 /// `MAX_CONVERSATION_TEXT` — `src/utils/sessionTitle.ts:26`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_CONVERSATION_TEXT: usize = 1000;
 
 // `SYNTHETIC_MESSAGES` — `src/utils/messages.ts:302-308`.
@@ -118,6 +122,7 @@ const SYNTHETIC_MESSAGES: [&str; 5] = [
 /// `BridgeState` — `src/bridge/replBridge.ts:83`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BridgeState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Ready,
     Connected,
     Reconnecting,
@@ -133,6 +138,7 @@ pub enum BridgeWorkerType {
 
 impl BridgeWorkerType {
     /// The opaque `metadata.worker_type` string the backend receives.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             BridgeWorkerType::ClaudeCode => "claude_code",
@@ -145,6 +151,7 @@ impl BridgeWorkerType {
 /// `onSetPermissionMode` verdict (`initReplBridge.ts:73-75`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetPermissionModeResult {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Ok,
     Err(String),
 }
@@ -190,6 +197,7 @@ impl BridgeMessage {
     }
 
     /// Convenience constructor for a plain assistant text message.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn assistant_text(text: &str) -> Self {
         Self {
             message_type: "assistant".to_string(),
@@ -204,6 +212,7 @@ impl BridgeMessage {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MessageContent {
     Text(String),
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Blocks(Vec<ContentBlock>),
     #[default]
     Other,
@@ -217,6 +226,7 @@ pub struct ContentBlock {
 }
 
 impl ContentBlock {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn text(text: &str) -> Self {
         Self {
             block_type: "text".to_string(),
@@ -306,6 +316,7 @@ pub struct BridgeSkip {
 /// Pass-through callbacks. Legacy hands these to the core unchanged.
 pub struct BridgeCallbacks {
     /// `onInboundMessage?: (msg: SDKMessage) => void | Promise<void>`
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub on_inbound_message: Option<Box<dyn FnMut(serde_json::Value)>>,
     /// `onPermissionResponse?: (response: SDKControlResponse) => void`
     pub on_permission_response: Option<Box<dyn FnMut(serde_json::Value)>>,
@@ -393,6 +404,7 @@ impl InitBridgeOptions {
 /// `getAccessToken`, `onAuth401`, `toSDKMessages`, `getPollIntervalConfig`)
 /// are assembled by the wiring lane from [`BridgeDeps`].
 pub struct BridgeCoreParams {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub dir: String,
     pub machine_name: String,
     pub branch: String,
@@ -414,6 +426,7 @@ pub struct BridgeCoreParams {
 /// `initReplBridge.ts:445-475`. Note that `previouslyFlushedUUIDs` is
 /// deliberately absent (comment at `initReplBridge.ts:455-462`).
 pub struct EnvLessBridgeParams {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub base_url: String,
     pub org_uuid: String,
     pub title: String,
@@ -428,7 +441,9 @@ pub struct EnvLessBridgeParams {
 /// Result of [`init_repl_bridge`].
 pub enum InitBridgeOutcome {
     Skipped(BridgeSkip),
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     EnvBased(BridgeCoreParams),
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     EnvLess(EnvLessBridgeParams),
 }
 
@@ -485,6 +500,7 @@ pub trait BridgeDeps {
     fn hostname(&mut self) -> String;
     /// `generateSessionTitle(input, 15s)` — `src/utils/sessionTitle.ts:79`.
     /// Never rejects; returns `None` on failure.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn generate_session_title(&mut self, input: &str) -> Option<String>;
     /// Fire-and-forget `updateBridgeSessionTitle(...).catch(() => {})`.
     fn update_bridge_session_title(&mut self, bridge_session_id: &str, title: &str);
@@ -1172,6 +1188,7 @@ fn emit_skip<D: BridgeDeps>(
 /// message and stops when it returns `true`. `getCurrentTitle` is
 /// [`TitleDeriver::current_title`].
 pub struct TitleDeriver {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     title: String,
     has_title: bool,
     has_explicit_title: bool,
@@ -1185,6 +1202,7 @@ pub struct TitleDeriver {
 /// these asynchronously; [`TitleDeriver::finish_generation`] applies the
 /// post-await guards so out-of-order resolution is testable.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TitleGeneration {
     pub generation: u64,
     pub at_count: u32,
@@ -1196,6 +1214,7 @@ impl TitleDeriver {
     /// Construction for the transport-pairing lane (`bridge_repl`): the
     /// wrapper computes the title outside this module, so the pairing layer
     /// builds the deriver directly.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn for_pairing(title: String) -> Self {
         Self::new(title, false, false, None)
     }
@@ -1356,6 +1375,7 @@ impl TitleDeriver {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn current_session_title_present<D: BridgeDeps>(deps: &mut D) -> bool {
     match deps.session_id() {
         Some(session_id) => deps
@@ -1517,6 +1537,7 @@ pub fn is_synthetic_message(message: &BridgeMessage) -> bool {
 }
 
 /// `extractConversationText(messages)` — `src/utils/sessionTitle.ts:33`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_conversation_text(messages: &[BridgeMessage]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for message in messages {
@@ -1559,6 +1580,7 @@ pub fn extract_conversation_text(messages: &[BridgeMessage]) -> String {
 ///
 /// Returns messages from the last `system`/`compact_boundary` message onward
 /// (inclusive). The `HISTORY_SNIP` projection is not ported (see module doc).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn messages_after_compact_boundary(messages: &[BridgeMessage]) -> Vec<BridgeMessage> {
     let boundary = messages.iter().rposition(|message| {
         message.message_type == "system" && message.subtype.as_deref() == Some("compact_boundary")
@@ -1653,6 +1675,7 @@ fn take_first_utf16_units(text: &str, max_units: usize) -> String {
     output
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn take_last_utf16_units(text: &str, max_units: usize) -> String {
     let mut used = 0;
     let mut start = text.len();

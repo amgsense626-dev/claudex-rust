@@ -1,4 +1,4 @@
-//! Runtime wiring for `src/services/PromptSuggestion/` on the TUI prompt path.
+﻿//! Runtime wiring for `src/services/PromptSuggestion/` on the TUI prompt path.
 //!
 //! `crate::prompt_suggestion` is the ported decision core. This module is the
 //! half that makes it a capability: the gate the prompt input consults, the
@@ -473,6 +473,7 @@ impl PromptSuggestionController {
 
     /// `markAccepted` (`usePromptSuggestion.ts:81`): only meaningful once a
     /// suggestion has been shown.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn mark_accepted(&mut self, now_ms: u64) {
         if self.slot.shown_at > 0 {
             self.slot.accepted_at = now_ms;

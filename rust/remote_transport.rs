@@ -1,4 +1,4 @@
-//! Concrete CLI transports - port of `src/cli/transports/`.
+﻿//! Concrete CLI transports - port of `src/cli/transports/`.
 //!
 //! # What is ported here
 //!
@@ -109,46 +109,65 @@ use crate::structured_io::{IoTransport, RemoteTransport};
 // ---------------------------------------------------------------------------
 
 /// `SSETransport.ts:16`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const RECONNECT_BASE_DELAY_MS: u64 = 1_000;
 /// `SSETransport.ts:17`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const RECONNECT_MAX_DELAY_MS: u64 = 30_000;
 /// `SSETransport.ts:19` - time budget for reconnect attempts (10 minutes).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const RECONNECT_GIVE_UP_MS: u64 = 600_000;
 /// `SSETransport.ts:21` - keepalives arrive every 15s, dead after 45s.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const LIVENESS_TIMEOUT_MS: u64 = 45_000;
 /// `SSETransport.ts:27` - permanent server-side rejections.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PERMANENT_HTTP_CODES: [u16; 3] = [401, 403, 404];
 /// `SSETransport.ts:30`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POST_MAX_RETRIES: u32 = 10;
 /// `SSETransport.ts:31`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POST_BASE_DELAY_MS: u64 = 500;
 /// `SSETransport.ts:32`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POST_MAX_DELAY_MS: u64 = 8_000;
 /// Total wall-clock budget for one `write_message` retry run. The legacy retry
 /// schedule tops out around 48s; this caps pathological configurations and
 /// lets `close()` stop one within a bounded time.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POST_RETRY_BUDGET_MS: u64 = 60_000;
 /// Per-attempt bound on `request.send()`, mirroring the Hybrid POST timeout.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POST_REQUEST_TIMEOUT_MS: u64 = HYBRID_POST_TIMEOUT_MS;
 
 /// `HybridTransport.ts:12`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const BATCH_FLUSH_INTERVAL_MS: u64 = 100;
 /// `HybridTransport.ts:15`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const HYBRID_POST_TIMEOUT_MS: u64 = 15_000;
 /// `HybridTransport.ts:22`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLOSE_GRACE_MS: u64 = 3_000;
 /// `HybridTransport.ts:79`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const HYBRID_MAX_BATCH_SIZE: usize = 500;
 /// `HybridTransport.ts:85`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const HYBRID_MAX_QUEUE_SIZE: usize = 100_000;
 /// `HybridTransport.ts:86`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const HYBRID_BASE_DELAY_MS: u64 = 500;
 /// `HybridTransport.ts:87`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const HYBRID_MAX_DELAY_MS: u64 = 8_000;
 /// `HybridTransport.ts:88`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const HYBRID_JITTER_MS: u64 = 1_000;
 
 /// `WebSocketTransport.ts:20`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const WS_KEEP_ALIVE_FRAME: &str = "{\"type\":\"keep_alive\"}\n";
 /// `WebSocketTransport.ts:23`.
 pub const WS_BASE_RECONNECT_DELAY_MS: u64 = 1_000;
@@ -163,11 +182,13 @@ pub const PERMANENT_CLOSE_CODES: [u16; 3] = [1002, 4001, 4003];
 /// Inbound event queue bound for SSE. A consumer that stops reading applies
 /// backpressure to the network reader instead of letting an unbounded channel
 /// grow with every frame.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SSE_INBOUND_QUEUE_CAPACITY: usize = 1024;
 /// Inbound frame queue bound for WebSocket transports.
 pub const WS_INBOUND_QUEUE_CAPACITY: usize = 1024;
 
 /// `utils/userAgent.ts`'s `getClaudeCodeUserAgent` (`policy_limits.rs:162`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn claude_code_user_agent() -> String {
     crate::policy_limits::claude_code_user_agent()
 }
@@ -248,6 +269,7 @@ fn next_sse_boundary(buffer: &str) -> Option<(usize, usize)> {
 /// Undecoded-tail budget used by [`SseTransport`]'s read loop. Keeping this
 /// below the peer-visible maximum means a malicious or wedged endpoint cannot
 /// make the process buffer an unbounded frame.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SSE_MAX_PENDING_BYTES: usize = 1024 * 1024;
 /// Default budget for [`SseByteDecoder::new`]. It matches the aggregate frame
 /// budget the MCP reader enforces around `push` (8 MiB), so existing callers
@@ -312,6 +334,7 @@ impl SseByteDecoder {
 
     /// A decoder that rejects an undecoded tail larger than
     /// `max_pending_bytes`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_limit(max_pending_bytes: usize) -> Self {
         Self {
             max_pending_bytes,
@@ -414,6 +437,7 @@ impl SseByteDecoder {
 
 /// `parseInt(frame.id, 10)` (`SSETransport.ts:358`): optional sign then digits,
 /// `None` where JS produces `NaN`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_sequence_num(value: &str) -> Option<i64> {
     let trimmed = value.trim_start();
     let (negative, digits) = match trimmed.strip_prefix('-') {
@@ -438,12 +462,14 @@ pub fn parse_sequence_num(value: &str) -> Option<i64> {
 /// Duplicates are still delivered to `onData` in legacy; the set only drives
 /// the duplicate log and the high-water mark used for resume. Pruning keeps
 /// entries within 200 of the high-water mark once the set exceeds 1000.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SequenceTracker {
     last_sequence_num: i64,
     seen: HashSet<i64>,
 }
 
 impl SequenceTracker {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(initial_sequence_num: i64) -> Self {
         Self {
             last_sequence_num: initial_sequence_num.max(0),
@@ -479,6 +505,7 @@ impl SequenceTracker {
 
 /// `StreamClientEvent` proto JSON carried in `event: client_event` frames.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct StreamClientEvent {
     pub event_id: String,
     pub sequence_num: i64,
@@ -492,6 +519,7 @@ impl StreamClientEvent {
     /// `jsonParse(data) as StreamClientEvent` (`SSETransport.ts:437-446`).
     /// TypeScript casts without validating, so unknown/missing fields fall back
     /// to defaults instead of rejecting the frame.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_json(data: &str) -> Option<Self> {
         let value: Value = serde_json::from_str(data).ok()?;
         Some(Self {
@@ -514,6 +542,7 @@ impl StreamClientEvent {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn string_field(value: &Value, key: &str) -> String {
     value
         .get(key)
@@ -566,6 +595,7 @@ impl UrlParts {
         })
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn origin(&self) -> String {
         format!("{}://{}", self.scheme, self.authority)
     }
@@ -598,6 +628,7 @@ fn redact_url_for_error(url: &str) -> String {
 
 /// `convertSSEUrlToPostUrl` (`SSETransport.ts:704-711`): strip a `/stream`
 /// suffix; the POST endpoint is the origin plus the remaining pathname.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn convert_sse_url_to_post_url(sse_url: &str) -> String {
     let Some(parts) = UrlParts::parse(sse_url) else {
         return sse_url.to_string();
@@ -609,6 +640,7 @@ pub fn convert_sse_url_to_post_url(sse_url: &str) -> String {
 /// `convertWsUrlToPostUrl` (`HybridTransport.ts:269-282`): `ws(s)` becomes
 /// `http(s)`, the first `/ws/` segment becomes `/session/`, `/events` is
 /// appended if absent, and the query string is preserved.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn convert_ws_url_to_post_url(ws_url: &str) -> String {
     let Some(parts) = UrlParts::parse(ws_url) else {
         return ws_url.to_string();
@@ -635,6 +667,7 @@ pub fn convert_ws_url_to_post_url(ws_url: &str) -> String {
 }
 
 /// `sseUrl.searchParams.set(name, value)` (`SSETransport.ts:246-248`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn set_query_param(url: &str, name: &str, value: &str) -> String {
     let Some(mut parts) = UrlParts::parse(url) else {
         return url.to_string();
@@ -668,6 +701,7 @@ fn set_query_param(url: &str, name: &str, value: &str) -> String {
 /// `getTransportForUrl`'s two environment flags (`transportUtils.ts:22`,
 /// `:38`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TransportFlags {
     /// `CLAUDE_CODE_USE_CCR_V2`.
     pub use_ccr_v2: bool,
@@ -677,6 +711,7 @@ pub struct TransportFlags {
 
 /// The concrete transport a factory must build.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TransportPlan {
     /// SSE reads + HTTP POST writes (`transportUtils.ts:34`).
     Sse {
@@ -696,6 +731,7 @@ pub enum TransportPlan {
 /// `/worker/events/stream`); otherwise `ws`/`wss` selects Hybrid under the POST
 /// flag and WebSocket by default; anything else is legacy's
 /// `Unsupported protocol: <scheme>:` error.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn select_transport_for_url(
     url: &str,
     flags: &TransportFlags,
@@ -775,6 +811,7 @@ pub fn reconnect_delay_ms(attempt: u32, base: u64, max: u64, jitter: bool) -> u6
 
 /// `SerialBatchEventUploader.ts:235-253`: exponential delay, or the
 /// server-supplied `retryAfterMs` clamped to `[base, max]`, plus jitter.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn uploader_retry_delay_ms(
     failures: u32,
     retry_after_ms: Option<u64>,
@@ -797,6 +834,7 @@ pub fn uploader_retry_delay_ms(
 
 /// `WorkerStateUploader.ts:88-95`: `min(base * 2^(failures-1), max)` plus
 /// `Math.random() * jitter`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn worker_retry_delay_ms(
     failures: u32,
     base_delay_ms: u64,
@@ -825,6 +863,7 @@ fn merge_headers(target: &mut Vec<(String, String)>, source: Vec<(String, String
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn upsert_header(target: &mut Vec<(String, String)>, key: &str, value: &str) {
     match target.iter_mut().find(|(existing, _)| existing == key) {
         Some(slot) => slot.1 = value.to_string(),
@@ -847,8 +886,10 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 /// Rust 2024 and would race the environment snapshots `session_runner` builds
 /// for child processes. A token the process inherited at startup is still
 /// readable through the env leg of [`current_session_ingress_token`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 static SESSION_INGRESS_TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn session_ingress_token_store() -> &'static Mutex<Option<String>> {
     SESSION_INGRESS_TOKEN.get_or_init(|| Mutex::new(None))
 }
@@ -856,6 +897,7 @@ fn session_ingress_token_store() -> &'static Mutex<Option<String>> {
 /// `updateSessionIngressAuthToken` (`sessionIngressAuth.ts:133`): the REPL
 /// bridge injects the fresh ingress token on work receipt and again on
 /// transport connect, so the next POST write carries it without a restart.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn update_session_ingress_auth_token(token: &str) {
     *session_ingress_token_store()
         .lock()
@@ -868,6 +910,7 @@ pub fn update_session_ingress_auth_token(token: &str) {
 /// `CLAUDE_CODE_SESSION_ACCESS_TOKEN` as inherited. The file-descriptor and
 /// well-known-file legs are not read here; `print_io`'s `--sdk-url`
 /// environment reader owns those.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn current_session_ingress_token() -> Option<String> {
     let stored = session_ingress_token_store()
         .lock()
@@ -893,6 +936,7 @@ pub fn reset_session_ingress_auth_token() {
 /// `sk-ant-sid…` token becomes a `Cookie: sessionKey=…` header (plus
 /// `X-Organization-Uuid` when known); anything else is a Bearer token. Empty
 /// token yields no headers.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn session_ingress_auth_headers(
     token: Option<&str>,
     organization_uuid: Option<&str>,
@@ -918,6 +962,7 @@ pub fn session_ingress_auth_headers(
 /// `'idle' | 'connected' | 'reconnecting' | 'closing' | 'closed'`
 /// (`SSETransport.ts:122-127`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SseState {
     Idle,
     Connected,
@@ -927,6 +972,7 @@ pub enum SseState {
 }
 
 impl SseState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn from_u8(value: u8) -> Self {
         match value {
             1 => SseState::Connected,
@@ -950,11 +996,13 @@ impl SseState {
 
 /// Default idle budget for a single SSE socket read. Keepalives normally
 /// arrive every 15s, so 60s is four missed keepalive windows (`:21`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SSE_STREAM_IDLE_TIMEOUT_MS: u64 = 60_000;
 
 /// Injectable timings for the SSE reconnect loop. Defaults are legacy's; tests
 /// shrink them so a reconnect storm costs milliseconds.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SseTimings {
     pub reconnect_base_ms: u64,
     pub reconnect_max_ms: u64,
@@ -985,6 +1033,7 @@ impl Default for SseTimings {
 
 /// Configuration for [`SseTransport::new`].
 #[derive(Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SseConfig {
     /// The SSE stream URL (`.../events/stream`).
     pub url: String,
@@ -1044,6 +1093,7 @@ impl Default for SseConfig {
 /// Outcome of [`SseTransport::write_message`]. Legacy `write` logs and returns;
 /// the typed result exists so a caller/test can see which branch was taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PostOutcome {
     /// 200 or 201 (`SSETransport.ts:598-601`).
     Delivered,
@@ -1058,6 +1108,7 @@ pub enum PostOutcome {
     Cancelled,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct SseShared {
     state: AtomicU8,
     last_sequence_num: AtomicI64,
@@ -1070,6 +1121,7 @@ struct SseShared {
 }
 
 impl SseShared {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(initial_sequence_num: i64) -> Self {
         Self {
             state: AtomicU8::new(SseState::Idle.as_u8()),
@@ -1130,12 +1182,14 @@ impl SseShared {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct SseInbound {
     /// Newline-delimited payload delivered to consumers, when it has a `type`.
     block: Option<String>,
     event: StreamClientEvent,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct SseAttemptResult {
     connected: bool,
     permanent: Option<u16>,
@@ -1144,6 +1198,7 @@ struct SseAttemptResult {
 
 /// Transport that reads via SSE and writes via HTTP POST
 /// (`SSETransport.ts:162`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SseTransport {
     url: String,
     post_url: String,
@@ -1175,6 +1230,7 @@ pub struct SseTransport {
 }
 
 impl SseTransport {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(config: SseConfig, auth: HeaderSource, refresh: Option<HeaderSource>) -> Self {
         let shared = Arc::new(SseShared::new(config.initial_sequence_num));
         let (sender, receiver) = std::sync::mpsc::sync_channel(SSE_INBOUND_QUEUE_CAPACITY);
@@ -1518,6 +1574,7 @@ impl RemoteTransport for SseTransport {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct SseRunner {
     url: String,
     headers: Vec<(String, String)>,
@@ -1533,6 +1590,7 @@ struct SseRunner {
 }
 
 impl SseRunner {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn run(mut self) {
         let mut tracker = SequenceTracker::new(self.initial_sequence_num);
         let mut budget_start: Option<Instant> = None;
@@ -1758,6 +1816,7 @@ impl SseRunner {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn sleep_unless_stopped(shared: &SseShared, delay_ms: u64) {
     let deadline = Instant::now() + Duration::from_millis(delay_ms);
     while Instant::now() < deadline {
@@ -1773,6 +1832,7 @@ fn sleep_unless_stopped(shared: &SseShared, delay_ms: u64) {
 /// True when a blocking `Response::read` returned because its per-read timeout
 /// elapsed. reqwest wraps the timeout as a `Decode` error whose source chain
 /// contains `TimedOut`, so the io wrapper is inspected rather than the kind.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_reqwest_timeout(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -1790,11 +1850,13 @@ fn is_reqwest_timeout(error: &io::Error) -> bool {
 /// Thrown/returned by `send` to request a server-supplied retry delay
 /// (`SerialBatchEventUploader.ts:26-33`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UploadError {
     pub retry_after_ms: Option<u64>,
 }
 
 impl UploadError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn retryable() -> Self {
         Self {
             retry_after_ms: None,
@@ -1813,6 +1875,7 @@ impl UploadError {
 /// reports it so a synchronous caller can apply its own backpressure (see
 /// module seams).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Backpressure {
     pub pending: usize,
     pub limit: usize,
@@ -1831,6 +1894,7 @@ impl std::fmt::Display for Backpressure {
 impl std::error::Error for Backpressure {}
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UploaderConfig {
     /// Max items per POST (1 = no batching).
     pub max_batch_size: usize,
@@ -1866,6 +1930,7 @@ impl Default for UploaderConfig {
 
 /// Serial ordered event uploader with batching, retry and bounded queue
 /// (`SerialBatchEventUploader.ts:64`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SerialBatchEventUploader<T> {
     config: UploaderConfig,
     pending: VecDeque<T>,
@@ -1877,6 +1942,7 @@ pub struct SerialBatchEventUploader<T> {
 }
 
 impl<T: serde::Serialize> SerialBatchEventUploader<T> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
         config: UploaderConfig,
         send: Box<dyn FnMut(&[T]) -> Result<(), UploadError>>,
@@ -2062,6 +2128,7 @@ impl<T: serde::Serialize> SerialBatchEventUploader<T> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct WorkerUploaderConfig {
     pub base_delay_ms: u64,
     pub max_delay_ms: u64,
@@ -2096,6 +2163,7 @@ impl Default for WorkerUploaderConfig {
 /// The synchronous port collapses "1 in-flight + 1 pending" into a single
 /// pending slot and drains it inline on `enqueue`; the coalescing and merge
 /// rules are unchanged.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct WorkerStateUploader {
     config: WorkerUploaderConfig,
     pending: Option<Value>,
@@ -2109,6 +2177,7 @@ pub struct WorkerStateUploader {
 }
 
 impl WorkerStateUploader {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(config: WorkerUploaderConfig, send: Box<dyn FnMut(&Value) -> bool>) -> Self {
         Self {
             config,
@@ -2215,6 +2284,7 @@ impl WorkerStateUploader {
 /// * `external_metadata` / `internal_metadata`: RFC 7396 one-level merge -
 ///   overlay keys add/overwrite, `null` values are preserved for a
 ///   server-side delete.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn coalesce_patches(base: &Value, overlay: &Value) -> Value {
     let mut merged: Map<String, Value> = base.as_object().cloned().unwrap_or_default();
     let overlay = overlay.as_object().cloned().unwrap_or_default();
@@ -2370,6 +2440,7 @@ impl WsConnection {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_read_timeout_ms(&mut self, read_timeout_ms: u64) {
         self.read_timeout_ms = read_timeout_ms;
     }
@@ -2765,6 +2836,7 @@ impl WebSocketTransport {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_read_timeout_ms(&mut self, read_timeout_ms: u64) {
         self.conn.set_read_timeout_ms(read_timeout_ms);
     }
@@ -2821,9 +2893,11 @@ impl RemoteTransport for WebSocketTransport {
 // ---------------------------------------------------------------------------
 
 /// `getSessionIngressAuthToken()` (`utils/sessionIngressAuth.ts:74-84`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type TokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 #[derive(Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HybridOptions {
     pub batch_flush_interval_ms: u64,
     pub post_timeout_ms: u64,
@@ -2860,6 +2934,7 @@ impl Default for HybridOptions {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn wall_clock_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2873,6 +2948,7 @@ fn wall_clock_ms() -> u64 {
 /// `batch_flush_interval_ms`; every other write flushes that buffer first so
 /// ordering is preserved. All writes go through
 /// [`SerialBatchEventUploader`], which serializes POSTs and retries.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HybridTransport {
     conn: WsConnection,
     post_url: String,
@@ -2888,6 +2964,7 @@ pub struct HybridTransport {
 }
 
 impl HybridTransport {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
         ws_url: String,
         headers: Vec<(String, String)>,
@@ -3045,6 +3122,7 @@ impl HybridTransport {
 }
 
 /// One POST (`HybridTransport.ts:202-261`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn hybrid_post_once(
     client: &reqwest::blocking::Client,
     post_url: &str,

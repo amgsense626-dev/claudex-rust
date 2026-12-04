@@ -1,4 +1,4 @@
-//! Legacy's theme palettes (`src/utils/theme.ts`) as data, plus the read path that turns
+﻿//! Legacy's theme palettes (`src/utils/theme.ts`) as data, plus the read path that turns
 //! the persisted `theme` setting into a colour.
 //!
 //! Two axes meet in this directory and must not be confused:
@@ -63,6 +63,7 @@ pub const DEFAULT_THEME: &str = "dark";
 /// `/theme`'s own picker list is `commands::THEME_OPTIONS`, which carries the
 /// same seven names with labels; `test_theme_settings_is_auto_plus_the_names`
 /// pins the two lists to one vocabulary so they cannot drift apart.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const THEME_SETTINGS: [&str; 7] = [
     "auto",
     "dark",
@@ -83,6 +84,7 @@ pub const THEME_SETTINGS: [&str; 7] = [
 /// already reads. Until then the extended names are still *reachable* — a
 /// persisted value resolves and [`Theme::from_name`] renders it — they simply
 /// have no row in the interactive picker.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn selectable_theme_settings() -> Vec<&'static str> {
     let mut settings =
         Vec::with_capacity(1 + crate::tty::theme_extended::EXTENDED_THEME_NAMES.len());
@@ -95,6 +97,7 @@ pub fn selectable_theme_settings() -> Vec<&'static str> {
 /// picker row. Unknown values get a generic label so a future palette cannot
 /// become unreachable merely by lacking a label here; the settings list is the
 /// source of truth for which names exist.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn selectable_theme_label(name: &str) -> &'static str {
     match name {
         "auto" => "Auto (match terminal)",
@@ -115,6 +118,7 @@ pub fn selectable_theme_label(name: &str) -> &'static str {
 }
 
 /// The rows an extended picker renders: `(setting, label)` in selector order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn selectable_themes() -> Vec<(&'static str, &'static str)> {
     selectable_theme_settings()
         .into_iter()
@@ -243,6 +247,7 @@ fn locate(token: &str) -> Option<usize> {
 #[derive(Clone, Debug)]
 pub struct Theme {
     /// The raw persisted setting, `"auto"` when nothing was ever configured.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub setting: String,
     /// The renderable name [`Self::setting`] resolved to.
     pub name: &'static str,
@@ -691,6 +696,7 @@ fn ansi_color(name: &str) -> Option<Color> {
 /// is the unported `/stats` asciichart (`src/components/Stats.tsx:969`), so
 /// this stays as the pinned port of `src/utils/theme.ts:626-639` until the
 /// chart lands — not dead code to remove.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn theme_color_to_ansi(theme_color: &str) -> String {
     let level = if env_terminal_is_apple_terminal() {
         crate::tty::colour::LEVEL_256
@@ -706,6 +712,7 @@ pub fn theme_color_to_ansi(theme_color: &str) -> String {
 /// opening sequence [`crate::tty::colour::encode`] emits for a foreground
 /// [`Color::Rgb`] at that level, and an empty string at level 0 (chalk emits no
 /// escapes there, so legacy's slice is empty too).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn theme_color_to_ansi_at(level: i8, theme_color: &str) -> String {
     match parse_rgb_token(theme_color) {
         Some((red, green, blue)) => crate::tty::colour::encode(
@@ -732,6 +739,7 @@ fn theme_color_to_ansi_at(level: i8, theme_color: &str) -> String {
 /// clamps. Unreachable from the palettes themselves — every corpus value is
 /// 0-255 — and the clamp only changes bytes for inputs legacy itself would
 /// render as terminal garbage.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_rgb_token(value: &str) -> Option<(u8, u8, u8)> {
     let chars: Vec<char> = value.chars().collect();
     // Search candidates in char space: the marker is ASCII, so a char-window
@@ -787,6 +795,7 @@ fn parse_rgb_token(value: &str) -> Option<(u8, u8, u8)> {
 /// `\s?` matches. `stripTrailingWhitespace`'s round-81 enumeration of the same
 /// class is the precedent (`ROUND81_EVIDENCE.md`, "spelled out as ECMAScript
 /// `\s`").
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_js_whitespace(ch: char) -> bool {
     matches!(
         ch,
@@ -813,6 +822,7 @@ fn is_js_whitespace(ch: char) -> bool {
 /// No production caller beyond [`theme_color_to_ansi`] above, which is itself
 /// kept for the unported `/stats` chart (`src/components/Stats.tsx:969`);
 /// legacy anchor `src/utils/theme.ts:618` (`env.terminal === 'Apple_Terminal'`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn env_terminal_is_apple_terminal() -> bool {
     terminal_name_is_apple(&|key| std::env::var(key).ok())
 }
@@ -821,6 +831,7 @@ fn env_terminal_is_apple_terminal() -> bool {
 /// the branch order is testable without touching the process environment (the
 /// `OnceLock` in [`crate::tty::colour::level`] samples `TERM_PROGRAM` too, and
 /// a test that mutated it could race that init).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn terminal_name_is_apple(env_get: &dyn Fn(&str) -> Option<String>) -> bool {
     // env.ts:144 — `if (process.env.CURSOR_TRACE_ID) return 'cursor'`.
     if env_get("CURSOR_TRACE_ID").is_some() {
@@ -866,6 +877,7 @@ fn terminal_name_is_apple(env_get: &dyn Fn(&str) -> Option<String>) -> bool {
 }
 
 /// `JETBRAINS_IDES` (`src/utils/env.ts:123-140`), in file order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const JETBRAINS_IDES: [&str; 16] = [
     "pycharm",
     "intellij",

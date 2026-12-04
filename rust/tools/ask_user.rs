@@ -1,4 +1,4 @@
-
+﻿
 //! AskUserQuestion: present multiple-choice questions and collect answers.
 //!
 //! Ported from `src/tools/AskUserQuestionTool/AskUserQuestionTool.tsx`. In the
@@ -209,6 +209,7 @@ pub enum PreviewFormat {
 }
 
 impl PreviewFormat {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn parse(raw: Option<&str>) -> Result<Self> {
         match raw {
             None => Ok(Self::None),
@@ -352,6 +353,7 @@ fn client_type_for(entrypoint: Option<&str>) -> String {
 /// unset override keeps the old CLI default, which is what the in-process
 /// tests pin.
 static SESSION_PREVIEW_FORMAT: AtomicU8 = AtomicU8::new(0);
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const PREVIEW_FORMAT_UNSET: u8 = 0;
 const PREVIEW_FORMAT_NONE: u8 = 1;
 const PREVIEW_FORMAT_MARKDOWN: u8 = 2;
@@ -631,6 +633,7 @@ pub fn execute(
 }
 
 /// Structured output for callers that need the question/answer objects.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn outcome_json(
     questions: &[Question],
     answers: &[(String, String)],

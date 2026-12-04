@@ -1,4 +1,4 @@
-
+﻿
 //! Teammate identity, model resolution, spawn-inheritance builders and the
 //! initialization addendum: `src/utils/swarm/teammateModel.ts` (9),
 //! `teammateLayoutManager.ts` (96), `teammateInit.ts` (116), `spawnUtils.ts`
@@ -77,6 +77,7 @@ fn snapshot<T: Clone>(slot: &Mutex<Option<T>>) -> Option<T> {
 }
 
 /// `setDynamicTeamContext` (`teammate.ts:56-67`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_dynamic_team_context(context: Option<DynamicTeamContext>) {
     if let Ok(mut guard) = dynamic_context().lock() {
         *guard = context;
@@ -84,6 +85,7 @@ pub fn set_dynamic_team_context(context: Option<DynamicTeamContext>) {
 }
 
 /// `clearDynamicTeamContext` (`teammate.ts:72-74`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_dynamic_team_context() {
     set_dynamic_team_context(None);
 }
@@ -96,6 +98,7 @@ pub fn get_dynamic_team_context() -> Option<DynamicTeamContext> {
 /// `createTeammateContext` + the AsyncLocalStorage store
 /// (`teammateContext.ts`); the runner installs it around a teammate's turn and
 /// clears it after.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_in_process_teammate_context(context: Option<TeammateContext>) {
     if let Ok(mut guard) = in_process_context().lock() {
         *guard = context;
@@ -108,6 +111,7 @@ pub fn get_in_process_teammate_context() -> Option<TeammateContext> {
 }
 
 /// `isInProcessTeammate()` (`teammateContext.ts`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_in_process_teammate() -> bool {
     get_in_process_teammate_context().is_some()
 }
@@ -139,6 +143,7 @@ pub fn get_agent_id() -> String {
 }
 
 /// `getAgentName()` (`teammate.ts:98-102`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_agent_name() -> String {
     if let Some(context) = get_in_process_teammate_context() {
         return context.agent_name;
@@ -151,6 +156,7 @@ pub fn get_agent_name() -> String {
 
 /// `getTeamName(teamContext?)` (`teammate.ts:111-118`). `fallback` is
 /// `AppState.teamContext.teamName`, the last priority.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_team_name(fallback: Option<&str>) -> String {
     if let Some(context) = get_in_process_teammate_context() {
         return context.team_name;
@@ -167,6 +173,7 @@ pub fn get_team_name(fallback: Option<&str>) -> String {
 }
 
 /// `getTeammateColor()` (`teammate.ts:138-142`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_teammate_color() -> String {
     if let Some(context) = get_in_process_teammate_context() {
         return context.color;
@@ -178,6 +185,7 @@ pub fn get_teammate_color() -> String {
 }
 
 /// `getParentSessionId()` (`teammate.ts:34-38`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_parent_session_id() -> String {
     if let Some(context) = get_in_process_teammate_context() {
         return context.parent_session_id;
@@ -189,6 +197,7 @@ pub fn get_parent_session_id() -> String {
 
 /// `isTeammate()` (`teammate.ts:125-131`): an in-process context, or BOTH an
 /// agent id and a team name.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_teammate() -> bool {
     if is_in_process_teammate() {
         return true;
@@ -201,6 +210,7 @@ pub fn is_teammate() -> bool {
 
 /// `isPlanModeRequired()` (`teammate.ts:149-156`), whose last resort is
 /// `isEnvTruthy(process.env.CLAUDE_CODE_PLAN_MODE_REQUIRED)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_plan_mode_required() -> bool {
     if let Some(context) = get_in_process_teammate_context() {
         return context.plan_mode_required;
@@ -231,6 +241,7 @@ pub fn is_team_lead(lead_agent_id: Option<&str>) -> bool {
 
 /// The whole identity, resolved once — what the spawn and permission paths pass
 /// around instead of calling five readers.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn current_identity() -> TeammateContext {
     TeammateContext {
         agent_id: get_agent_id(),
@@ -258,6 +269,7 @@ pub fn current_identity() -> TeammateContext {
 /// carries one, exactly as it carries an `Arc<dyn PaneBackend>`, so a test owns
 /// its own round-robin rather than racing the process singleton for slot 0.
 #[derive(Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ColorPool {
     state: Arc<Mutex<ColorState>>,
 }
@@ -272,6 +284,7 @@ impl Default for ColorPool {
 
 impl ColorPool {
     /// An empty, private round-robin.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(ColorState::default())),
@@ -323,6 +336,7 @@ impl ColorPool {
 
 /// The one shared `ColorState`; [`ColorPool::global`] wraps this, and the
 /// free functions below read and write it for callers with no context to pass.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn color_state_lock() -> Arc<Mutex<ColorState>> {
     static STATE: OnceLock<Arc<Mutex<ColorState>>> = OnceLock::new();
     STATE
@@ -331,6 +345,7 @@ fn color_state_lock() -> Arc<Mutex<ColorState>> {
 }
 
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct ColorState {
     assignments: HashMap<String, String>,
     index: usize,
@@ -339,16 +354,19 @@ struct ColorState {
 /// `assignTeammateColor` against the process-global pool. A caller that holds a
 /// [`super::spawn::SpawnContext`] uses [`ColorPool::assign`] on its
 /// `colors` field instead, so the assignment is scoped to that session.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn assign_teammate_color(teammate_id: &str) -> String {
     ColorPool::global().assign(teammate_id)
 }
 
 /// `getTeammateColor(teammateId)` (`teammateLayoutManager.ts:38-42`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_assigned_teammate_color(teammate_id: &str) -> Option<String> {
     ColorPool::global().get(teammate_id)
 }
 
 /// `clearTeammateColors` (`teammateLayoutManager.ts:48-51`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_teammate_colors() {
     ColorPool::global().clear()
 }
@@ -380,6 +398,7 @@ pub(crate) fn colour_guard() -> std::sync::MutexGuard<'static, ()> {
 
 /// Stored forms of `teammateDefaultModel`. Missing and null both inherit.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TeammateDefaultModel {
     Unset,
     FollowLeader,
@@ -388,6 +407,7 @@ pub enum TeammateDefaultModel {
 
 /// `inherit` refers to the leader's resolved deployment, not its CLI selection.
 /// All other explicit deployment IDs are opaque to the team subsystem.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_teammate_model(
     input_model: Option<&str>,
     leader_model: Option<&str>,
@@ -415,6 +435,7 @@ pub fn resolve_teammate_model(
 /// testable, and so the orchestrator's single source of truth (parsed CLI args)
 /// is explicit at the call site.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SpawnInheritance {
     /// `getSessionBypassPermissionsMode()`.
     pub session_bypass_permissions: bool,
@@ -449,6 +470,7 @@ impl Default for SpawnInheritance {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn push_permission_mode_flags(flags: &mut Vec<String>, inheritance: &SpawnInheritance, auto: bool) {
     // `spawnUtils.ts:47-56` / `spawnMultiAgent.ts:216-231`. Plan mode wins:
     // with it set, no bypass inheritance happens at all.
@@ -466,12 +488,14 @@ fn push_permission_mode_flags(flags: &mut Vec<String>, inheritance: &SpawnInheri
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn push_model_flag(flags: &mut Vec<String>, model: Option<&str>) {
     if let Some(id) = model.filter(|id| !id.trim().is_empty()) {
         flags.push(format!("--model {}", shell_quote_arg(id)));
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn push_common_flags(flags: &mut Vec<String>, inheritance: &SpawnInheritance) {
     if let Some(path) = inheritance.settings_path.as_deref() {
         flags.push(format!("--settings {}", shell_quote_arg(path)));
@@ -481,6 +505,7 @@ fn push_common_flags(flags: &mut Vec<String>, inheritance: &SpawnInheritance) {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn push_chrome_flag(flags: &mut Vec<String>, inheritance: &SpawnInheritance) {
     match inheritance.chrome_override {
         Some(true) => flags.push("--chrome".to_owned()),
@@ -491,6 +516,7 @@ fn push_chrome_flag(flags: &mut Vec<String>, inheritance: &SpawnInheritance) {
 
 /// `buildInheritedCliFlags` from `spawnUtils.ts:38-89`: includes
 /// `--teammate-mode`, excludes the `auto` permission branch.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_inherited_cli_flags(inheritance: &SpawnInheritance, model: Option<&str>) -> String {
     let mut flags = Vec::new();
     push_permission_mode_flags(&mut flags, inheritance, false);
@@ -512,6 +538,7 @@ pub fn build_inherited_cli_flags(inheritance: &SpawnInheritance, model: Option<&
 /// `buildInheritedCliFlags` from `spawnMultiAgent.ts:208-260`: includes the
 /// `auto` permission branch, excludes `--teammate-mode`. This is the one the
 /// pane spawn handlers use.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_spawn_inherited_cli_flags(
     inheritance: &SpawnInheritance,
     model: Option<&str>,
@@ -528,6 +555,7 @@ pub fn build_spawn_inherited_cli_flags(
 /// a login shell that does not inherit the parent's environment, so these are
 /// forwarded explicitly. The order is load-bearing: the generated `env A=1 B=2`
 /// prefix is compared in tests and appears verbatim in the pane command.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAMMATE_ENV_VARS: [&str; 17] = [
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
@@ -551,6 +579,7 @@ pub const TEAMMATE_ENV_VARS: [&str; 17] = [
 /// `buildInheritedEnvVars` (`spawnUtils.ts:135-146`), with the environment
 /// injected rather than read, so the always-on pair and the filtered remainder
 /// are both assertable without mutating `std::env`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_inherited_env_vars_with(env: &HashMap<String, String>) -> String {
     let mut vars = vec![
         "CLAUDECODE=1".to_owned(),
@@ -568,6 +597,7 @@ pub fn build_inherited_env_vars_with(env: &HashMap<String, String>) -> String {
 }
 
 /// [`build_inherited_env_vars_with`] against the real process environment.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_inherited_env_vars() -> String {
     let env: HashMap<String, String> = std::env::vars().collect();
     build_inherited_env_vars_with(&env)
@@ -580,6 +610,7 @@ pub fn build_inherited_env_vars() -> String {
 /// * `is_bundled` — `isInBundledMode()`.
 /// * `exec_path` — `process.execPath`.
 /// * `argv1` — `process.argv[1]` (the script path when not bundled).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_teammate_command(
     env_override: Option<&str>,
     is_bundled: bool,
@@ -596,6 +627,7 @@ pub fn get_teammate_command(
 }
 
 /// `handleSpawnSeparateWindow`'s window name (`spawnMultiAgent.ts:577`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn teammate_window_name(sanitized_name: &str) -> String {
     format!("teammate-{}", super::state::sanitize_name(sanitized_name))
 }
@@ -604,6 +636,7 @@ pub fn teammate_window_name(sanitized_name: &str) -> String {
 /// (`spawnMultiAgent.ts:404-414`). Empty entries are dropped by legacy's
 /// `.filter(Boolean)`, which is why `plan_mode_required` and `agent_type` are
 /// conditional.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_teammate_identity_args(
     teammate_id: &str,
     sanitized_name: &str,
@@ -633,6 +666,7 @@ pub fn build_teammate_identity_args(
 /// `handleSpawn*`'s `cd <dir> && env <vars> <binary> <args><flags>` command line
 /// (`spawnMultiAgent.ts:440`, `:647`).
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_pane_spawn_command(
     working_dir: &str,
     env_vars: &str,
@@ -665,6 +699,7 @@ pub fn build_pane_spawn_command(
 ///
 /// So a teammate can always answer a shutdown request, message the team and move
 /// tasks, even when spawned with an explicit agent tool list.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAM_ESSENTIAL_TOOLS: [&str; 7] = [
     super::state::SEND_MESSAGE_TOOL_NAME,
     super::state::TEAM_CREATE_TOOL_NAME,
@@ -676,12 +711,14 @@ pub const TEAM_ESSENTIAL_TOOLS: [&str; 7] = [
 ];
 
 /// `['*']` — the tool list a teammate gets when it has no agent definition.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ALL_TOOLS_WILDCARD: &str = "*";
 
 /// `agentDefinition?.tools ? [...new Set([...tools, ...essential])] : ['*']`
 /// (`inProcessRunner.ts:982-995`). `Set` keeps the FIRST occurrence, so an
 /// agent that already lists `TaskUpdate` does not gain a duplicate, and the
 /// essential names never displace the agent's own order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_teammate_tools(agent_tools: Option<&[String]>) -> Vec<String> {
     let Some(agent_tools) = agent_tools else {
         return vec![ALL_TOOLS_WILDCARD.to_owned()];
@@ -708,6 +745,7 @@ pub fn build_teammate_tools(agent_tools: Option<&[String]>) -> Vec<String> {
 /// Absolute paths get an EXTRA leading slash (`/${path}/**` for
 /// `path = "/repo"` yields `"//repo/**"`). That is what the source says and what
 /// the permission matcher sees, so it is reproduced rather than tidied.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn team_allowed_path_rule(path: &str) -> String {
     if path.starts_with('/') {
         format!("/{path}/**")
@@ -718,6 +756,7 @@ pub fn team_allowed_path_rule(path: &str) -> String {
 
 /// An `applyPermissionUpdate` of the shape `teammateInit.ts:63-76` feeds in:
 /// `addRules`, behaviour `allow`, destination `session`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn team_allowed_path_permission_update(entry: &super::state::TeamAllowedPath) -> Json {
     // The rule must outlive the `&str` the slice borrows, so build it first.
     let rule = team_allowed_path_rule(&entry.path);
@@ -740,6 +779,7 @@ pub fn team_allowed_path_permission_update(entry: &super::state::TeamAllowedPath
 /// compares floats with `partial_cmp` semantics (JS `===` on numbers), so a total
 /// equality would be a lie the tests could exploit.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TeammateInit {
     /// `readTeamFile` found nothing: log and return (`:37-40`).
     TeamFileMissing,
@@ -764,6 +804,7 @@ pub enum TeammateInit {
 
 /// `initializeTeammateHooks`' decision. `agent_id` is compared against
 /// `teamFile.leadAgentId` exactly as legacy does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plan_teammate_init(
     team_file: Option<&TeamFile>,
     agent_id: &str,
@@ -797,9 +838,11 @@ pub fn plan_teammate_init(
 }
 
 /// `addFunctionHook`'s error text (`teammateInit.ts:124`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const STOP_HOOK_FAILURE_MESSAGE: &str = "Failed to send idle notification to team leader";
 
 /// `addFunctionHook`'s `{ timeout: 10000 }` (`teammateInit.ts:126`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const STOP_HOOK_TIMEOUT_MS: u64 = 10_000;
 
 /// The body of that Stop hook (`teammateInit.ts:103-123`): mark self idle in the
@@ -808,6 +851,7 @@ pub const STOP_HOOK_TIMEOUT_MS: u64 = 10_000;
 /// needs the transcript. Returns `false` only if the mailbox write failed —
 /// legacy's hook returns `true` (do not block the Stop) regardless, which is the
 /// caller's job to preserve.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_teammate_stop_hook(
     store: &SwarmStore,
     team_name: &str,
@@ -831,6 +875,7 @@ pub fn run_teammate_stop_hook(
 /// `timestamp` and the mailbox entry's — come from the *same* reading of one
 /// clock, so a test that pins it can compare the whole inbox byte-for-byte
 /// instead of only field-by-field.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_teammate_stop_hook_at(
     clock: &Clock,
     store: &SwarmStore,
@@ -867,6 +912,7 @@ pub fn run_teammate_stop_hook_at(
 
 /// `to_pretty_string` for a compact payload — mailbox *text* is compact, the
 /// inbox *file* is pretty. Named so the two are never confused at a call site.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn compact(message: &Json) -> String {
     message.to_string_indent(0)
 }
@@ -875,6 +921,7 @@ pub fn compact(message: &Json) -> String {
 /// destination}` object. Shared with [`crate::swarm::runner`], which applies the
 /// leader's "always allow" rules back to the leader's own context
 /// (`inProcessRunner.ts:263-281`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn object_with_rules(
     kind: &str,
     rules: &[(&str, Option<&str>)],

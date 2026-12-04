@@ -1,4 +1,4 @@
-
+﻿
 //! GitHub OAuth 2.0 Device Flow (RFC 8628) implementation.
 //!
 //! This module implements the device authorization grant flow for GitHub,
@@ -14,24 +14,35 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// GitHub's OAuth device authorization endpoint
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 /// GitHub's OAuth access token endpoint
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 /// Default client ID for Claudex (matches Doge Code's public client)
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DEFAULT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 
 /// GitHub's JSON responses are small. Bound them before parsing so a broken or
 /// hostile endpoint cannot force an unbounded allocation.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_GITHUB_RESPONSE_BYTES: usize = 64 * 1024;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_GITHUB_TOKEN_BYTES: u64 = 64 * 1024;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_DEVICE_CODE_BYTES: usize = 4 * 1024;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_USER_CODE_BYTES: usize = 64;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_ACCESS_TOKEN_BYTES: usize = 16 * 1024;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_POLL_INTERVAL_SECS: u64 = 60;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_DEVICE_EXPIRES_IN_SECS: u64 = 24 * 60 * 60;
 
 /// Response from GitHub's device code endpoint
 #[derive(Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DeviceCodeResponse {
     pub device_code: String,
     pub user_code: String,
@@ -56,12 +67,14 @@ impl std::fmt::Debug for DeviceCodeResponse {
 /// Response from GitHub's access token endpoint
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TokenResponse {
     Success(AccessToken),
     Error(TokenError),
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AccessToken {
     pub access_token: String,
     #[serde(default = "default_token_type")]
@@ -70,6 +83,7 @@ pub struct AccessToken {
     pub scope: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn default_token_type() -> String {
     "bearer".to_owned()
 }
@@ -86,6 +100,7 @@ impl std::fmt::Debug for AccessToken {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TokenError {
     pub error: String,
     pub error_description: Option<String>,
@@ -93,6 +108,7 @@ pub struct TokenError {
 
 /// Stored token with metadata
 #[derive(Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct StoredToken {
     pub access_token: String,
     pub token_type: String,
@@ -113,6 +129,7 @@ impl std::fmt::Debug for StoredToken {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 async fn read_limited_async_response(
     mut response: reqwest::Response,
     limit: usize,
@@ -138,6 +155,7 @@ async fn read_limited_async_response(
     Ok(body)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn validate_component(value: &str, field: &str, max_bytes: usize) -> Result<()> {
     if value.trim().is_empty() {
         bail!("GitHub {field} is empty");
@@ -154,6 +172,7 @@ fn validate_component(value: &str, field: &str, max_bytes: usize) -> Result<()> 
     Ok(())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn validate_device_response(response: DeviceCodeResponse) -> Result<DeviceCodeResponse> {
     validate_component(&response.device_code, "device_code", MAX_DEVICE_CODE_BYTES)?;
     validate_component(&response.user_code, "user_code", MAX_USER_CODE_BYTES)?;
@@ -175,6 +194,7 @@ fn validate_device_response(response: DeviceCodeResponse) -> Result<DeviceCodeRe
     Ok(response)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn diagnostic_text(value: &str) -> String {
     let redacted = crate::error_log::redact_credentials(value);
     redacted
@@ -192,11 +212,13 @@ fn diagnostic_text(value: &str) -> String {
         .to_owned()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn validate_access_token(token: &str, field: &str) -> Result<()> {
     validate_component(token, field, MAX_ACCESS_TOKEN_BYTES)
 }
 
 /// Device flow orchestrator
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DeviceFlow {
     client_id: String,
     device_code: String,
@@ -209,6 +231,7 @@ pub struct DeviceFlow {
 impl DeviceFlow {
     /// Initiate the device authorization flow with GitHub.
     /// Returns a DeviceFlow instance ready to poll for the token.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub async fn initiate() -> Result<Self> {
         Self::initiate_with_client_id(DEFAULT_CLIENT_ID).await
     }
@@ -364,16 +387,19 @@ impl DeviceFlow {
 }
 
 /// Get the path to the token storage file: ~/.claudex/github_token.json
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn token_path() -> Result<PathBuf> {
     Ok(crate::auth::config_dir()?.join("github_token.json"))
 }
 
 /// Store an access token to ~/.claudex/github_token.json
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn store_token(token: &AccessToken) -> Result<()> {
     let path = token_path()?;
     store_token_at(&path, token)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn store_token_at(path: &Path, token: &AccessToken) -> Result<()> {
     validate_access_token(&token.access_token, "access_token")?;
     if let Some(parent) = path.parent() {
@@ -396,11 +422,13 @@ fn store_token_at(path: &Path, token: &AccessToken) -> Result<()> {
 }
 
 /// Load the stored token from ~/.claudex/github_token.json
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn load_token() -> Result<StoredToken> {
     let path = token_path()?;
     load_token_at(&path)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn load_token_at(path: &Path) -> Result<StoredToken> {
     let json = crate::auth::read_private_credential_file(
         path,
@@ -419,11 +447,13 @@ fn load_token_at(path: &Path) -> Result<StoredToken> {
     Ok(token)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn has_token_at(path: &Path) -> bool {
     load_token_at(path).is_ok()
 }
 
 /// Check if a valid token exists
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_token() -> bool {
     token_path().is_ok_and(|path| has_token_at(&path))
 }

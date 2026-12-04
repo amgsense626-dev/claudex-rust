@@ -1,4 +1,4 @@
-
+﻿
 //! Spinner tips: the corpus and the selection rules.
 //!
 //! Port of `src/services/tips/` (740 lines over four files):
@@ -442,6 +442,7 @@ pub fn plain(text: &str) -> String {
 pub enum CopyVariant {
     #[default]
     Off,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     CopyA,
     CopyB,
 }
@@ -599,6 +600,7 @@ pub enum Platform {
 pub enum IdeInstall {
     #[default]
     None,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     VSCode,
     Cursor,
     Windsurf,
@@ -962,6 +964,7 @@ pub fn tip_content(id: &str, e: &ContentEnv) -> Option<String> {
 
 /// `tip.content(ctx)` for a custom tip: the configured string, unchanged
 /// (`tipRegistry.ts:662`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn custom_tip_content<'a>(
     override_: &'a SpinnerTipsOverride<'a>,
     index: usize,

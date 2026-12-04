@@ -1,4 +1,4 @@
-
+﻿
 //! Workspace management system for handling multiple projects and contexts.
 //!
 //! This module provides:
@@ -98,6 +98,7 @@ impl WorkspaceConfig {
     }
 
     /// Get a workspace setting
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn get_setting(&self, key: &str) -> Option<String> {
         self.settings.get(key).cloned()
     }
@@ -127,6 +128,7 @@ pub struct WorkspaceSessionState {
 
 impl WorkspaceSessionState {
     /// Add a session ID to the workspace
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn add_session(&mut self, session_id: String) {
         if !self.session_ids.contains(&session_id) {
             self.session_ids.push(session_id.clone());
@@ -199,6 +201,7 @@ impl WorkspaceTemplate {
     }
 
     /// Add an environment variable to the template
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_env(mut self, key: String, value: String) -> Self {
         self.env_vars.insert(key, value);
         self
@@ -417,6 +420,7 @@ impl WorkspaceManager {
     }
 
     /// Update session state for a workspace
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn update_session_state(
         &self,
         workspace_id: &str,

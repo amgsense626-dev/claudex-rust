@@ -1,4 +1,4 @@
-//! Remote Control bridge — REPL (env-based) and env-less cores.
+﻿//! Remote Control bridge — REPL (env-based) and env-less cores.
 //!
 //! Port of `src/bridge/replBridge.ts` (2,406 lines) and
 //! `src/bridge/remoteBridgeCore.ts` (1,008 lines), plus the pure helpers those
@@ -96,30 +96,40 @@ use crate::structured_io::{DeliveryStatus, IoTransport};
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// `src/bridge/types.ts:5-6` — verbatim.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const BRIDGE_LOGIN_INSTRUCTION: &str = "Remote Control is only available with claude.ai subscriptions. Please use `/login` to sign in with your claude.ai account.";
 
 /// `src/bridge/bridgeApi.ts:38`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const BETA_HEADER: &str = "environments-2025-11-01";
 
 /// `src/bridge/replBridge.ts:244-246`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POLL_ERROR_INITIAL_DELAY_MS: u64 = 2_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POLL_ERROR_MAX_DELAY_MS: u64 = 60_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POLL_ERROR_GIVE_UP_MS: u64 = 15 * 60 * 1000;
 
 /// `src/bridge/replBridge.ts:583`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_ENVIRONMENT_RECREATIONS: u32 = 3;
 
 /// `src/bridge/bridgePointer.ts:40`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const BRIDGE_POINTER_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 
 /// `src/bridge/flushGate.ts` has no constants; `bridgeMessaging.ts:231` does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OUTBOUND_ONLY_ERROR: &str =
     "This session is outbound-only. Enable Remote Control locally to allow inbound control.";
 
 /// `src/bridge/replBridge.ts:2000` — the "session ended normally" close code.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLEAN_CLOSE_CODE: i64 = 1000;
 
 // ─── Poll configuration (`pollConfigDefaults.ts`) ───────────────────────────
@@ -154,6 +164,7 @@ impl Default for PollIntervalConfig {
 
 impl PollIntervalConfig {
     /// `pollConfigDefaults.ts:55-82` — `DEFAULT_POLL_CONFIG`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn defaults() -> Self {
         Self::default()
     }
@@ -168,6 +179,7 @@ impl PollIntervalConfig {
 // ─── Env-less config (`envLessBridgeConfig.ts`) ─────────────────────────────
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvLessBridgeConfig {
     pub init_retry_max_attempts: u32,
     pub init_retry_base_delay_ms: f64,
@@ -206,6 +218,7 @@ impl Default for EnvLessBridgeConfig {
 
 impl EnvLessBridgeConfig {
     /// `envLessBridgeConfig.ts:44-58` — `DEFAULT_ENV_LESS_BRIDGE_CONFIG`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn defaults() -> Self {
         Self::default()
     }
@@ -214,6 +227,7 @@ impl EnvLessBridgeConfig {
 // ─── State and cause enums (`replBridge.ts:83`, `remoteBridgeCore.ts:79`) ───
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum BridgeState {
     Ready,
     Connected,
@@ -222,6 +236,7 @@ pub enum BridgeState {
 }
 
 impl BridgeState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             BridgeState::Ready => "ready",
@@ -234,6 +249,7 @@ impl BridgeState {
 
 /// `remoteBridgeCore.ts:79` — telemetry discriminator for `ws_connected`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ConnectCause {
     Initial,
     ProactiveRefresh,
@@ -241,6 +257,7 @@ pub enum ConnectCause {
 }
 
 impl ConnectCause {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             ConnectCause::Initial => "initial",
@@ -252,6 +269,7 @@ impl ConnectCause {
 
 /// `SessionState` as consumed by `CCRClient.reportState` (`replBridgeTransport.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SessionState {
     Idle,
     Running,
@@ -259,6 +277,7 @@ pub enum SessionState {
 }
 
 impl SessionState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             SessionState::Idle => "idle",
@@ -271,6 +290,7 @@ impl SessionState {
 // ─── Errors (`bridgeApi.ts:55-66`, `:454-500`) ──────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeFatalError {
     pub message: String,
     pub status: u16,
@@ -278,6 +298,7 @@ pub struct BridgeFatalError {
 }
 
 impl BridgeFatalError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(message: impl Into<String>, status: u16, error_type: Option<String>) -> Self {
         Self {
             message: message.into(),
@@ -299,12 +320,14 @@ impl std::error::Error for BridgeFatalError {}
 /// retryable (`Error`, e.g. 429 or a 5xx). `BridgeError::Other` is the
 /// transport/`throw new Error` class.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum BridgeError {
     Fatal(BridgeFatalError),
     Other(String),
 }
 
 impl BridgeError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn other(msg: impl Into<String>) -> Self {
         BridgeError::Other(msg.into())
     }
@@ -330,12 +353,14 @@ impl fmt::Display for BridgeError {
 impl std::error::Error for BridgeError {}
 
 /// `bridgeApi.ts:526-539`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_error_type_from_data(data: &Value) -> Option<String> {
     let err = data.get("error")?;
     err.get("type")?.as_str().map(str::to_string)
 }
 
 /// `debugUtils.ts:106-121`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_error_detail(data: &Value) -> Option<String> {
     if !data.is_object() && !data.is_array() {
         return None;
@@ -350,6 +375,7 @@ pub fn extract_error_detail(data: &Value) -> Option<String> {
 }
 
 /// `bridgeApi.ts:502-508`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_expired_error_type(error_type: Option<&str>) -> bool {
     match error_type {
         None => false,
@@ -358,6 +384,7 @@ pub fn is_expired_error_type(error_type: Option<&str>) -> bool {
 }
 
 /// `bridgeApi.ts:516-524`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_suppressible_403(err: &BridgeFatalError) -> bool {
     if err.status != 403 {
         return false;
@@ -366,6 +393,7 @@ pub fn is_suppressible_403(err: &BridgeFatalError) -> bool {
 }
 
 /// `bridgeApi.ts:454-500` — `handleErrorStatus`, verbatim texts.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn handle_error_status(status: u16, data: &Value, context: &str) -> Result<(), BridgeError> {
     if status == 200 || status == 204 {
         return Ok(());
@@ -431,11 +459,13 @@ pub fn handle_error_status(status: u16, data: &Value, context: &str) -> Result<(
 
 /// `sessionIdCompat.ts:38-42` with the default shim state (active). Callers
 /// that need the kill switch should use [`to_compat_session_id_with_gate`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_compat_session_id(id: &str) -> String {
     to_compat_session_id_with_gate(id, true)
 }
 
 /// `sessionIdCompat.ts:38-42`. `shim_enabled == false` returns `id` unchanged.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_compat_session_id_with_gate(id: &str, shim_enabled: bool) -> String {
     if !id.starts_with("cse_") {
         return id.to_string();
@@ -447,6 +477,7 @@ pub fn to_compat_session_id_with_gate(id: &str, shim_enabled: bool) -> String {
 }
 
 /// `sessionIdCompat.ts:54-57`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_infra_session_id(id: &str) -> String {
     if !id.starts_with("session_") {
         return id.to_string();
@@ -455,6 +486,7 @@ pub fn to_infra_session_id(id: &str) -> String {
 }
 
 /// `workSecret.ts:62-73`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn same_session_id(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -465,6 +497,7 @@ pub fn same_session_id(a: &str, b: &str) -> bool {
     ab.len() >= 4 && ab == bb
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn session_body(s: &str) -> &str {
     match s.rfind('_') {
         Some(idx) => &s[idx + 1..],
@@ -492,6 +525,7 @@ pub fn build_ccr_v2_sdk_url(api_base_url: &str, session_id: &str) -> String {
 }
 
 /// `bridgeApi.ts:41`, `:48-53`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn validate_bridge_id<'a>(id: &'a str, label: &str) -> Result<&'a str, String> {
     let safe = !id.is_empty()
         && id
@@ -506,6 +540,7 @@ pub fn validate_bridge_id<'a>(id: &'a str, label: &str) -> Result<&'a str, Strin
 // ─── Work secret (`workSecret.ts:6-32`) ─────────────────────────────────────
 
 #[derive(Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct WorkSecret {
     pub version: i64,
     pub session_ingress_token: String,
@@ -530,6 +565,7 @@ impl std::fmt::Debug for WorkSecret {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn redact_url_for_log(url: &str) -> String {
     reqwest::Url::parse(url)
         .ok()
@@ -559,6 +595,7 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
     None
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_display(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
@@ -572,6 +609,7 @@ fn js_display(value: &Value) -> String {
 
 /// `workSecret.ts:6-32`. Errors are the thrown `Error` messages; callers log
 /// them as `Failed to decode work secret: {errorMessage}`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn decode_work_secret(secret: &str) -> Result<WorkSecret, String> {
     let bytes = decode_base64url(secret).ok_or_else(|| "Invalid base64url payload".to_string())?;
     let text = String::from_utf8_lossy(&bytes);
@@ -620,12 +658,14 @@ pub fn decode_work_secret(secret: &str) -> Result<WorkSecret, String> {
 
 // ─── Display tags (`displayTags.ts:15`, `:37-39`) ───────────────────────────
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_tag_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
 
 /// Match `<([a-z][\w-]*)(?:\s[^>]*)?>` at `start`; returns `(tag_name, open_end)`.
 /// `\w` in JavaScript is `[A-Za-z0-9_]`; `[\w-]` additionally allows `-`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn match_open_tag(text: &str, start: usize) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     if bytes.get(start) != Some(&b'<') {
@@ -661,6 +701,7 @@ fn match_open_tag(text: &str, start: usize) -> Option<(String, usize)> {
 }
 
 /// Find `</name>` at or after `from`; returns end index (after `>`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn find_close_tag(text: &str, name: &str, from: usize) -> Option<usize> {
     let needle = format!("</{name}>");
     text[from..]
@@ -673,6 +714,7 @@ fn find_close_tag(text: &str, name: &str, from: usize) -> Option<usize> {
 /// hand-written left-to-right equivalent: at each `<`, try an open tag
 /// (lowercase name, optional attributes), then the FIRST matching close tag
 /// for that name; if either is absent, copy the byte and continue.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn strip_display_tags_allow_empty(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
@@ -701,6 +743,7 @@ pub fn strip_display_tags_allow_empty(text: &str) -> String {
 
 // ─── Message helpers (`bridgeMessaging.ts`) ─────────────────────────────────
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_field_truthy(value: &Value, key: &str) -> bool {
     match value.get(key) {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
@@ -712,6 +755,7 @@ fn js_field_truthy(value: &Value, key: &str) -> bool {
 }
 
 /// `bridgeMessaging.ts:77-88`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_eligible_bridge_message(m: &Value) -> bool {
     let typ = m.get("type").and_then(Value::as_str).unwrap_or_default();
     if (typ == "user" || typ == "assistant") && js_field_truthy(m, "isVirtual") {
@@ -723,6 +767,7 @@ pub fn is_eligible_bridge_message(m: &Value) -> bool {
 }
 
 /// `bridgeMessaging.ts:103-122`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_title_text(m: &Value) -> Option<String> {
     if m.get("type").and_then(Value::as_str) != Some("user") {
         return None;
@@ -760,17 +805,20 @@ pub fn extract_title_text(m: &Value) -> Option<String> {
 }
 
 /// `bridgeMessaging.ts:36-43`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_sdk_message(value: &Value) -> bool {
     value.get("type").map(Value::is_string).unwrap_or(false)
 }
 
 /// `bridgeMessaging.ts:46-56`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_sdk_control_response(value: &Value) -> bool {
     value.get("type").and_then(Value::as_str) == Some("control_response")
         && value.get("response").is_some()
 }
 
 /// `bridgeMessaging.ts:59-70`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_sdk_control_request(value: &Value) -> bool {
     value.get("type").and_then(Value::as_str) == Some("control_request")
         && value.get("request_id").is_some()
@@ -801,6 +849,7 @@ pub fn normalize_control_message_keys(value: &mut Value) {
 /// side effects; this port returns the action so the driver owns logging,
 /// callbacks and transport writes.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum IngressAction {
     /// Forward to `onInboundMessage`; the UUID (if any) was added to the
     /// inbound dedup set.
@@ -823,6 +872,7 @@ pub enum IngressAction {
 }
 
 /// `bridgeMessaging.ts:132-208`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn handle_ingress_message(
     data: &str,
     recent_posted_uuids: &mut BoundedUuidSet,
@@ -883,6 +933,7 @@ pub fn handle_ingress_message(
 
 /// The `onInterrupt`/`onSetModel`/`onSetMaxThinkingTokens`/`onSetPermissionMode`
 /// callbacks, as a trait so the caller owns the policy state.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait ServerControlHandlers {
     fn on_interrupt(&mut self) {}
     fn on_set_model(&mut self, _model: Option<String>) {}
@@ -897,16 +948,19 @@ pub trait ServerControlHandlers {
 }
 
 /// Default no-op handler set.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct NoopControlHandlers;
 
 impl ServerControlHandlers for NoopControlHandlers {}
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ControlRequestContext<'a> {
     pub session_id: &'a str,
     pub transport_configured: bool,
     pub outbound_only: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn control_success(request_id: &Value) -> Value {
     json!({
         "type": "control_response",
@@ -914,6 +968,7 @@ fn control_success(request_id: &Value) -> Value {
     })
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn control_success_with_body(request_id: &Value, body: Value) -> Value {
     json!({
         "type": "control_response",
@@ -925,6 +980,7 @@ fn control_success_with_body(request_id: &Value, body: Value) -> Value {
     })
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn control_error(request_id: &Value, error: &str) -> Value {
     json!({
         "type": "control_response",
@@ -936,6 +992,7 @@ fn control_error(request_id: &Value, error: &str) -> Value {
     })
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn stamp_session_id(frame: Value, session_id: &str) -> Value {
     let mut frame = frame;
     if let Some(obj) = frame.as_object_mut() {
@@ -950,6 +1007,7 @@ fn stamp_session_id(frame: Value, session_id: &str) -> Value {
 /// "Cannot respond to control_request: transport not configured" and drops).
 /// Otherwise returns the full `control_response` frame, already stamped with
 /// `session_id`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn handle_server_control_request(
     request: &Value,
     ctx: &ControlRequestContext<'_>,
@@ -1056,6 +1114,7 @@ pub fn random_uuid_v4() -> Result<String, String> {
 }
 
 /// `bridgeMessaging.ts:399-416` with an injected UUID (tests / daemon replay).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn make_result_message_with_uuid(session_id: &str, uuid: &str) -> Value {
     json!({
         "type": "result",
@@ -1090,6 +1149,7 @@ pub fn make_result_message_with_uuid(session_id: &str, uuid: &str) -> Value {
 }
 
 /// `bridgeMessaging.ts:399-416`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn make_result_message(session_id: &str) -> Result<Value, String> {
     Ok(make_result_message_with_uuid(
         session_id,
@@ -1101,6 +1161,7 @@ pub fn make_result_message(session_id: &str) -> Result<Value, String> {
 
 /// FIFO-bounded UUID set backed by a ring buffer plus a hash set.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BoundedUuidSet {
     capacity: usize,
     ring: Vec<Option<String>>,
@@ -1109,6 +1170,7 @@ pub struct BoundedUuidSet {
 }
 
 impl BoundedUuidSet {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
@@ -1164,6 +1226,7 @@ impl BoundedUuidSet {
 // ─── FlushGate (`flushGate.ts`) ────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FlushGate<T> {
     active: bool,
     pending: Vec<T>,
@@ -1176,6 +1239,7 @@ impl<T> Default for FlushGate<T> {
 }
 
 impl<T> FlushGate<T> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self {
             active: false,
@@ -1230,6 +1294,7 @@ impl<T> FlushGate<T> {
 /// `remoteBridgeCore.ts:892-913` — `withRetry` delay for the attempt whose
 /// failure number is `attempt` (1-based). `jitter_sample` is `Math.random()`
 /// in `[0, 1)`. Returns milliseconds (fractional, as legacy sleeps a float).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn retry_delay_ms(cfg: &EnvLessBridgeConfig, attempt: u32, jitter_sample: f64) -> f64 {
     let exponent = attempt.saturating_sub(1) as i32;
     let base = cfg.init_retry_base_delay_ms * 2f64.powi(exponent);
@@ -1239,6 +1304,7 @@ pub fn retry_delay_ms(cfg: &EnvLessBridgeConfig, attempt: u32, jitter_sample: f6
 }
 
 /// `retry_delay_ms` with a real random sample.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn retry_delay_ms_random(cfg: &EnvLessBridgeConfig, attempt: u32) -> Result<f64, String> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|e| format!("random jitter failed: {e}"))?;
@@ -1247,11 +1313,13 @@ pub fn retry_delay_ms_random(cfg: &EnvLessBridgeConfig, attempt: u32) -> Result<
 }
 
 /// `withRetry` retries while `attempt < max`; the final attempt does not sleep.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_retry(attempt: u32, max_attempts: u32) -> bool {
     attempt < max_attempts
 }
 
 /// `replBridge.ts:2366-2370` — exponential poll backoff, 2s → 60s cap.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn poll_backoff_ms(consecutive_errors: u32) -> u64 {
     if consecutive_errors == 0 {
         return 0;
@@ -1264,25 +1332,33 @@ pub fn poll_backoff_ms(consecutive_errors: u32) -> u64 {
 
 // ─── Token refresh timing (`jwtUtils.ts`) ──────────────────────────────────
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TOKEN_REFRESH_BUFFER_MS: f64 = 5.0 * 60.0 * 1000.0;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FALLBACK_REFRESH_INTERVAL_MS: u64 = 30 * 60 * 1000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_REFRESH_FAILURES: u32 = 3;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const REFRESH_RETRY_DELAY_MS: u64 = 60_000;
 /// `jwtUtils.ts:157` — minimum delay for the opaque-JWT path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MIN_REFRESH_DELAY_MS: f64 = 30_000.0;
 
 /// `jwtUtils.ts:147-163` — `scheduleFromExpiresIn` delay.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn refresh_delay_from_expires_in(expires_in_seconds: f64, buffer_ms: f64) -> f64 {
     (expires_in_seconds * 1000.0 - buffer_ms).max(MIN_REFRESH_DELAY_MS)
 }
 
 /// `jwtUtils.ts:124-126` — delay from a decoded `exp` claim. May be ≤ 0,
 /// which legacy treats as "refresh immediately".
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn refresh_delay_from_expiry(exp_seconds: f64, now_ms: f64, buffer_ms: f64) -> f64 {
     exp_seconds * 1000.0 - now_ms - buffer_ms
 }
 
 /// `jwtUtils.ts:8-13`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_duration(ms: f64) -> String {
     if ms < 60_000.0 {
         return format!("{}s", (ms / 1000.0).round() as i64);
@@ -1318,6 +1394,7 @@ pub fn decode_jwt_expiry(token: &str) -> Option<f64> {
 // ─── Archive telemetry (`remoteBridgeCore.ts:950-1007`) ────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ArchiveStatus {
     Http(u16),
     Timeout,
@@ -1326,6 +1403,7 @@ pub enum ArchiveStatus {
 }
 
 /// `remoteBridgeCore.ts:718-727`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn archive_telemetry_status(status: ArchiveStatus) -> &'static str {
     match status {
         ArchiveStatus::NoToken => "skipped_no_token",
@@ -1337,11 +1415,13 @@ pub fn archive_telemetry_status(status: ArchiveStatus) -> &'static str {
 }
 
 /// `remoteBridgeCore.ts:739` — `typeof status === 'number' && status < 400`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn archive_ok(status: ArchiveStatus) -> bool {
     matches!(status, ArchiveStatus::Http(code) if code < 400)
 }
 
 /// `remoteBridgeCore.ts:740`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn archive_http_status(status: ArchiveStatus) -> Option<u16> {
     match status {
         ArchiveStatus::Http(code) => Some(code),
@@ -1350,17 +1430,20 @@ pub fn archive_http_status(status: ArchiveStatus) -> Option<u16> {
 }
 
 /// `remoteBridgeCore.ts:741`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn archive_timeout(status: ArchiveStatus) -> bool {
     status == ArchiveStatus::Timeout
 }
 
 /// `remoteBridgeCore.ts:742`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn archive_no_token(status: ArchiveStatus) -> bool {
     status == ArchiveStatus::NoToken
 }
 
 /// `remoteBridgeCore.ts:1004-1006` — axios `ECONNABORTED` maps to `timeout`,
 /// every other thrown error to `error`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn archive_status_for_failure(econnaborted: bool) -> ArchiveStatus {
     if econnaborted {
         ArchiveStatus::Timeout
@@ -1370,6 +1453,7 @@ pub fn archive_status_for_failure(econnaborted: bool) -> ArchiveStatus {
 }
 
 /// `remoteBridgeCore.ts:963-970`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn archive_status_for_token(has_token: bool) -> ArchiveStatus {
     if has_token {
         // Placeholder; the HTTP status replaces this on a successful POST.
@@ -1383,6 +1467,7 @@ pub fn archive_status_for_token(has_token: bool) -> ArchiveStatus {
 
 /// JavaScript template interpolation of an optional number: `undefined` for
 /// `None` (e.g. `Transport closed (code undefined)`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_optional_number(code: Option<i64>) -> String {
     match code {
         Some(c) => c.to_string(),
@@ -1391,11 +1476,13 @@ pub fn js_optional_number(code: Option<i64>) -> String {
 }
 
 /// `remoteBridgeCore.ts:464`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn transport_closed_message(code: Option<i64>) -> String {
     format!("Transport closed (code {})", js_optional_number(code))
 }
 
 /// `replBridge.ts:938-941` — optional close code (`undefined` interpolates).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn connection_lost_message(code: Option<i64>) -> String {
     format!(
         "Remote Control connection lost (code {})",
@@ -1405,6 +1492,7 @@ pub fn connection_lost_message(code: Option<i64>) -> String {
 
 /// `remoteBridgeCore.ts:450-465` — env-less `setOnClose`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TransportCloseAction {
     /// `code === 401 && !authRecoveryInFlight` → recover OAuth + rebuild.
     RecoverAuth,
@@ -1412,6 +1500,7 @@ pub enum TransportCloseAction {
     Fail(String),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_transport_close(
     code: Option<i64>,
     auth_recovery_in_flight: bool,
@@ -1425,6 +1514,7 @@ pub fn classify_transport_close(
 
 /// `replBridge.ts:887-966` — env-based `handleTransportPermanentClose`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PermanentClosePlan {
     /// `code === 1000`: state `failed` / `session ended`, abort poll, teardown.
     SessionEnded,
@@ -1433,6 +1523,7 @@ pub enum PermanentClosePlan {
     EnvironmentReconnect { detail: String },
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_permanent_close(code: Option<i64>) -> PermanentClosePlan {
     match code {
         Some(CLEAN_CLOSE_CODE) => PermanentClosePlan::SessionEnded,
@@ -1443,16 +1534,19 @@ pub fn classify_permanent_close(code: Option<i64>) -> PermanentClosePlan {
 }
 
 /// `replBridge.ts:963` — reconnect resolved false.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn reconnect_failed_state() -> (BridgeState, &'static str) {
     (BridgeState::Failed, "reconnection failed")
 }
 
 /// `remoteBridgeCore.ts:536` — 401 recovery begins.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn auth_recovery_state() -> (BridgeState, &'static str) {
     (BridgeState::Reconnecting, "JWT expired — refreshing")
 }
 
 /// `replBridge.ts:1065-1068`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn heartbeat_fatal_state() -> (BridgeState, &'static str) {
     (
         BridgeState::Reconnecting,
@@ -1461,6 +1555,7 @@ pub fn heartbeat_fatal_state() -> (BridgeState, &'static str) {
 }
 
 /// `remoteBridgeCore.ts:548`, `:566`, `:585`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn auth_recovery_failure_detail(err: Option<&str>) -> String {
     match err {
         None => "JWT refresh failed: no OAuth token".to_string(),
@@ -1471,6 +1566,7 @@ pub fn auth_recovery_failure_detail(err: Option<&str>) -> String {
 // ─── Poll error handling (`replBridge.ts:2188-2393`) ───────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PollErrorClass {
     /// 404 with an `onEnvironmentLost` handler installed.
     EnvironmentLost,
@@ -1480,6 +1576,7 @@ pub enum PollErrorClass {
     Retry,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_poll_error(err: &BridgeError, on_environment_lost: bool) -> PollErrorClass {
     match err {
         BridgeError::Fatal(f) if f.status == 404 && on_environment_lost => {
@@ -1492,6 +1589,7 @@ pub fn classify_poll_error(err: &BridgeError, on_environment_lost: bool) -> Poll
 
 /// `replBridge.ts:2292-2299` — fatal poll error → state detail (None when the
 /// 403 is suppressible and legacy deliberately stays silent).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fatal_poll_state(err: &BridgeFatalError) -> Option<String> {
     if is_suppressible_403(err) {
         return None;
@@ -1505,6 +1603,7 @@ pub fn fatal_poll_state(err: &BridgeFatalError) -> Option<String> {
 
 /// `replBridge.ts:2306-2370` — one retryable poll error.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PollErrorUpdate {
     /// A gap larger than `2 × POLL_ERROR_MAX_DELAY_MS` was treated as a
     /// system sleep and the budget was reset before counting this error.
@@ -1522,6 +1621,7 @@ pub struct PollErrorUpdate {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PollErrorBudget {
     consecutive_errors: u32,
     first_error_ms: Option<u64>,
@@ -1529,6 +1629,7 @@ pub struct PollErrorBudget {
 }
 
 impl PollErrorBudget {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -1572,6 +1673,7 @@ impl PollErrorBudget {
 
 /// `replBridge.ts:583`, `:617-632`, `:2219-2237` — shared 3-attempt limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvironmentRecreationCounter {
     count: u32,
     max: u32,
@@ -1584,6 +1686,7 @@ impl Default for EnvironmentRecreationCounter {
 }
 
 impl EnvironmentRecreationCounter {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(max: u32) -> Self {
         Self { count: 0, max }
     }
@@ -1607,6 +1710,7 @@ impl EnvironmentRecreationCounter {
 // ─── Initial history selection (`replBridge.ts:1248-1271`, `:629-655`) ─────
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct InitialFlush {
     pub eligible_count: usize,
     pub messages: Vec<Value>,
@@ -1615,6 +1719,7 @@ pub struct InitialFlush {
 
 /// Eligible history, optionally excluding previously-flushed UUIDs (env-based
 /// only), then capped to the most recent `cap` messages (`cap <= 0` disables).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn select_initial_flush(
     messages: &[Value],
     cap: usize,
@@ -1647,6 +1752,7 @@ pub fn select_initial_flush(
 
 /// `replBridge.ts:651` / `remoteBridgeCore.ts:651` — trailing eligible message
 /// is a user turn → promote CCR state to `running`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn trailing_is_user(eligible: &[Value]) -> bool {
     eligible
         .last()
@@ -1656,6 +1762,7 @@ pub fn trailing_is_user(eligible: &[Value]) -> bool {
 }
 
 /// Deep-copies a value and overwrites `session_id` (object spread semantics).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn with_session_id(value: &Value, session_id: &str) -> Value {
     match value {
         Value::Object(map) => {
@@ -1668,6 +1775,7 @@ pub fn with_session_id(value: &Value, session_id: &str) -> Value {
 }
 
 /// `SDKMessage[]` → transport events with `session_id` stamped.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_events(sdk_messages: &[Value], session_id: &str) -> Vec<Value> {
     sdk_messages
         .iter()
@@ -1679,6 +1787,7 @@ pub fn build_events(sdk_messages: &[Value], session_id: &str) -> Vec<Value> {
 
 /// Exactly the surface `replBridge.ts` consumes. An async driver implements
 /// this over HybridTransport (v1) or SSETransport + CCRClient (v2).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait ReplBridgeTransport: Send {
     fn write(&mut self, message: Value) -> Result<(), String>;
     fn write_batch(&mut self, messages: Vec<Value>) -> Result<(), String>;
@@ -1722,6 +1831,7 @@ pub trait ReplBridgeTransport: Send {
 /// Shared state between the adapter and its SSE/timer threads. The legacy
 /// closure graph is the same: the SSE callbacks reach the CCR client, and the
 /// close path can be entered from the reader.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct CcrShared<H: CcrHttp, C: CcrClock> {
     ccr: Mutex<CcrClient<H, C>>,
     on_close: Arc<Mutex<Option<Box<dyn FnMut(Option<u16>) + Send>>>>,
@@ -1742,6 +1852,7 @@ struct CcrShared<H: CcrHttp, C: CcrClock> {
 }
 
 impl<H: CcrHttp, C: CcrClock> CcrShared<H, C> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn take_pending_close(&self) -> Option<u16> {
         self.pending_close
             .lock()
@@ -1834,6 +1945,7 @@ impl<H: CcrHttp, C: CcrClock> CcrShared<H, C> {
 /// legacy timers: one pulls SSE blocks and invokes `onData`, the other drives
 /// `run_due_timers`/`pump` so heartbeat, worker state, delivery ACKs and
 /// buffered events leave the process without a caller pump.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CcrSseTransport<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> {
     shared: Arc<CcrShared<H, C>>,
     sse: Arc<Mutex<SseTransport>>,
@@ -1846,6 +1958,7 @@ pub struct CcrSseTransport<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'st
 }
 
 /// `name.replace(/\/$/, '') + '/worker/events/stream'` on the session URL.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sse_stream_url(session_url: &str) -> Result<String, String> {
     let mut url = reqwest::Url::parse(session_url)
         .map_err(|error| format!("Invalid session URL: {error}"))?;
@@ -1854,6 +1967,7 @@ pub fn sse_stream_url(session_url: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn wall_clock_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1862,6 +1976,7 @@ fn wall_clock_ms() -> i64 {
 }
 
 impl<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> CcrSseTransport<H, C> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn assemble(opts: V2TransportOptions, http: H, clock: C, epoch: i64) -> Result<Self, String> {
         let sse_url = sse_stream_url(&opts.session_url)?;
         let auth_headers = session_ingress_auth_headers(Some(&opts.ingress_token), None);
@@ -2276,6 +2391,7 @@ impl<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> ReplBridgeTransp
 /// Production construction: `registerWorker` when the caller did not receive
 /// an epoch from `/bridge` (`replBridgeTransport.ts:183`).
 impl CcrSseTransport<ReqwestHttp, SystemClock> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(opts: V2TransportOptions) -> Result<Self, String> {
         let epoch = match opts.epoch {
             Some(epoch) => epoch,
@@ -2294,7 +2410,9 @@ impl CcrSseTransport<ReqwestHttp, SystemClock> {
 
 /// `POST_TIMEOUT_MS` (`HybridTransport.ts:15`). One stuck POST cannot block
 /// the serialized write queue longer than this.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const V1_POST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(15_000);
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const V1_WS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The V1 Session-Ingress transport: WebSocket for reads, HTTP POST for
@@ -2313,6 +2431,7 @@ const V1_WS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_milli
 /// driver snapshots). The 5-minute keep-alive frame and mTLS/proxy handling
 /// are not part of this port (no MTLS or proxy surface exists for the bridge
 /// in this tree).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct WsPostTransport {
     ws_url: String,
     post_url: String,
@@ -2329,6 +2448,7 @@ pub struct WsPostTransport {
 }
 
 impl WsPostTransport {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(opts: V1TransportOptions) -> Self {
         let post_url = convert_ws_url_to_post_url(&opts.ws_url);
         Self {
@@ -2569,11 +2689,13 @@ impl ReplBridgeTransport for WsPostTransport {
 }
 
 /// The injected `Message[] → SDKMessage[]` mapper.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type ToSdkMessages = Box<dyn Fn(&[Value]) -> Vec<Value> + Send + Sync>;
 
 /// Outcome of a handle operation. Every drop path legacy logs is a variant so
 /// the driver can log it without the module swallowing anything.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum HandleOutcome {
     NoEligible,
     Queued(usize),
@@ -2585,6 +2707,7 @@ pub enum HandleOutcome {
 
 // ─── Bridge handle (returned by both `init*BridgeCore`) ────────────────────
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeHandleInit {
     pub bridge_session_id: String,
     pub environment_id: String,
@@ -2601,6 +2724,7 @@ pub struct BridgeHandleInit {
     pub on_state_change: Option<Box<dyn FnMut(BridgeState, Option<&str>) + Send>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct HandleState {
     transport: Option<Box<dyn ReplBridgeTransport>>,
     initial_message_uuids: HashSet<String>,
@@ -2615,6 +2739,7 @@ struct HandleState {
     on_state_change: Option<Box<dyn FnMut(BridgeState, Option<&str>) + Send>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeHandle {
     bridge_session_id: String,
     environment_id: String,
@@ -2625,6 +2750,7 @@ pub struct BridgeHandle {
 }
 
 impl BridgeHandle {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(init: BridgeHandleInit) -> Self {
         let initial: HashSet<String> = init.initial_message_uuids.iter().cloned().collect();
         let mut recent_posted = BoundedUuidSet::new(init.uuid_dedup_capacity);
@@ -3170,6 +3296,7 @@ impl BridgeHandle {
 
 /// Cancellation token (Rust stand-in for `AbortSignal`), re-exported so the
 /// driver seams do not force callers to import `bridge_api` directly.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type DriverCancel = crate::bridge_api::CancelHandle;
 
 /// The subset of [`crate::bridge_api::BridgeApiClient`] the drivers use.
@@ -3177,6 +3304,7 @@ pub type DriverCancel = crate::bridge_api::CancelHandle;
 /// The real client is deliberately blocking, so a synchronous trait is a
 /// faithful port of the legacy `await` sites. Implementations must not invent
 /// behaviour: the shipped adapter forwards to `bridge_api`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait BridgeDriverApi {
     fn register_bridge_environment(
         &mut self,
@@ -3251,11 +3379,13 @@ pub trait BridgeDriverApi {
 /// [`to_bridge_error`]; the free functions cover the code-session calls the
 /// client itself does not expose, and `archive_session_env_less` reuses the
 /// env-based archive (the documented approximation from the trait doc).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HttpDriverApi {
     inner: crate::bridge_api::BridgeApiClient,
 }
 
 impl HttpDriverApi {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(deps: crate::bridge_api::BridgeApiDeps) -> Self {
         Self {
             inner: crate::bridge_api::BridgeApiClient::new(deps),
@@ -3393,6 +3523,7 @@ impl BridgeDriverApi for HttpDriverApi {
 /// `createSession` / `archiveSession` / `getCurrentTitle` injection point
 /// (`replBridge.ts:132-164`, `remoteBridgeCore.ts` archive). Archive MUST NOT
 /// throw — implementations log their own failures (`replBridge.ts:152`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CreateSessionOptions {
     pub environment_id: String,
     pub title: String,
@@ -3402,6 +3533,7 @@ pub struct CreateSessionOptions {
     pub timeout_ms: u64,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait BridgeSessionService {
     fn create_session(&mut self, opts: &CreateSessionOptions) -> Option<String>;
     fn archive_session(&mut self, session_id: &str);
@@ -3416,12 +3548,14 @@ pub trait BridgeSessionService {
 /// `current_title` is empty (session-storage titles are owned by the TUI
 /// lane — the title is cosmetic, and legacy's `getCurrentTitle` failure
 /// mode is also an empty title).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ProductionSessionService {
     deps: crate::session_runner::BridgeSessionApiDeps,
     session_id: Option<String>,
 }
 
 impl ProductionSessionService {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(deps: crate::session_runner::BridgeSessionApiDeps) -> Self {
         Self {
             deps,
@@ -3471,6 +3605,7 @@ impl BridgeSessionService for ProductionSessionService {
 /// Crash-recovery pointer (`bridgePointer.ts`). The store owns the TTL check
 /// (`readBridgePointer` returns `None` for stale files).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgePointerRecord {
     pub session_id: String,
     pub environment_id: String,
@@ -3478,6 +3613,7 @@ pub struct BridgePointerRecord {
     pub source: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait BridgePointerStore {
     fn read(&mut self, dir: &str) -> Option<BridgePointerRecord>;
     fn write(&mut self, dir: &str, record: &BridgePointerRecord);
@@ -3489,11 +3625,13 @@ pub trait BridgePointerStore {
 /// Staleness is the file mtime (a same-content rewrite refreshes it), an
 /// invalid or stale file is deleted, and all IO failures are swallowed —
 /// the pointer must never crash the host.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FileBridgePointerStore {
     projects_dir: std::path::PathBuf,
 }
 
 impl FileBridgePointerStore {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(projects_dir: std::path::PathBuf) -> Self {
         Self { projects_dir }
     }
@@ -3564,6 +3702,7 @@ impl BridgePointerStore for FileBridgePointerStore {
 // ─── Transport construction (`replBridgeTransport.ts:1-70`) ────────────────
 
 #[derive(Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct V1TransportOptions {
     pub ws_url: String,
     pub oauth_token: String,
@@ -3587,6 +3726,7 @@ impl std::fmt::Debug for V1TransportOptions {
 }
 
 #[derive(Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct V2TransportOptions {
     pub session_url: String,
     pub ingress_token: String,
@@ -3619,6 +3759,7 @@ impl std::fmt::Debug for V2TransportOptions {
 /// `convertWsUrlToPostUrl` (`src/cli/transports/HybridTransport.ts:269-282`):
 /// the session-ingress POST endpoint for a WS URL — `wss:`→`https:`,
 /// `/ws/`→`/session/`, `/events` appended, query preserved.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn convert_ws_url_to_post_url(ws_url: &str) -> String {
     let protocol = if ws_url.starts_with("wss:") {
         "https:"
@@ -3648,6 +3789,7 @@ pub fn convert_ws_url_to_post_url(ws_url: &str) -> String {
 /// Constructs the transport for either protocol. Legacy v2 construction is
 /// async (`registerWorker`); the factory call is synchronous here and returns
 /// `Err` where legacy's promise rejects.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait ReplTransportFactory {
     fn create_v1(
         &mut self,
@@ -3663,6 +3805,7 @@ pub trait ReplTransportFactory {
 /// [`WsPostTransport`]; V2 constructs [`CcrSseTransport`] over the ported
 /// `SseTransport` + `CcrClient` pair (legacy `createV2ReplTransport`,
 /// `replBridgeTransport.ts:119`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ProductionTransportFactory;
 
 impl ReplTransportFactory for ProductionTransportFactory {
@@ -3685,11 +3828,13 @@ impl ReplTransportFactory for ProductionTransportFactory {
 
 /// Signals a sleep must observe: the loop's abort signal plus (at capacity)
 /// the capacity wake (`capacityWake.ts:20-33`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SleepSignal {
     handles: Vec<DriverCancel>,
 }
 
 impl SleepSignal {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(handles: Vec<DriverCancel>) -> Self {
         Self { handles }
     }
@@ -3701,6 +3846,7 @@ impl SleepSignal {
 
 /// Injected time source. Tests supply a mock that advances `now_ms` and records
 /// `sleep_ms`; the shipped implementation really sleeps.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait BridgeClock {
     fn now_ms(&mut self) -> u64;
     /// Sleep `ms`, waking early when any signal is aborted. Returns `true` when
@@ -3711,6 +3857,7 @@ pub trait BridgeClock {
 }
 
 /// Wall clock + thread sleep. Production wiring uses this; tests never do.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RealClock;
 
 impl BridgeClock for RealClock {
@@ -3746,6 +3893,7 @@ impl BridgeClock for RealClock {
 
 /// `createCapacityWake` (`capacityWake.ts:35-64`). `wake()` aborts the current
 /// sleep and arms a fresh controller for the next one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CapacityWake {
     current: std::sync::Mutex<DriverCancel>,
 }
@@ -3757,6 +3905,7 @@ impl Default for CapacityWake {
 }
 
 impl CapacityWake {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self {
             current: std::sync::Mutex::new(DriverCancel::new()),
@@ -3786,6 +3935,7 @@ impl CapacityWake {
 
 /// Everything outside the two state machines. Callers supply the real adapter
 /// (`BridgeApiClient`, `RealClock`) or mock these in tests.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeDriverDeps {
     pub api: Box<dyn BridgeDriverApi>,
     pub sessions: Box<dyn BridgeSessionService>,
@@ -3805,6 +3955,7 @@ pub struct BridgeDriverDeps {
 }
 
 impl BridgeDriverDeps {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn debug(&mut self, message: impl AsRef<str>) {
         (self.log_debug)(message.as_ref());
     }
@@ -3827,6 +3978,7 @@ impl BridgeDriverDeps {
 }
 
 /// Forward a `bridge_api` error into this module's error shape.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn to_bridge_error(error: crate::bridge_api::BridgeApiError) -> BridgeError {
     match error.fatal() {
         Some(fatal) => BridgeError::Fatal(BridgeFatalError::new(
@@ -3842,6 +3994,7 @@ fn to_bridge_error(error: crate::bridge_api::BridgeApiError) -> BridgeError {
 
 /// `getHeartbeatInfo()` result (`replBridge.ts:1030-1048`).
 #[derive(Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HeartbeatInfo {
     pub environment_id: String,
     pub work_id: String,
@@ -3862,6 +4015,7 @@ impl std::fmt::Debug for HeartbeatInfo {
 /// Per-iteration view of the driver. Cloned values, so [`poll_loop_step`] can
 /// borrow the loop state and the API mutably without aliasing the driver.
 #[derive(Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PollLoopHostState {
     pub credentials: (String, String),
     pub poll_config: PollIntervalConfig,
@@ -3895,6 +4049,7 @@ impl std::fmt::Debug for PollLoopHostState {
 /// Side effects the loop asks the caller to perform. Applied synchronously by
 /// the driver; tests assert on the order.
 #[derive(Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PollLoopEvent {
     StateChange(BridgeState, Option<String>),
     WorkReceived {
@@ -3946,6 +4101,7 @@ impl std::fmt::Debug for PollLoopEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PollLoopStep {
     Continue,
     Stop,
@@ -3957,6 +4113,7 @@ pub enum PollLoopStep {
 
 /// Mutable loop state. Owned by the driver; `cancel`/`capacity_wake` are shared
 /// with it so teardown/transport-loss wake the loop.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PollLoopState {
     pub budget: PollErrorBudget,
     pub environment_recreations: EnvironmentRecreationCounter,
@@ -3978,6 +4135,7 @@ impl Default for PollLoopState {
 }
 
 impl PollLoopState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn aborted(&self) -> bool {
         self.cancel.is_cancelled()
     }
@@ -3986,6 +4144,7 @@ impl PollLoopState {
 /// One iteration of `startWorkPollLoop`. Does at most one poll plus the
 /// at-capacity heartbeat/sleep block; sleeps route through `clock` and return
 /// immediately under a mock.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn poll_loop_step<A: BridgeDriverApi + ?Sized>(
     state: &mut PollLoopState,
     api: &mut A,
@@ -4221,6 +4380,7 @@ pub fn poll_loop_step<A: BridgeDriverApi + ?Sized>(
 
 /// `!work` branch (`replBridge.ts:1946-2160`): heartbeat mode, at-capacity
 /// sleep with suspension detection, or the plain not-at-capacity sleep.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn empty_poll<A: BridgeDriverApi + ?Sized>(
     state: &mut PollLoopState,
     api: &mut A,
@@ -4372,6 +4532,7 @@ fn empty_poll<A: BridgeDriverApi + ?Sized>(
 /// `initBridgeCore` caller). Only the fields the wrapper carries survive:
 /// `type`, `isMeta`, `toolUseResult`, `isCompactSummary`, `origin.kind`,
 /// and `message.content`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn bridge_message_to_value(message: &crate::bridge_init::BridgeMessage) -> Value {
     let mut object = serde_json::Map::new();
     object.insert(
@@ -4412,6 +4573,7 @@ pub fn bridge_message_to_value(message: &crate::bridge_init::BridgeMessage) -> V
 /// (`BridgeDriverDeps`, `EnvBasedCallbacks`) is assembled by the deps lane;
 /// this is the pure data half, kept testable on its own. `initial_messages`
 /// are projected back to SDK values with [`bridge_message_to_value`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_env_based_init(
     params: crate::bridge_init::BridgeCoreParams,
     poll_config: PollIntervalConfig,
@@ -4440,6 +4602,7 @@ pub fn to_env_based_init(
 
 /// Explicit-param input to `initBridgeCore` (`replBridge.ts:91-200`). The
 /// wiring lane converts `bridge_init::BridgeCoreParams` into this shape.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvBasedBridgeInit {
     pub dir: String,
     pub machine_name: String,
@@ -4466,6 +4629,7 @@ pub struct EnvBasedBridgeInit {
 /// [`crate::remote_transport::update_session_ingress_auth_token`], the
 /// process-wide store the v1 transport reads on every POST, so a token
 /// refreshed on work receipt or transport connect reaches the next write.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn assemble_driver_deps(
     api_deps: crate::bridge_api::BridgeApiDeps,
     session_service: ProductionSessionService,
@@ -4494,6 +4658,7 @@ pub fn assemble_driver_deps(
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn new_uuid_v4() -> Result<String, String> {
     // Random bytes formatted as v4.
     let mut bytes = [0u8; 16];
@@ -4530,6 +4695,7 @@ fn new_uuid_v4() -> Result<String, String> {
 /// The title-deriver `on_user_message` callback is the caller's to supply
 /// (it needs the `TitleDeriver` + `BridgeDeps` pair); `None` disables
 /// title derivation on the driver path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn assemble_env_based_callbacks(
     to_sdk_messages: ToSdkMessages,
     on_user_message: Option<Box<dyn FnMut(&str, &str) -> bool + Send>>,
@@ -4550,6 +4716,7 @@ pub fn assemble_env_based_callbacks(
 }
 
 /// Callbacks the env-based driver wires onto the handle / ingress path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvBasedCallbacks {
     pub to_sdk_messages: ToSdkMessages,
     pub on_user_message: Option<Box<dyn FnMut(&str, &str) -> bool + Send>>,
@@ -4561,10 +4728,12 @@ pub struct EnvBasedCallbacks {
     pub use_ccr_v2_override: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 static INIT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `initBridgeCore` (`replBridge.ts:260`). Returns `None` at every legacy
 /// `return null` site (registration failure, session creation failure).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn init_bridge_core(
     mut deps: BridgeDriverDeps,
     params: EnvBasedBridgeInit,
@@ -4793,6 +4962,7 @@ pub fn init_bridge_core(
 }
 
 /// `tryReconnectInPlace` (`replBridge.ts:381-419`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn try_reconnect_in_place(
     deps: &mut BridgeDriverDeps,
     environment_id: &str,
@@ -4833,6 +5003,7 @@ fn try_reconnect_in_place(
 /// The env-based driver returned by [`init_bridge_core`]. The poll loop is
 /// pumped by [`EnvBasedBridgeDriver::poll_step`]; transport callbacks arrive
 /// through the `on_transport_*` entry points (the callback-wiring seam).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvBasedBridgeDriver {
     deps: BridgeDriverDeps,
     params: EnvBasedBridgeInit,
@@ -4863,6 +5034,7 @@ pub struct EnvBasedBridgeDriver {
 }
 
 impl EnvBasedBridgeDriver {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn handle(&self) -> &BridgeHandle {
         &self.handle
     }
@@ -5744,6 +5916,7 @@ impl EnvBasedBridgeDriver {
 // ─── Env-less core (`initEnvLessBridgeCore`, `remoteBridgeCore.ts:122-812`) ──
 
 /// `EnvLessBridgeParams` (`remoteBridgeCore.ts:88-119`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvLessBridgeInit {
     pub base_url: String,
     pub org_uuid: String,
@@ -5755,6 +5928,7 @@ pub struct EnvLessBridgeInit {
     pub cfg: EnvLessBridgeConfig,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvLessCallbacks {
     pub to_sdk_messages: ToSdkMessages,
     pub on_user_message: Option<Box<dyn FnMut(&str, &str) -> bool + Send>>,
@@ -5765,6 +5939,7 @@ pub struct EnvLessCallbacks {
 }
 
 /// `withRetry` (`remoteBridgeCore.ts:890-916`) — exponential backoff + jitter.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn with_retry<T>(
     cfg: &EnvLessBridgeConfig,
     clock: &mut dyn BridgeClock,
@@ -5793,6 +5968,7 @@ fn with_retry<T>(
 
 /// `initEnvLessBridgeCore` (`remoteBridgeCore.ts:122`). Returns `None` at every
 /// legacy `return null` pre-flight failure.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn init_env_less_bridge_core(
     mut deps: BridgeDriverDeps,
     params: EnvLessBridgeInit,
@@ -5975,6 +6151,7 @@ pub fn init_env_less_bridge_core(
 }
 
 /// The env-less driver returned by [`init_env_less_bridge_core`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvLessBridgeDriver {
     deps: BridgeDriverDeps,
     params: EnvLessBridgeInit,
@@ -5994,6 +6171,7 @@ pub struct EnvLessBridgeDriver {
 }
 
 impl EnvLessBridgeDriver {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn handle(&self) -> &BridgeHandle {
         &self.handle
     }

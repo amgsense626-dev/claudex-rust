@@ -1,4 +1,4 @@
-
+﻿
 //! Custom-API provider storage - the pure decision core of
 //! `src/utils/customApiStorage.ts` (355 physical lines).
 //!
@@ -194,6 +194,7 @@ fn present(value: Option<&Value>) -> Option<Value> {
 }
 
 impl ProviderEntry {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new() -> Self {
         ProviderEntry {
             id: None,
@@ -721,6 +722,7 @@ pub fn read_custom_api_providers_storage(storage_data: &Value, global_config: &V
 
 /// Legacy `createCustomApiProviderEntry` (`:277-292`): caller overrides pass
 /// through with only the trim/default rules and `normalizeSavedModels`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_custom_api_provider_entry(index: usize, overrides: &Value) -> Value {
     let id = overrides
         .get("id")
@@ -758,6 +760,7 @@ pub fn create_custom_api_provider_entry(index: usize, overrides: &Value) -> Valu
 }
 
 /// Legacy `formatCustomApiProviderType` (`:294-301`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_custom_api_provider_type(provider: Option<&str>) -> &'static str {
     match provider {
         Some("openai") => "OpenAI-compatible",
@@ -768,6 +771,7 @@ pub fn format_custom_api_provider_type(provider: Option<&str>) -> &'static str {
 }
 
 /// Legacy `formatCustomApiProviderIndex` (`:303-305`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_custom_api_provider_index(index: usize) -> String {
     format!("#{:03}", index + 1)
 }

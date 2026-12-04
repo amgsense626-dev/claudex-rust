@@ -1,4 +1,4 @@
-
+﻿
 //! Workspace roots, path resolution and read-snapshot bookkeeping.
 //!
 //! Every file-touching tool resolves its path through [`Workspace`] so that
@@ -694,6 +694,7 @@ impl Workspace {
 
     /// Use when abandoning an entire tool-result batch. Failed individual
     /// Reads never enqueue and must not discard earlier successful targets.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn discard_instruction_read_targets(&mut self) {
         self.instruction_read_targets.clear();
     }
@@ -1165,6 +1166,7 @@ impl TextEncoding {
 ///
 /// The one decoder every reader-side call site in this crate goes through; see
 /// [`TextEncoding`] for what it does and does not accept.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn decode_text(bytes: &[u8]) -> Result<String> {
     TextEncoding::detect(bytes).decode(bytes)
 }

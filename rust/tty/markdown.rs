@@ -1,4 +1,4 @@
-//! Assistant-message markdown styling for the transcript rows.
+﻿//! Assistant-message markdown styling for the transcript rows.
 //!
 //! Wave-6's open list recorded "no markdown styling"; this closes it. The
 //! legacy render path is `AssistantTextMessage.tsx:241` (`<Markdown>{text}</Markdown>`)
@@ -648,6 +648,7 @@ fn number_to_roman(mut n: u32) -> String {
 ///
 /// Tables lay out against [`TABLE_ASSUMED_TERMINAL_WIDTH`]; a caller that knows
 /// the real room uses [`styled_rows_at_width`] (see the module header).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn styled_rows(text: &str) -> Vec<StyledRow> {
     styled_rows_at_width(text, TABLE_ASSUMED_TERMINAL_WIDTH)
 }
@@ -661,6 +662,7 @@ thread_local! {
 /// computed against — `MarkdownTable.tsx:81` reads it from `useTerminalSize()`.
 /// Every non-table row is width-independent, so the width only changes where a
 /// table's cells wrap and whether it falls back to the vertical format.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn styled_rows_at_width(text: &str, terminal_width: usize) -> Vec<StyledRow> {
     parse_rows(text, terminal_width, None, Lead::default())
 }
@@ -2254,6 +2256,7 @@ const MIN_COLUMN_WIDTH: usize = 3;
 const TABLE_MAX_ROW_LINES: usize = 4;
 
 /// Default table width for [`styled_rows`] when no viewport is available.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const TABLE_ASSUMED_TERMINAL_WIDTH: usize = 80;
 
 /// `renderBorderLine` (`:227-231`): `(left, mid, cross, right)` per border kind.

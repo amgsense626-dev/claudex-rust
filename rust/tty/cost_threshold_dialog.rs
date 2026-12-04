@@ -1,4 +1,4 @@
-//! Legacy's $5 spend warning — `src/components/CostThresholdDialog.tsx` (49 lines),
+﻿//! Legacy's $5 spend warning — `src/components/CostThresholdDialog.tsx` (49 lines),
 //! reached from `src/screens/REPL.tsx` when `getTotalCost() >= 5`.
 //!
 //! The legacy behaviour this port pins:
@@ -68,6 +68,7 @@ pub const COST_LINK_TEXT: &str = "https://code.claude.com/docs/en/costs";
 pub const COST_LINK_URL: &str = "https://code.claude.com/docs/en/costs";
 /// The sole option's label and value (`CostThresholdDialog.tsx:23-26`).
 pub const COST_OPTION_LABEL: &str = "Got it, thanks!";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const COST_OPTION_VALUE: &str = "ok";
 /// The pointer this port uses for the focused single option, as the prompt does.
 const POINTER: &str = "\u{276f}";
@@ -86,6 +87,7 @@ pub enum CostAck {
 impl CostAck {
     /// The `Select`'s own `value` string; both exits acknowledge identically,
     /// so the caller writes `hasAcknowledgedCostThreshold` either way.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn value(&self) -> &'static str {
         match self {
             Self::Selected => COST_OPTION_VALUE,
@@ -121,6 +123,7 @@ impl CostThresholdGate {
     }
 
     /// Whether a crossing has already been observed.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn latched(&self) -> bool {
         self.latched
     }
@@ -305,6 +308,7 @@ pub fn console_billing_access_from_process(global: &serde_json::Value) -> bool {
 /// The `utils/billing.ts:31` guard the pure role check never sees: a missing
 /// org role OR a missing workspace role is no access (grandfathered
 /// accounts that never re-authed since roles were added).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn roles_present(org_role: Option<&str>, workspace_role: Option<&str>) -> bool {
     matches!((org_role, workspace_role), (Some(_), Some(_)))
 }
@@ -360,6 +364,7 @@ impl CostThresholdDialog {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn interrupt_pending(&self) -> bool {
         self.interrupt_pending
     }

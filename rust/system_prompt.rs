@@ -1,4 +1,4 @@
-//! Section ordering and text from `src/constants/prompts.ts`.
+﻿//! Section ordering and text from `src/constants/prompts.ts`.
 //! Text assets are measured by `tests/system_prompt_oracle.ts`, not paraphrased.
 //!
 //! The legacy file's public surface is carried here under the same names in
@@ -84,6 +84,7 @@ pub struct PromptInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptBullet {
     Text(String),
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Subitems(Vec<String>),
 }
 

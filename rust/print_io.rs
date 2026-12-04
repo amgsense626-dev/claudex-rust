@@ -1,4 +1,4 @@
-//! Print-mode (`--print` / `-p`) I/O selection - port of the headless gate
+﻿//! Print-mode (`--print` / `-p`) I/O selection - port of the headless gate
 //! (`src/cli/print.ts:774-806`), `getStructuredIO`
 //! (`src/cli/print.ts:5202-5232`) and the stdio byte pipe behind
 //! [`crate::structured_io::StructuredIo`].
@@ -118,6 +118,7 @@ impl PrintIoRefusal {
 
     /// `src/cli/print.ts:787-793` - `outputFormat === 'stream-json' &&
     /// !verbose`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const STREAM_JSON_REQUIRES_VERBOSE: Self = Self {
         stderr: "Error: When using --print, --output-format=stream-json requires --verbose\n",
         exit_code: 1,
@@ -161,6 +162,7 @@ pub enum ResumeValue<'a> {
     Absent,
     /// `--resume` with no value - `typeof options.resume === 'string'` is
     /// false, so it never satisfies `hasValidResumeSessionId`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     FlagOnly,
     /// `--resume <id>`.
     Id(&'a str),
@@ -246,6 +248,7 @@ impl Default for PrintIoOptions<'_> {
 
 /// The plan the headless flow selects.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PrintIoPlan {
     /// Not the print path. Legacy only calls `getStructuredIO` inside
     /// `runHeadless` (`src/cli/print.ts:587`), so no structured I/O exists.
@@ -263,6 +266,7 @@ impl PrintIoPlan {
     /// The truthy sdk URL, if this plan is remote. Used by
     /// [`effective_permission_prompt_tool_name`], which keys off the same
     /// option rather than the plan shape.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn sdk_url(&self) -> Option<&str> {
         match self {
             PrintIoPlan::Remote { url } => Some(url),
@@ -338,12 +342,14 @@ impl PrintIoPlan {
 
 /// Outcome of [`PrintIoPlan::decide`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PrintIoDecision {
     Refused(PrintIoRefusal),
     Ready(PrintIoPlan),
 }
 
 impl PrintIoDecision {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn plan(&self) -> Option<&PrintIoPlan> {
         match self {
             PrintIoDecision::Ready(plan) => Some(plan),
@@ -369,6 +375,7 @@ impl PrintIoDecision {
 /// `hasValidResumeSessionId` (`src/cli/print.ts:774-778`): the resume value is
 /// a string that is either a UUID (`validateUuid`,
 /// `src/utils/sessionStoragePortable.ts:26-29`) or ends in `.jsonl`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn has_valid_resume_session_id(resume: ResumeValue<'_>) -> bool {
     resume.is_valid_resume()
 }
@@ -526,6 +533,7 @@ pub fn read_print_stdin(
 ///
 /// The sdk check is `Boolean(options.sdkUrl)` (see `isUsingSdkUrl`, `:774`), so
 /// an empty url falls through to the flag.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn effective_permission_prompt_tool_name<'a>(
     sdk_url: Option<&str>,
     flag: Option<&'a str>,
@@ -568,6 +576,7 @@ pub fn effective_permission_prompt_tool_name<'a>(
 /// * EOF is `Ok(None)`. A closed transport reads as EOF (`Ok(None)`); writes
 ///   after [`IoTransport::close`] - or after any write error - return
 ///   `ErrorKind::BrokenPipe` and keep doing so. Nothing panics.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct StdioIoTransport<R: BufRead, W: Write> {
     reader: R,
     writer: W,
@@ -578,6 +587,7 @@ pub struct StdioIoTransport<R: BufRead, W: Write> {
 }
 
 impl<R: BufRead, W: Write> StdioIoTransport<R, W> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(reader: R, writer: W) -> Self {
         Self {
             reader,
@@ -676,6 +686,7 @@ impl<R: BufRead, W: Write> IoTransport for StdioIoTransport<R, W> {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn closed_pipe_error() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "print I/O stdout pipe is closed")
 }
@@ -917,6 +928,7 @@ impl std::fmt::Display for PrintIoBuildError {
 impl std::error::Error for PrintIoBuildError {}
 
 /// The constructed print-mode I/O, one variant per [`PrintIoPlan`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PrintIoBuilt<T: IoTransport, R: RemoteTransport> {
     /// No structured I/O; the stdio transport is handed back untouched.
     Plain { transport: T },
@@ -937,6 +949,7 @@ pub enum PrintIoBuilt<T: IoTransport, R: RemoteTransport> {
 /// initial prompt chunks (`remoteIO.ts:210-214`), so the stdio transport is
 /// unused on that path - exactly as in legacy, where stdin reaches RemoteIO
 /// only as `initialPrompt`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PrintIo<T: IoTransport> {
     transport: T,
     plan: PrintIoPlan,
@@ -946,6 +959,7 @@ pub struct PrintIo<T: IoTransport> {
 }
 
 impl<T: IoTransport> PrintIo<T> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(transport: T, plan: PrintIoPlan) -> Self {
         Self {
             transport,

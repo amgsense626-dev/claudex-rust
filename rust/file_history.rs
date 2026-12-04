@@ -1,4 +1,4 @@
-//! On-disk file checkpoints used by conversation rewind.
+﻿//! On-disk file checkpoints used by conversation rewind.
 //!
 //! The TypeScript client keeps file checkpoints under
 //! `<config>/file-history/<session-id>/`.  Conversation checkpoints in
@@ -216,6 +216,7 @@ impl FileHistory {
     /// `src/utils/envUtils.ts:7-14`). The empty-string value is treated as
     /// unset there; see its doc comment for why that deviation from legacy's
     /// `??` is safe.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn open_default(session_id: impl Into<String>, cwd: impl Into<PathBuf>) -> Result<Self> {
         let config_dir = crate::session::legacy_config_home()?;
         Self::open(config_dir, session_id, cwd)

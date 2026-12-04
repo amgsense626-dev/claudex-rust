@@ -1,4 +1,4 @@
-
+﻿
 //! `/insights` — the whole of `src/commands/insights.ts`, model calls included.
 //!
 //! Legacy's handler scans every transcript under `<config home>/projects`,
@@ -507,6 +507,7 @@ pub fn report_text() -> Result<String> {
 /// tips and the S3 upload hint (`insights.ts:3047-3100`, `:3118-3128`) all gate
 /// on `USER_TYPE === 'ant'`, so an external build's prompt carries only the
 /// local `file://` report URL and an empty upload hint.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn report_prompt() -> Result<String> {
     let home = session::legacy_config_home()?;
     report_prompt_at(&home, &std::env::temp_dir())
@@ -514,6 +515,7 @@ pub fn report_prompt() -> Result<String> {
 
 /// [`report_prompt`] with the config home and the fallback root injected, so
 /// tests can pin the temp tree instead of writing to the process temp dir.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn report_prompt_at(home: &Path, temp_root: &Path) -> Result<String> {
     // Legacy scans and aggregates first and only then makes the directory
     // (`insights.ts:2988-3010`); a failed scan reports before any write.
@@ -531,6 +533,7 @@ fn report_prompt_at(home: &Path, temp_root: &Path) -> Result<String> {
 /// ignored so the command still returns its prompt. That mirrors the degrade
 /// path legacy wraps the `mkdir` in (`:3004-3008`) instead of its `writeFile`
 /// throw.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn write_report_html(data: &AggregatedData, report_dir: &ReportDir) {
     let path = report_dir.html_path();
     if path.exists() {
@@ -905,6 +908,7 @@ enum ReportDir {
     Legacy(PathBuf),
     /// `<temp>/claudex-usage-data` standing in for an unusable legacy
     /// directory, with the legacy path kept for the prompt's disclosure.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Fallback { path: PathBuf, legacy: PathBuf },
     /// Neither location could be created; the prompt says so and still returns
     /// a prompt instead of failing the command.
@@ -932,6 +936,7 @@ impl ReportDir {
 
     /// The sentence that replaces the HTML-renderer half of legacy's report:
     /// it names the file to write and states whether the directory exists.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn write_instruction(&self) -> String {
         let html_file = self.html_path();
         let data_dir = self.path();
@@ -980,6 +985,7 @@ fn prepare_report_dir(home: &Path, temp_root: &Path) -> ReportDir {
 
 /// The `type: 'prompt'` text of legacy's `/insights`, rebuilt from the
 /// aggregate this port can compute and pointed at [`ReportDir`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn render_prompt(data: &AggregatedData, report_dir: &ReportDir) -> String {
     let html_path = report_dir.html_path();
     let report_url = format!("file://{}", html_path.display());
@@ -1061,6 +1067,7 @@ fn render_prompt(data: &AggregatedData, report_dir: &ReportDir) -> String {
 /// First-seen languages as an insertion-ordered JSON object. Languages the
 /// cache recorded before `language_order` existed append in BTreeMap order,
 /// so no count is lost.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn ordered_language_json(data: &AggregatedData) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for language in &data.language_order {
@@ -1081,6 +1088,7 @@ fn ordered_language_json(data: &AggregatedData) -> serde_json::Value {
 /// facet-only keys are grouped under `facets` and carry only the raw counts
 /// from cached facet files, so nothing is faked. `facets_extracted` records
 /// that this run made no model extraction call.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn prompt_data_json(data: &AggregatedData) -> String {
     let languages = ordered_language_json(data);
     let value = serde_json::json!({

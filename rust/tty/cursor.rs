@@ -1,4 +1,4 @@
-//! Portable core of legacy `src/utils/Cursor.ts`: grapheme-cluster motion,
+﻿//! Portable core of legacy `src/utils/Cursor.ts`: grapheme-cluster motion,
 //! display-width measurement and word-preferred wrapping for prompt input.
 //!
 //! The legacy file is 1,530 lines because it carries three things a terminal
@@ -261,6 +261,7 @@ pub fn display_width(text: &str) -> usize {
 
 /// `String.prototype.normalize('NFC')`: Rust has no stable NFC, so use the
 /// same `icu_normalizer` call `config::normalize_path_nfc` uses.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn normalize_nfc(text: &str) -> String {
     icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
         .normalize(text)
@@ -283,6 +284,7 @@ pub struct WrappedLine {
 }
 
 impl WrappedLine {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn start(&self) -> usize {
         self.start
     }
@@ -333,6 +335,7 @@ pub struct MeasuredText {
 
 impl MeasuredText {
     /// Legacy's constructor: `text.normalize('NFC')`, then measure.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(text: &str, columns: usize) -> Self {
         Self::from_text(normalize_nfc(text), columns)
     }
@@ -660,6 +663,7 @@ pub(crate) fn wrap_plain_rows(text: &str, columns: usize) -> Vec<String> {
 /// short line loses the column. The prompt keeps the requested column instead
 /// (the "desired column" rule) and clears it on any horizontal move or edit.
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Cursor<'a> {
     measured: &'a MeasuredText,
     offset: usize,
@@ -667,6 +671,7 @@ pub struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(measured: &'a MeasuredText, offset: usize) -> Self {
         Self {
             measured,

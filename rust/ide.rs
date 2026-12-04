@@ -1,4 +1,4 @@
-
+﻿
 //! Offline-testable core of `src/utils/ide.ts` (the whole file short of live
 //! transports), plus the two helpers it imports from
 //! `src/utils/idePathConversion.ts` (`WindowsToWSLConverter`,
@@ -1295,11 +1295,13 @@ pub fn is_jetbrains_ide(ide: Option<&str>) -> bool {
 // ============================================================================
 
 /// `PLUGIN_PREFIX` (`jetbrains.ts:6`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const JETBRAINS_PLUGIN_PREFIX: &str = "claude-code-jetbrains-plugin";
 
 /// `ideNameToDirMap` (`jetbrains.ts:9-25`), keyed by the lowercased IDE name.
 /// The values are literal directory prefixes: legacy turns each into
 /// `new RegExp('^' + p)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn jetbrains_ide_dir_patterns(ide_name: &str) -> &'static [&'static str] {
     match ide_name.to_ascii_lowercase().as_str() {
         "pycharm" => &["PyCharm"],
@@ -1326,6 +1328,7 @@ pub fn jetbrains_ide_dir_patterns(ide_name: &str) -> &'static [&'static str] {
 /// `localappdata` are the Windows env values (`||`, so an empty value falls
 /// back to the `AppData` join). An unknown IDE name returns no directories,
 /// exactly as legacy returns before the platform switch.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn jetbrains_plugin_directory_paths(
     ide_name: &str,
     platform: &str,
@@ -1392,6 +1395,7 @@ pub fn jetbrains_plugin_directory_paths(
 /// symlink their config dirs). Linux pushes the IDE directory itself; every
 /// other platform requires a `<dir>/plugins` that stats. Read errors on a base
 /// directory are skipped, and the result is de-duplicated in first-seen order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_jetbrains_plugin_directories(
     ide_name: &str,
     base_dirs: &[String],
@@ -1435,6 +1439,7 @@ pub fn detect_jetbrains_plugin_directories(
     found
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn push_unique(found: &mut Vec<String>, value: String) {
     if !found.contains(&value) {
         found.push(value);
@@ -1444,6 +1449,7 @@ fn push_unique(found: &mut Vec<String>, value: String) {
 /// `isJetBrainsPluginInstalled` (`jetbrains.ts:142-155`): the plugin directory
 /// exists in any detected plugins dir. `stat` is modelled by
 /// [`IdeFsProbe::stat_mtime_ms`], the probe's existence check.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_jetbrains_plugin_installed(
     ide_name: &str,
     base_dirs: &[String],
@@ -1468,11 +1474,13 @@ pub fn is_jetbrains_plugin_installed(
 /// promise per `IdeType`; a synchronous caller cannot observe the promise, so
 /// the first result is kept until `force_refresh` clears it.
 #[derive(Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct JetBrainsPluginCache {
     installed: std::collections::HashMap<String, bool>,
 }
 
 impl JetBrainsPluginCache {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -1504,6 +1512,7 @@ impl JetBrainsPluginCache {
 /// `isJetBrainsPluginInstalled` performs, but with `platform()`, `homedir()`
 /// and `APPDATA`/`LOCALAPPDATA` supplied from the environment instead of the
 /// process globals.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn jetbrains_plugin_installed_from_env(
     ide_name: &str,
     env: &IdeEnv,
@@ -1524,6 +1533,7 @@ pub fn jetbrains_plugin_installed_from_env(
 /// that must answer synchronously owns one [`JetBrainsPluginCache`] for the
 /// lifetime of the process. `force_refresh` mirrors the parameter: it drops
 /// the entry before probing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn jetbrains_plugin_installed_cached_from_env(
     cache: &mut JetBrainsPluginCache,
     ide_name: &str,
@@ -1618,6 +1628,7 @@ impl WindowsToWslConverter {
         manual_windows_to_wsl_path(windows_path)
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_ide_path(&self, wsl_path: &str, runner: &dyn CommandRunner) -> String {
         if wsl_path.is_empty() {
             return wsl_path.to_string();
@@ -1664,6 +1675,7 @@ pub fn is_supported_terminal(env: &TerminalsEnv) -> bool {
 /// `getTerminalIdeType()` -- `null` when not a supported terminal, otherwise
 /// the raw `env.terminal` string (legacy casts it to `IdeType` without
 /// validation, so unknown strings flow through as-is).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_terminal_ide_type(env: &TerminalsEnv) -> Option<String> {
     if !is_supported_terminal(env) {
         return None;
@@ -1868,6 +1880,7 @@ pub struct FsError {
 }
 
 impl FsError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(code: &str, message: &str) -> Self {
         FsError {
             code: code.to_string(),
@@ -1905,6 +1918,7 @@ pub struct ExecResult {
 }
 
 impl ExecResult {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn ok(stdout: &str) -> Self {
         ExecResult {
             code: 0,
@@ -1952,12 +1966,14 @@ pub trait TcpConnectProbe {
 
 /// axios subset used by `installFromArtifactory`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HttpError {
     /// `axios.isAxiosError(error)`.
     pub is_axios: bool,
     pub message: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait HttpGetter {
     /// `axios.get(url, { headers })` -> `response.data` as text (`.trim()` is
     /// applied by the caller).
@@ -1967,6 +1983,7 @@ pub trait HttpGetter {
 }
 
 /// `sleep(ms)` -- synchronous no-op in tests, real sleep in production.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait Sleeper {
     fn sleep_ms(&self, ms: u64);
 }
@@ -2141,6 +2158,7 @@ impl TcpConnectProbe for RealTcpConnectProbe {
 }
 
 /// Production sleeper.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RealSleeper;
 
 impl Sleeper for RealSleeper {
@@ -2154,6 +2172,7 @@ impl Sleeper for RealSleeper {
 pub struct IdeEnv {
     pub terminals: TerminalsEnv,
     /// `process.env.USER_TYPE === 'ant'` (module-load-time `EXTENSION_ID`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub user_type_ant: bool,
     /// Raw `process.env.CLAUDE_CODE_SSE_PORT` string.
     pub claude_code_sse_port: Option<String>,
@@ -3169,11 +3188,13 @@ pub fn js_number_string(value: f64) -> String {
 
 /// Models one `AbortController` (the module-global `currentIDESearch`).
 #[derive(Clone, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct IdeSearchHandle {
     aborted: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl IdeSearchHandle {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn abort(&self) {
         self.aborted.set(true);
     }
@@ -3185,11 +3206,13 @@ impl IdeSearchHandle {
 
 /// Caller-owned copy of the module-global `currentIDESearch`.
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct IdeSearchState {
     current: Option<IdeSearchHandle>,
 }
 
 impl IdeSearchState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         IdeSearchState { current: None }
     }
@@ -3243,10 +3266,12 @@ impl IdeSearchState {
 // ============================================================================
 
 /// The Windows byte-verbatim detection command.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TASKLIST_WINDOWS_DETECT_COMMAND: &str = "tasklist | findstr /I \"Code.exe Cursor.exe Windsurf.exe idea64.exe pycharm64.exe webstorm64.exe phpstorm64.exe rubymine64.exe clion64.exe goland64.exe rider64.exe datagrip64.exe appcode.exe dataspell64.exe aqua64.exe gateway64.exe fleet.exe studio64.exe\"";
 
 /// `detectRunningIDEsImpl()` — the Windows process scan, mapping output
 /// through the Windows keyword table in `Object.entries` order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn detect_running_ides_impl(shell: &dyn ShellRunner) -> Vec<IdeType> {
     let mut running_ides: Vec<IdeType> = Vec::new();
     let result = shell.shell(TASKLIST_WINDOWS_DETECT_COMMAND);
@@ -3264,11 +3289,13 @@ pub(crate) fn detect_running_ides_impl(shell: &dyn ShellRunner) -> Vec<IdeType> 
 
 /// Caller-owned copy of the module's `cachedRunningIDEs` global.
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RunningIdesCache {
     cached: Option<Vec<IdeType>>,
 }
 
 impl RunningIdesCache {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         RunningIdesCache { cached: None }
     }
@@ -3301,6 +3328,7 @@ impl RunningIdesCache {
 
 /// `getVSCodeIDECommand(ideType)` — explicitly requests the Windows
 /// `.cmd` wrapper so PowerShell resolves it through PATHEXT.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_vscode_ide_command(ide_type: &str) -> Option<String> {
     match ide_type {
         "vscode" => Some("code.cmd".to_owned()),
@@ -3311,17 +3339,20 @@ pub fn get_vscode_ide_command(ide_type: &str) -> Option<String> {
 }
 
 /// `getClaudeCodeVersion()` -- `MACRO.VERSION`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_claude_code_version(env: &IdeEnv) -> String {
     env.claude_code_version.clone()
 }
 
 /// `getInstallationEnv()` — the Windows wrapper needs no display override.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_installation_env(_env: &IdeEnv) -> Option<[(&'static str, &'static str); 1]> {
     None
 }
 
 /// `getInstalledVSCodeExtensionVersion(command)` -- parses
 /// `--list-extensions --show-versions` output.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_installed_vscode_extension_version(
     command: &str,
     env: &IdeEnv,
@@ -3352,16 +3383,19 @@ pub fn get_installed_vscode_extension_version(
 }
 
 /// `isCursorInstalled()`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_cursor_installed(runner: &dyn CommandRunner) -> bool {
     runner.run("cursor", &["--version"], None).code == 0
 }
 
 /// `isWindsurfInstalled()`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_windsurf_installed(runner: &dyn CommandRunner) -> bool {
     runner.run("windsurf", &["--version"], None).code == 0
 }
 
 /// `isVSCodeInstalled()`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_vscode_installed(runner: &dyn CommandRunner) -> bool {
     let result = runner.run("code", &["--help"], None);
     // Check if the output indicates this is actually Visual Studio Code
@@ -3371,6 +3405,7 @@ pub fn is_vscode_installed(runner: &dyn CommandRunner) -> bool {
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct IdeExtensionInstallationStatus {
     pub installed: bool,
     pub error: Option<String>,
@@ -3380,6 +3415,7 @@ pub struct IdeExtensionInstallationStatus {
 
 /// The `getGlobalConfig()` / `saveGlobalConfig()` pair used by
 /// `maybeInstallIDEExtension` (legacy: set `diffTool: 'auto'` when unset).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait IdeConfigBridge {
     /// `getGlobalConfig().diffTool` (raw value; JS truthiness decides).
     fn diff_tool(&self) -> Option<Value>;
@@ -3391,6 +3427,7 @@ pub trait IdeConfigBridge {
 /// the `tengu_ext_installed` / `tengu_ext_install_error` event names through
 /// `events`.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn maybe_install_ide_extension(
     ide_type: &str,
     env: &IdeEnv,
@@ -3431,6 +3468,7 @@ pub fn maybe_install_ide_extension(
 
 /// `installIDEExtension(ideType)` -- `Ok(None)` = the legacy `null` return
 /// (no automatic installation), `Err(message)` = the thrown error's message.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn install_ide_extension(
     ide_type: &str,
     env: &IdeEnv,
@@ -3486,6 +3524,7 @@ pub fn install_ide_extension(
 
 /// `installFromArtifactory(command)` -- ANT-only internal flow. `Err` carries
 /// the legacy thrown error's message exactly.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn install_from_artifactory(
     command: &str,
     env: &IdeEnv,
@@ -3588,12 +3627,14 @@ pub fn install_from_artifactory(
     result
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn valid_artifactory_token(token: &str) -> bool {
     !token.is_empty() && token.len() <= 16 * 1024 && !token.chars().any(char::is_control)
 }
 
 /// The version becomes both a URL path segment and part of a temp filename.
 /// Keep it to the semver/tag alphabet so it cannot traverse either.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn valid_artifactory_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 128
@@ -3605,6 +3646,7 @@ fn valid_artifactory_version(version: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn map_artifactory_fetch_error(error: &HttpError) -> String {
     if error.is_axios {
         format!(
@@ -3618,6 +3660,7 @@ fn map_artifactory_fetch_error(error: &HttpError) -> String {
 
 /// `isIDEExtensionInstalled(ideType)`. `jetbrains_installed` is the caller's
 /// `isJetBrainsPluginInstalledCached` (a full plugin scan).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_ide_extension_installed(
     ide_type: &str,
     env: &IdeEnv,
@@ -3644,6 +3687,7 @@ pub fn is_ide_extension_installed(
 }
 
 /// The module-load-time `EXTENSION_ID` constant.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extension_id(env: &IdeEnv) -> &'static str {
     if env.user_type_ant {
         "anthropic.claude-code-internal"
@@ -3660,6 +3704,7 @@ pub fn extension_id(env: &IdeEnv) -> &'static str {
 #[derive(Debug, Clone, PartialEq)]
 pub enum McpClientConfigView {
     /// `type: 'sse-ide'` (carries `ideName`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     SseIde { ide_name: Option<String> },
     /// `type: 'ws-ide'` (carries `ideName`).
     WsIde { ide_name: Option<String> },
@@ -3678,16 +3723,19 @@ pub struct McpClientView {
 }
 
 /// `client => client.type === 'connected' && client.name === 'ide'`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_connected_ide_client(client: &McpClientView) -> bool {
     client.is_connected && client.name == "ide"
 }
 
 /// `hasAccessToIDEExtensionDiffFeature(mcpClients)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_access_to_ide_extension_diff_feature(clients: &[McpClientView]) -> bool {
     clients.iter().any(is_connected_ide_client)
 }
 
 /// `getConnectedIdeClient(mcpClients)` -- first connected client named `ide`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_connected_ide_client(clients: Option<&[McpClientView]>) -> Option<&McpClientView> {
     let clients = clients?;
     clients
@@ -3698,6 +3746,7 @@ pub fn get_connected_ide_client(clients: Option<&[McpClientView]>) -> Option<&Mc
 /// `getIdeClientName(ideClient)`. An sse-ide/ws-ide config returns its
 /// `ideName` (which legacy may hold as `undefined` -> `None`); anything else
 /// falls back to the supported-terminal display name, then `null`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_ide_client_name(
     ide_client: Option<&McpClientView>,
     terminals: &TerminalsEnv,
@@ -3721,6 +3770,7 @@ pub fn get_ide_client_name(
 
 /// `getConnectedIdeName(mcpClients)` -- the connected `ide` client's name via
 /// [`get_ide_client_name`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_connected_ide_name(
     clients: &[McpClientView],
     terminals: &TerminalsEnv,
@@ -3735,6 +3785,7 @@ pub fn get_connected_ide_name(
 /// `maybeNotifyIDEConnected(client)` -- returns the `(method, params)` pair
 /// the caller sends as the JSON-RPC notification (`params.pid` is
 /// `process.pid`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ide_connected_notification(pid: i64) -> (&'static str, Value) {
     ("ide_connected", serde_json::json!({ "pid": pid }))
 }
@@ -3768,6 +3819,7 @@ pub fn close_open_diffs(rpc: &mut dyn IdeRpc, client: &McpClientView) {
 /// IDE. `None` covers "no IDE type" and unknown strings (legacy enters no
 /// arm).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum IdeInstallBranch {
     Vscode,
     Jetbrains,
@@ -3775,6 +3827,7 @@ pub enum IdeInstallBranch {
 }
 
 /// `if (ideType)` then `isVSCodeIde` / `isJetBrainsIde`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ide_install_branch(ide_type: Option<&str>) -> IdeInstallBranch {
     match ide_type {
         None => IdeInstallBranch::None,
@@ -3787,6 +3840,7 @@ pub fn ide_install_branch(ide_type: Option<&str>) -> IdeInstallBranch {
 
 /// `getGlobalConfig().autoInstallIdeExtension ?? true`, gated by
 /// `!isEnvTruthy(process.env.CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_auto_install_extension(
     skip_auto_install_env: Option<&str>,
     auto_install_setting: Option<bool>,
@@ -3796,6 +3850,7 @@ pub fn should_auto_install_extension(
 
 /// `ideToInstallExtension ?? getTerminalIdeType()` (nullish fallback: an
 /// empty explicit value is kept, as in legacy).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn select_install_ide_type(explicit: Option<&str>, terminals: &TerminalsEnv) -> Option<String> {
     match explicit {
         Some(value) => Some(value.to_string()),
@@ -3805,6 +3860,7 @@ pub fn select_install_ide_type(explicit: Option<&str>, terminals: &TerminalsEnv)
 
 /// The `.catch(...)` mapping in the VSCode branch:
 /// `error.message || 'Installation failed'` with the nulled fields.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn install_status_from_error(
     message: Option<&str>,
     ide_type: &str,
@@ -3825,6 +3881,7 @@ pub fn install_status_from_error(
 /// the order the legacy source performs it. Legacy's promise interleaving is
 /// scheduler-dependent; this sequence is the literal statement order.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum IdeIntegrationAction {
     /// `onInstallationComplete(status)`.
     InstallationComplete(IdeExtensionInstallationStatus),
@@ -3837,6 +3894,7 @@ pub enum IdeIntegrationAction {
 /// The VSCode branch after `maybeInstallIDEExtension` settles: complete ->
 /// (if installed) search again -> (if newly installed and the onboarding
 /// dialog was never shown) show onboarding.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn vscode_install_followups(
     is_already_installed: bool,
     status: &IdeExtensionInstallationStatus,
@@ -3854,6 +3912,7 @@ pub fn vscode_install_followups(
 
 /// The JetBrains branch after `isIDEExtensionInstalled`: onboarding only when
 /// the plugin is installed and the dialog was never shown.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn jetbrains_install_followups(
     installed: bool,
     onboarding_shown: bool,
@@ -3915,6 +3974,7 @@ pub fn jetbrains_install_followups(
 /// Returns `true` iff legacy would arm the 3s `setTimeout` AND the timeout
 /// would post `ide-status-hint` — i.e. detection is allowed to run at all.
 /// The `max` is `MAX_IDE_HINT_SHOW_COUNT` (5).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_probe_ide_for_hint(
     remote_mode: bool,
     supported_terminal: bool,
@@ -3935,6 +3995,7 @@ pub fn should_probe_ide_for_hint(
 /// is truthy and the ref was not already set in this mount. Returns the name
 /// to display, or `None` when no hint is posted. An empty name is falsy in
 /// JS, so it suppresses the hint the same way a missing first entry does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ide_hint_name(first: Option<&str>, already_shown: bool) -> Option<String> {
     if already_shown {
         return None;
@@ -4201,6 +4262,7 @@ use std::collections::HashMap;
 
 /// A zero-based IDE selection point (`useIdeSelection.ts:11-14`).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SelectionPoint {
     pub line: f64,
     pub character: f64,
@@ -4210,6 +4272,7 @@ pub struct SelectionPoint {
 /// (`useIdeSelection.ts:16-23`). `selection` is `None` for the
 /// `selection: null` spelling legacy sends when only `text` changed.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SelectionData {
     pub selection: Option<(SelectionPoint, SelectionPoint)>,
     pub text: Option<String>,
@@ -4422,6 +4485,7 @@ impl IdeDiagnosticTracker {
         self.last_processed_timestamps.clear();
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn baseline_len(&self) -> usize {
         self.baseline.len()
     }
@@ -4575,6 +4639,7 @@ fn diagnostic_arrays_equal(a: &[Diagnostic], b: &[Diagnostic]) -> bool {
 /// the caller's (`WindowsToWSLConverter`); this carries whatever paths it
 /// computed, exactly as legacy passes `ideOldPath` for both sides.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct OpenDiffRequest {
     pub old_file_path: String,
     pub new_file_path: String,
@@ -4583,6 +4648,7 @@ pub struct OpenDiffRequest {
 }
 
 impl OpenDiffRequest {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn params(&self) -> Value {
         serde_json::json!({
             "old_file_path": self.old_file_path,
@@ -4596,6 +4662,7 @@ impl OpenDiffRequest {
 /// `isSaveMessage` / `isClosedMessage` / `isRejectedMessage`
 /// (`useDiffInIDE.ts:340-377`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum OpenDiffOutcome {
     /// `FILE_SAVED` followed by the saved contents.
     FileSaved(String),
@@ -4607,6 +4674,7 @@ pub enum OpenDiffOutcome {
 
 /// `showDiffInIDE`'s RPC half (`useDiffInIDE.ts:260-330`). Any shape other than
 /// the three markers is legacy's `throw new Error('Not accepted')`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn open_diff(
     rpc: &mut dyn IdeRpc,
     client: &McpClientView,
@@ -4636,6 +4704,7 @@ pub fn open_diff(
 
 /// `closeTabInIDE` (`useDiffInIDE.ts:330-347`): `close_tab` with
 /// `{tab_name}`, every error swallowed (cleanup must not throw).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn close_ide_tab(rpc: &mut dyn IdeRpc, client: &McpClientView, tab_name: &str) {
     let _ = rpc.call_ide_rpc(
         "close_tab",
@@ -4723,6 +4792,7 @@ impl IdeDiagnosticSession {
         self.tracker.reset();
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn ensure_file_opened(&mut self, file_uri: &str) {
         let mut registry = self
             .registry
@@ -4765,6 +4835,7 @@ impl IdeDiagnosticSession {
 ///
 /// `connect` is where a caller binds/connects once the gate is open; with the
 /// gate closed it must not run. `Err` is the closure's transport failure.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn open_ide_session<T>(
     inputs: &AutoConnectIdeInputs<'_>,
     connect: impl FnOnce() -> Result<T, String>,

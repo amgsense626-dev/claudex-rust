@@ -1,4 +1,4 @@
-//! Agent execution management system
+﻿//! Agent execution management system
 //!
 //! Manages execution context, resource limits, timeouts, and cancellation
 //! for agent runs. Provides enforcement and monitoring of resource usage.
@@ -44,6 +44,7 @@ impl ResourceLimits {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn unlimited() -> Self {
         Self {
             max_turns: None,
@@ -115,6 +116,7 @@ pub struct ResourceUsage {
 }
 
 impl ResourceUsage {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn total_tokens(&self) -> u64 {
         self.input_tokens + self.output_tokens
     }
@@ -136,6 +138,7 @@ pub enum ResourceLimitExceeded {
 }
 
 impl ResourceLimitExceeded {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_critical(&self) -> bool {
         matches!(self, Self::MaxDuration { .. } | Self::MaxMemory { .. })
     }
@@ -249,6 +252,7 @@ fn limit_reached_many(violations: &[ResourceLimitExceeded]) -> anyhow::Error {
     anyhow::Error::new(AgentLimitExceeded::new(first.clone())).context(message)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn percentage(used: u64, limit: u64) -> u32 {
     if limit == 0 {
         u32::MAX
@@ -276,6 +280,7 @@ fn remaining_percent(used: f64) -> u32 {
 /// Resource limit check result
 #[derive(Clone, Debug)]
 pub struct LimitCheck {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub passed: bool,
     pub critical_violations: Vec<ResourceLimitExceeded>,
     pub warnings: Vec<ResourceLimitExceeded>,
@@ -283,6 +288,7 @@ pub struct LimitCheck {
 }
 
 impl LimitCheck {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_ok(&self) -> bool {
         self.passed && self.critical_violations.is_empty()
     }
@@ -302,6 +308,7 @@ pub enum ToolExecutionStrategy {
     /// Execute tools sequentially
     Sequential,
     /// Execute up to N tools in parallel
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Parallel { max_concurrent: usize },
     /// Priority queue-based execution
     Priority { queue_size: usize },
@@ -345,6 +352,7 @@ pub struct ExecutionMetrics {
     pub tool_calls_succeeded: u32,
     pub tool_calls_failed: u32,
     pub errors_encountered: u32,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub recoveries_attempted: u32,
     pub recoveries_succeeded: u32,
 }
@@ -387,6 +395,7 @@ impl AgentExecutionContext {
     }
 
     /// Set execution deadline
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
     }
@@ -699,6 +708,7 @@ impl AgentExecutor {
     }
 
     /// Cancel agent execution
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn cancel(&self, agent_id: &str) -> Result<()> {
         let context = self
             .contexts

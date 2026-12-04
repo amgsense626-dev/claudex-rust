@@ -1,4 +1,4 @@
-//! Legacy's workspace-trust dialog — `src/components/TrustDialog/TrustDialog.tsx`
+﻿//! Legacy's workspace-trust dialog — `src/components/TrustDialog/TrustDialog.tsx`
 //! (290 lines) with its helper `utils.ts`.
 //!
 //! This is the FIRST-RUN gate: `config::resolve_workspace_trust`
@@ -52,6 +52,7 @@ pub const TRUST_HINT: &str = "Enter to confirm · Esc to cancel";
 /// first press that re-arms instead of exiting.
 const DOUBLE_PRESS_TIMEOUT: Duration = Duration::from_millis(800);
 /// The marker this port uses for a focused row, as the prompt does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const POINTER: &str = "❯";
 
 /// How the user left the trust dialog.
@@ -95,6 +96,7 @@ impl TrustDialog {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn selected(&self) -> usize {
         self.selected
     }

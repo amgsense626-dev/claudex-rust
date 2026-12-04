@@ -1,4 +1,4 @@
-//! Port of the pure text-selection state machine in
+﻿//! Port of the pure text-selection state machine in
 //! `src/ink/selection.ts` (state struct, start/update/finish/clear,
 //! bounds, shift, and focus movement).
 //!
@@ -174,6 +174,7 @@ fn visible_copy_bounds(state: &SelectionState) -> Option<(Point, Point)> {
 }
 
 /// `isCellSelected`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_cell_selected(state: &SelectionState, col: i32, row: i32) -> bool {
     let Some((start, end)) = selection_bounds(state) else {
         return false;
@@ -772,6 +773,7 @@ pub enum ScrollShift {
 
 impl ScrollShift {
     /// Whether the selection was dropped, i.e. subscribers must be notified.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn cleared(self) -> bool {
         matches!(self, Self::Cleared)
     }
@@ -1111,6 +1113,7 @@ pub(super) fn selected_text_with_layout(
 ///
 /// No-op when nothing is selected or the range is empty/the wrong way round,
 /// which is legacy's `!b || firstRow > lastRow` guard.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn capture_scrolled_rows(
     state: &mut SelectionState,
     rows: &[String],
@@ -1292,6 +1295,7 @@ fn capture_for_scroll(
 /// calls load-bearing cannot be broken by a caller. `rows` must be the FRAME
 /// rows (what is on screen at viewport rows `top..=bottom`), because capture
 /// reads the text the user is looking at.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn scroll_selection(
     state: &mut SelectionState,
     rows: &[String],
@@ -1324,6 +1328,7 @@ pub(super) fn scroll_selection_with_layout(
 /// A jump that clears the selection (`ScrollShift::Cleared`) also discards the
 /// rows just captured: legacy's `clearSelection` resets both accumulators
 /// (`selection.ts:122-134`), so a cleared selection has nothing left to copy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn scroll_selection_on_key_scroll(
     state: &mut SelectionState,
     rows: &[String],
@@ -1581,6 +1586,7 @@ pub struct FollowScroll {
 impl FollowScroll {
     /// `followScroll = { delta, … }` when legacy publishes one, else `None`
     /// (`render-node-to-output.ts:787-795`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn followed(self) -> Option<i32> {
         (self.delta > 0).then_some(self.delta)
     }
@@ -1682,6 +1688,7 @@ impl TranscriptFollow {
     /// half is an async probe (`terminal.ts:119-146`) — but keeping it a plain
     /// value here makes both branches testable without touching the process
     /// environment.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_xterm_js_host(mut self, xterm_js_host: bool) -> Self {
         self.xterm_js_host = xterm_js_host;
         self
@@ -1938,6 +1945,7 @@ impl DragScrollView {
     }
 
     /// The previous tick's scroll is still queued in the renderer (`:664-671`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_pending_delta(mut self, pending_delta: i32) -> Self {
         self.pending_delta = pending_delta;
         self
@@ -2033,6 +2041,7 @@ impl DragAutoScroll {
     }
 
     /// The direction being scrolled, or `None` when stopped.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn dir(&self) -> Option<DragDirection> {
         self.dir
     }

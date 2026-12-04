@@ -1,4 +1,4 @@
-
+﻿
 //! Token accounting over the internal message stream — port of
 //! `src/utils/tokens.ts` (261 physical lines, 9 exports).
 //!
@@ -153,10 +153,12 @@ impl PromptOutputUsage {
 }
 
 /// `SYNTHETIC_MODEL` (`src/utils/messages.ts:300`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SYNTHETIC_MODEL: &str = "<synthetic>";
 
 /// `SYNTHETIC_MESSAGES` (`src/utils/messages.ts:302-308`), reusing the
 /// constants `bridge_init.rs` already pins.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SYNTHETIC_MESSAGES: [&str; 5] = [
     INTERRUPT_MESSAGE,
     INTERRUPT_MESSAGE_FOR_TOOL_USE,
@@ -167,12 +169,15 @@ pub const SYNTHETIC_MESSAGES: [&str; 5] = [
 
 /// `THRESHOLD` inside `doesMostRecentAssistantMessageExceed200k`
 /// (`tokens.ts:160`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MOST_RECENT_ASSISTANT_THRESHOLD: i64 = 200_000;
 
 /// `IMAGE_MAX_TOKEN_SIZE` (`microCompact.ts:38`), used by
 /// `roughTokenCountEstimationForBlock` for image/document blocks.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const IMAGE_MAX_TOKEN_SIZE: i64 = 2_000;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn json_i64(value: &Value, key: &str) -> Option<i64> {
     value.get(key).and_then(|value| {
         value
@@ -181,15 +186,18 @@ fn json_i64(value: &Value, key: &str) -> Option<i64> {
     })
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn rough_tokens(content: &str) -> i64 {
     crate::compact::rough_token_count(content)
 }
 
 /// JS truthiness for the content values these counters branch on.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -206,6 +214,7 @@ fn js_truthy(value: &Value) -> bool {
 /// The order of legacy's guards is preserved: `type === 'assistant'`, the
 /// `usage` key exists, the first block is not one of the synthetic text
 /// messages, and the model is not `SYNTHETIC_MODEL`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_token_usage(message: &Value) -> Option<&Value> {
     if message.get("type").and_then(Value::as_str) != Some("assistant") {
         return None;
@@ -236,6 +245,7 @@ pub fn get_token_usage(message: &Value) -> Option<&Value> {
 
 /// `getAssistantMessageId` (`tokens.ts:28-36`): the API response id shared by
 /// the split assistant records of one streamed response.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn get_assistant_message_id(message: &Value) -> Option<&str> {
     if message.get("type").and_then(Value::as_str) != Some("assistant") {
         return None;
@@ -254,6 +264,7 @@ fn get_assistant_message_id(message: &Value) -> Option<&str> {
 /// [`crate::attachments::token_count_from_usage`] is the same arithmetic over
 /// the provider spellings; this entry point is the named `tokens.ts` export and
 /// accepts the Anthropic spelling only, like legacy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_token_count_from_usage(usage: &Value) -> i64 {
     json_i64(usage, "input_tokens").unwrap_or(0)
         + json_i64(usage, "cache_creation_input_tokens").unwrap_or(0)
@@ -263,6 +274,7 @@ pub fn get_token_count_from_usage(usage: &Value) -> i64 {
 
 /// `tokenCountFromLastAPIResponse` (`tokens.ts:54-66`): walk backwards to the
 /// newest assistant record with real usage, else `0`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn token_count_from_last_api_response(messages: &[Value]) -> i64 {
     messages
         .iter()
@@ -276,6 +288,7 @@ pub fn token_count_from_last_api_response(messages: &[Value]) -> i64 {
 ///
 /// Uses `usage.iterations[-1]` when the array is non-empty, else the top-level
 /// `input_tokens + output_tokens`. Both paths exclude cache tokens.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn final_context_tokens_from_last_response(messages: &[Value]) -> i64 {
     for message in messages.iter().rev() {
         let Some(usage) = get_token_usage(message) else {
@@ -295,6 +308,7 @@ pub fn final_context_tokens_from_last_response(messages: &[Value]) -> i64 {
 
 /// `messageTokenCountFromLastAPIResponse` (`tokens.ts:134-149`): only
 /// `output_tokens` from the newest usage-bearing record.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn message_token_count_from_last_api_response(messages: &[Value]) -> i64 {
     messages
         .iter()
@@ -306,6 +320,7 @@ pub fn message_token_count_from_last_api_response(messages: &[Value]) -> i64 {
 
 /// The four buckets `getCurrentUsage` returns (`tokens.ts:138-157`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CurrentUsage {
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -314,6 +329,7 @@ pub struct CurrentUsage {
 }
 
 /// `getCurrentUsage` (`tokens.ts:138-157`): the newest real usage, or `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_current_usage(messages: &[Value]) -> Option<CurrentUsage> {
     let usage = messages.iter().rev().find_map(get_token_usage)?;
     Some(CurrentUsage {
@@ -329,6 +345,7 @@ pub fn get_current_usage(messages: &[Value]) -> Option<CurrentUsage> {
 /// `findLast` selects the newest record by `type` alone; a synthetic newest
 /// record then yields `false` even when an earlier real response exceeded the
 /// threshold.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn does_most_recent_assistant_message_exceed_200k(messages: &[Value]) -> bool {
     let Some(last_assistant) = messages
         .iter()
@@ -348,6 +365,7 @@ pub fn does_most_recent_assistant_message_exceed_200k(messages: &[Value]) -> boo
 /// Text, thinking and redacted-thinking data count verbatim; a `tool_use`
 /// block counts `jsonStringify(input)`. Signature deltas, images and every
 /// other block contribute nothing, matching legacy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_assistant_message_content_length(message: &Value) -> usize {
     let Some(content) = message
         .get("message")
@@ -380,6 +398,7 @@ pub fn get_assistant_message_content_length(message: &Value) -> usize {
 }
 
 /// `roughTokenCountEstimationForMessages` (`src/services/tokenEstimation.ts:327-338`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn rough_token_count_estimation_for_messages(messages: &[Value]) -> i64 {
     rough_token_count_estimation_for_messages_with(messages, &|_| 0)
 }
@@ -391,6 +410,7 @@ pub fn rough_token_count_estimation_for_messages(messages: &[Value]) -> i64 {
 /// `normalizeAttachmentForAPI(message.attachment)` walk. It receives the whole
 /// `attachment` object. The plain entry point passes `0`, the documented
 /// residual described in the module docs.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn rough_token_count_estimation_for_messages_with(
     messages: &[Value],
     attachment_tokens: &dyn Fn(&Value) -> i64,
@@ -401,6 +421,7 @@ pub fn rough_token_count_estimation_for_messages_with(
         .sum()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn rough_token_count_estimation_for_message(
     message: &Value,
     attachment_tokens: &dyn Fn(&Value) -> i64,
@@ -423,6 +444,7 @@ fn rough_token_count_estimation_for_message(
     0
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn rough_token_count_estimation_for_content(content: &Value) -> i64 {
     if !js_truthy(content) {
         return 0;
@@ -441,6 +463,7 @@ fn rough_token_count_estimation_for_content(content: &Value) -> i64 {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn rough_token_count_estimation_for_block(block: &Value) -> i64 {
     if let Some(text) = block.as_str() {
         return rough_tokens(text);
@@ -481,12 +504,14 @@ fn rough_token_count_estimation_for_block(block: &Value) -> i64 {
 /// so tool results interleaved between the split records are all estimated.
 /// A different response id is a boundary; a non-assistant record (user,
 /// attachment, …) does not stop the walk.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn token_count_with_estimation(messages: &[Value]) -> i64 {
     token_count_with_estimation_with(messages, &|_| 0)
 }
 
 /// [`token_count_with_estimation`] with the attachment estimator forwarded to
 /// [`rough_token_count_estimation_for_messages_with`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn token_count_with_estimation_with(
     messages: &[Value],
     attachment_tokens: &dyn Fn(&Value) -> i64,

@@ -1,4 +1,4 @@
-//! 529-retry + model-fallback state machine, ported from legacy
+﻿//! 529-retry + model-fallback state machine, ported from legacy
 //! `src/services/api/withRetry.ts` (822 lines).
 //!
 //! What is ported here is the deterministic decision logic and the loop state
@@ -252,24 +252,32 @@ pub const DEFAULT_MAX_RETRIES: usize = 10;
 /// Legacy `FLOOR_OUTPUT_TOKENS` (`:53`).
 pub const FLOOR_OUTPUT_TOKENS: i64 = 3000;
 /// Legacy `MAX_529_RETRIES` (`:54`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_529_RETRIES: usize = 3;
 /// Legacy `BASE_DELAY_MS` (`:55`).
 pub const BASE_DELAY_MS: i64 = 500;
 /// Default ceiling passed to `getRetryDelay` (`:530`, `maxDelayMs = 32000`).
 pub const DEFAULT_MAX_DELAY_MS: i64 = 32_000;
 /// Legacy `PERSISTENT_MAX_BACKOFF_MS` (`:96`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const PERSISTENT_MAX_BACKOFF_MS: i64 = 5 * 60 * 1000;
 /// Legacy `PERSISTENT_RESET_CAP_MS` (`:97`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const PERSISTENT_RESET_CAP_MS: i64 = 6 * 60 * 60 * 1000;
 /// Legacy `HEARTBEAT_INTERVAL_MS` (`:98`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const HEARTBEAT_INTERVAL_MS: i64 = 30_000;
 /// Legacy `DEFAULT_FAST_MODE_FALLBACK_HOLD_MS` (`:799`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DEFAULT_FAST_MODE_FALLBACK_HOLD_MS: i64 = 30 * 60 * 1000;
 /// Legacy `SHORT_RETRY_THRESHOLD_MS` (`:800`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const SHORT_RETRY_THRESHOLD_MS: i64 = 20 * 1000;
 /// Legacy `MIN_COOLDOWN_MS` (`:801`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MIN_COOLDOWN_MS: i64 = 10 * 60 * 1000;
 /// Legacy `REPEATED_529_ERROR_MESSAGE` (`src/services/api/errors.ts:167`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const REPEATED_529_ERROR_MESSAGE: &str = "Repeated 529 Overloaded errors";
 
 // ---------------------------------------------------------------------------
@@ -298,6 +306,7 @@ pub fn is_env_truthy(raw: Option<&str>) -> bool {
 pub struct RetryEnv {
     /// Legacy `isFastModeEnabled()` (`src/utils/fastMode.ts:38-40`) =
     /// `!isEnvTruthy(CLAUDE_CODE_DISABLE_FAST_MODE)`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fast_mode_enabled: bool,
     /// Legacy `feature('UNATTENDED_RETRY')` (`withRetry.ts:101`). The restored
     /// tree has no bundler pass: a bun probe against this checkout printed
@@ -447,6 +456,7 @@ impl ApiFailure {
     }
 
     /// A non-`APIError` (`error instanceof APIError` is false).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn plain(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -501,6 +511,7 @@ impl ApiFailure {
 /// `overloaded_error` text spelling the SDK sometimes emits during streaming.
 /// Both resolve through the typed kind; a plain (non-API) error whose message
 /// merely says `overloaded_error` is not an overload, matching legacy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_529_error(error: &ApiFailure) -> bool {
     error.kind().is_overload()
 }
@@ -519,6 +530,7 @@ pub fn is_transient_capacity_error(error: &ApiFailure) -> bool {
 }
 
 /// Legacy `isStaleConnectionError` (`:112-118`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_stale_connection_error(error: &ApiFailure) -> bool {
     error.is_connection_error
         && matches!(
@@ -528,6 +540,7 @@ pub fn is_stale_connection_error(error: &ApiFailure) -> bool {
 }
 
 /// Legacy `isFastModeNotEnabledError` (`:600-608`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_fast_mode_not_enabled_error(error: &ApiFailure) -> bool {
     error.is_api_error
         && error.status == Some(400)
@@ -540,6 +553,7 @@ pub fn is_fast_mode_not_enabled_error(error: &ApiFailure) -> bool {
 /// [`crate::api::classify_status_kind`], and carried on
 /// [`crate::api::ProviderErrorKind::Permission`]. This function only reads the
 /// typed flag; it never matches the provider's message text.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_oauth_token_revoked_error(error: &ApiFailure) -> bool {
     error.is_api_error
         && matches!(
@@ -631,6 +645,7 @@ pub fn connection_error_details(error: &ApiFailure) -> Option<ConnectionErrorDet
 /// Legacy `getSSLErrorHint` (`errorUtils.ts:94-100`): the actionable proxy
 /// hint for contexts outside the main API client, where `formatAPIError`
 /// does not apply.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ssl_error_hint(error: &ApiFailure) -> Option<String> {
     let details = connection_error_details(error)?;
     if !details.is_ssl_error {
@@ -892,6 +907,7 @@ fn sdk_error_message(message: &str) -> Option<String> {
 
 /// Legacy `categorizeRetryableAPIError` (`errors.ts:1173-1192`): the retry
 /// loop's coarse verdict, returned as the legacy string labels.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn categorize_retryable_api_error(error: &ApiFailure) -> &'static str {
     if error.status == Some(529) || error.message.contains("\"type\":\"overloaded_error\"") {
         return "rate_limit";
@@ -910,17 +926,21 @@ pub fn categorize_retryable_api_error(error: &ApiFailure) -> &'static str {
 
 /// Legacy `PROMPT_TOO_LONG_ERROR_MESSAGE` (`errors.ts:63`): the case-folded
 /// needle both classifiers match against.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PROMPT_TOO_LONG_ERROR_MESSAGE: &str = "Prompt is too long";
 /// Legacy `API_TIMEOUT_ERROR_MESSAGE` (`errors.ts:170`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const API_TIMEOUT_ERROR_MESSAGE: &str = "Request timed out";
 /// Legacy `CREDIT_BALANCE_TOO_LOW_ERROR_MESSAGE` (`errors.ts:155`).
 pub const CREDIT_BALANCE_TOO_LOW_ERROR_MESSAGE: &str = "Credit balance is too low";
 /// Legacy `CUSTOM_OFF_SWITCH_MESSAGE` (`errors.ts:168-169`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CUSTOM_OFF_SWITCH_MESSAGE: &str =
     "Opus is experiencing high load, please use /model to switch to Sonnet";
 
 /// Legacy `isMediaSizeError` (`errors.ts:134-140`): the three media-size
 /// rejection patterns reactive compaction retries on.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_media_size_error(raw: &str) -> bool {
     (raw.contains("image exceeds") && raw.contains("maximum"))
         || (raw.contains("image dimensions exceed") && raw.contains("many-image"))
@@ -944,11 +964,13 @@ pub fn is_media_size_error(raw: &str) -> bool {
 ///   [`classify_api_error_env`]. [`classify_api_error`] assumes it off.
 /// * the connection-error arm needs the SDK type; here it is
 ///   `is_connection_error`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_api_error(error: &ApiFailure) -> &'static str {
     classify_api_error_env(error, &RetryEnv::default())
 }
 
 /// [`classify_api_error`] with the environment supplied.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_api_error_env(error: &ApiFailure, env: &RetryEnv) -> &'static str {
     let message = &error.message;
     if message == "Request was aborted." {
@@ -1262,6 +1284,7 @@ fn get_retry_after(error: &ApiFailure) -> Option<&str> {
 }
 
 /// Legacy `getRetryAfterMs` (`:803-812`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn get_retry_after_ms(error: &ApiFailure) -> Option<i64> {
     get_retry_after(error)
         .and_then(parse_int_prefix)
@@ -1270,6 +1293,7 @@ fn get_retry_after_ms(error: &ApiFailure) -> Option<i64> {
 
 /// Legacy `getRateLimitResetDelayMs` (`:814-822`). `Number(header)` accepts
 /// whitespace and decimals, hence the `f64` parse.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn get_rate_limit_reset_delay_ms(error: &ApiFailure, now_ms: i64) -> Option<i64> {
     let header = error.header_truthy("anthropic-ratelimit-unified-reset")?;
     let reset_unix_sec = header.trim().parse::<f64>().ok()?;
@@ -1342,6 +1366,7 @@ fn take_digits(raw: &str) -> Option<(i64, &str)> {
 /// negative (a malformed `Retry-After`); a real clock treats that as 0, a test
 /// clock records it verbatim.
 pub trait RetryClock {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn now_ms(&mut self) -> i64;
     fn sleep_ms(&mut self, ms: i64);
     /// `Math.random()` in `[0, 1)`.
@@ -1349,6 +1374,7 @@ pub trait RetryClock {
 }
 
 /// Legacy `options.signal?.aborted` (`withRetry.ts:190-192`, `:491`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait AbortSignal {
     fn is_aborted(&mut self) -> bool;
 }
@@ -1356,6 +1382,7 @@ pub trait AbortSignal {
 /// Legacy `CooldownReason` (`src/utils/fastMode.ts`): `'overloaded'` for a
 /// 529, `'rate_limit'` for a 429.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum FastModeCooldownReason {
     RateLimit,
     Overloaded,
@@ -1365,6 +1392,7 @@ pub enum FastModeCooldownReason {
 /// made explicit so runs do not share hidden state. `cooldown_until_ms` is
 /// legacy's `{ status: 'cooldown', resetAt }`.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FastModeState {
     pub cooldown_until_ms: Option<i64>,
 }
@@ -1372,6 +1400,7 @@ pub struct FastModeState {
 impl FastModeState {
     /// Legacy `isFastModeCooldown()`: `getFastModeRuntimeState()` expires a
     /// cooldown once `Date.now() >= resetAt`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_cooldown(&self, now_ms: i64) -> bool {
         self.cooldown_until_ms
             .is_some_and(|reset_at| now_ms < reset_at)
@@ -1384,6 +1413,7 @@ impl FastModeState {
 
 /// Every telemetry/logging/yield call site inside legacy's loop. Defaults are
 /// no-ops, which is what "not wired to the CLI" means here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait RetryObserver {
     /// `logForDebugging("API error (attempt ...)")` (`withRetry.ts:256-259`).
     fn api_error(&mut self, _attempt: usize, _total_attempts: usize, _error: &ApiFailure) {}
@@ -1443,6 +1473,7 @@ pub trait RetryObserver {
 }
 
 /// The four mutable seams handed to one loop run.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RetryRuntime<'a> {
     pub clock: &'a mut dyn RetryClock,
     pub abort: &'a mut dyn AbortSignal,
@@ -1457,6 +1488,7 @@ pub struct RetryRuntime<'a> {
 /// Legacy `ThinkingConfig` (`src/utils/thinking.ts`), reduced to what the
 /// context-overflow adjustment reads (`:407-410`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ThinkingConfig {
     #[default]
     Disabled,
@@ -1469,6 +1501,7 @@ pub enum ThinkingConfig {
 /// `signal`, `getClient` and `operation` are represented by
 /// [`AbortSignal`] and the `attempt_op` argument to [`run_retry_loop`].
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RetryOptions {
     pub model: String,
     pub fallback_model: Option<String>,
@@ -1498,6 +1531,7 @@ impl Default for RetryOptions {
 /// Legacy `RetryContext` (`withRetry.ts:120-125`), the per-run mutable state
 /// handed to each attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RetryContext {
     pub model: String,
     pub fast_mode: Option<bool>,
@@ -1509,6 +1543,7 @@ pub struct RetryContext {
 /// carry the original error's text, while the repeated-529 path carries
 /// [`REPEATED_529_ERROR_MESSAGE`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CannotRetryError {
     pub message: String,
     pub reason: CannotRetryReason,
@@ -1519,6 +1554,7 @@ pub enum CannotRetryReason {
     /// Normal classification failure (`:370-372`, `:377-382`, `:516`).
     Exhausted,
     /// Non-foreground source dropped a 529 immediately (`:318-324`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Background529Dropped,
     /// Third counted 529 with no fallback model (`:353-363`).
     Repeated529,
@@ -1529,6 +1565,7 @@ pub enum CannotRetryReason {
 /// Legacy `FallbackTriggeredError` / the task's `ModelFallbackError`
 /// (`withRetry.ts:160-168`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ModelFallbackError {
     pub original_model: String,
     pub fallback_model: String,
@@ -1551,6 +1588,7 @@ impl std::fmt::Display for CannotRetryError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum RetryFailure {
     ModelFallback(ModelFallbackError),
     CannotRetry(CannotRetryError),
@@ -1569,6 +1607,7 @@ impl std::fmt::Display for RetryFailure {
 }
 
 /// A supplied attempt outcome.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum AttemptOutcome<T> {
     Success(T),
     Failure(ApiFailure),
@@ -1577,6 +1616,7 @@ pub enum AttemptOutcome<T> {
 /// Legacy's loop return value: the operation result plus the attempt number
 /// that produced it.
 #[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RetryOutcome<T> {
     pub value: T,
     pub attempts: usize,
@@ -1629,6 +1669,7 @@ impl CloudCredentialScope {
         Self::Gcp
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_none(self) -> bool {
         self == Self::None
     }
@@ -1667,6 +1708,7 @@ impl CloudCredentialCache for NoCredentialCache {}
 
 /// Routes the seam onto [`RetryObserver`]'s two callbacks so [`run_retry_loop`]
 /// keeps its observer-only signature.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct ObserverCredentialCache<'a>(&'a mut dyn RetryObserver);
 
 impl CloudCredentialCache for ObserverCredentialCache<'_> {
@@ -1741,6 +1783,7 @@ pub fn clear_credentials_for_auth_failure(
 /// [`RetryContext`], and returns the attempt's outcome. Client construction,
 /// auth refresh, mock-limit injection and the actual transport are the
 /// caller's responsibility (see the module header).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_retry_loop<T>(
     options: &RetryOptions,
     env: &RetryEnv,
@@ -2140,6 +2183,7 @@ pub fn plan_retry_step(
 /// This is the seam a production loop should call; the live `api.rs` loop has
 /// its own copy of the classification and never clears a cache (see the module
 /// header and `run_retry_loop_is_unwired_and_api_rs_runs_the_live_loop`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_with_retry_policy<T>(
     plan: &RetryPlan,
     clock: &mut dyn RetryClock,

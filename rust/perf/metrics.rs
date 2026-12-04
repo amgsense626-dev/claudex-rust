@@ -1,4 +1,4 @@
-//! Real-time metrics collection for CPU, memory, latency, and event counts
+﻿//! Real-time metrics collection for CPU, memory, latency, and event counts
 //!
 //! This module provides thread-safe collection of performance metrics.
 
@@ -64,6 +64,7 @@ impl RingBuffer {
         self.samples.is_empty()
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn to_sorted_vec(&self) -> Vec<u64> {
         let mut samples: Vec<_> = self.samples.iter().copied().collect();
         samples.sort_unstable();

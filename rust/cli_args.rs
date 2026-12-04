@@ -1,4 +1,4 @@
-use std::{path::PathBuf, str::FromStr};
+﻿use std::{path::PathBuf, str::FromStr};
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
@@ -2663,6 +2663,7 @@ impl Options {
     /// filter semantics must re-scan raw argv for `--debug=` — recorded
     /// as a known divergence rather than papered over here. `Some("")`
     /// (bare `--debug`) means "on, no filter".
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn debug_filter(&self) -> Option<&str> {
         self.debug.as_deref()
     }
@@ -2813,6 +2814,7 @@ pub fn resume_interrupted_turn_enabled() -> bool {
 /// `CLAUDE_CODE_INCLUDE_PARTIAL_MESSAGES` — legacy's env half of the
 /// `--include-partial-messages` gate (`src/main.tsx:1231-1232`, the only reader
 /// of this variable in `src/`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INCLUDE_PARTIAL_MESSAGES_ENV: &str = "CLAUDE_CODE_INCLUDE_PARTIAL_MESSAGES";
 
 /// Resolved `effectiveIncludePartialMessages`, from the flag and a raw value.
@@ -2850,6 +2852,7 @@ pub const INCLUDE_PARTIAL_MESSAGES_ENV: &str = "CLAUDE_CODE_INCLUDE_PARTIAL_MESS
 ///
 /// A non-UTF-8 value reads as unset, exactly like
 /// [`resume_interrupted_turn_enabled`]: `process.env` cannot carry one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn effective_include_partial_messages_from(
     include_partial_messages: bool,
     raw: Option<&str>,
@@ -2858,6 +2861,7 @@ pub fn effective_include_partial_messages_from(
 }
 
 /// [`effective_include_partial_messages_from`] against the process environment.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn effective_include_partial_messages(include_partial_messages: bool) -> bool {
     effective_include_partial_messages_from(
         include_partial_messages,
@@ -2907,6 +2911,7 @@ pub const REMOTE_ENV: &str = "CLAUDE_CODE_REMOTE";
 /// `hooks::HookEventBroadcaster::set_all_hook_events_enabled`
 /// (`hooks.rs:4692`) is the legacy-mirroring twin of this decision but has no
 /// production caller, so it is not the wiring point.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn all_hook_events_from(include_hook_events: bool, raw: Option<&str>) -> bool {
     include_hook_events || raw.is_some_and(config::is_env_truthy)
 }
@@ -2915,6 +2920,7 @@ pub fn all_hook_events_from(include_hook_events: bool, raw: Option<&str>) -> boo
 ///
 /// A non-UTF-8 value reads as unset, exactly like
 /// [`resume_interrupted_turn_enabled`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn all_hook_events_requested(include_hook_events: bool) -> bool {
     all_hook_events_from(
         include_hook_events,

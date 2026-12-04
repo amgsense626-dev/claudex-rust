@@ -1,4 +1,4 @@
-
+﻿
 //! MCP JSON-RPC transport, tool registry, and resource access.
 //!
 //! The module keeps protocol details here: callers receive normalized tool
@@ -145,8 +145,10 @@ pub const PROMPT_CACHE_SIZE: usize = 20;
 /// JSON-RPC code a server returns when the call needs a URL elicitation.
 pub const URL_ELICITATION_REQUIRED_CODE: i64 = -32042;
 /// JSON-RPC code for "session not found" on an HTTP transport.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SESSION_NOT_FOUND_CODE: i64 = -32001;
 /// JSON-RPC code for "connection closed".
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CONNECTION_CLOSED_CODE: i64 = -32000;
 
 /// Truncate model-facing description text, matching the legacy `prompt()`
@@ -272,6 +274,7 @@ impl McpToolDefinition {
     /// Legacy `userFacingName()`: `{server} - {title|name} (MCP)`. The `||`
     /// in legacy is a truthiness test, so an EMPTY `annotations.title` falls
     /// back to the native name rather than rendering `server -  (MCP)`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn display_name(&self) -> String {
         format!(
             "{} - {} (MCP)",
@@ -286,6 +289,7 @@ impl McpToolDefinition {
 
 /// Strip the server prefix and `(MCP)` suffix from a display name, matching
 /// `extractMcpToolDisplayName`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_mcp_tool_display_name(user_facing_name: &str) -> String {
     let without_suffix = user_facing_name
         .strip_suffix("(MCP)")
@@ -474,6 +478,7 @@ impl McpPrompt {
     }
 
     /// Legacy `userFacingName()`: `{server}:{prompt} (MCP)`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn display_name(&self) -> String {
         format!("{}:{} (MCP)", self.server, self.native_name)
     }
@@ -849,6 +854,7 @@ fn collapse_underscores(value: &str) -> String {
 
 /// `mcp__{server}__` prefix for a server, using the legacy normalization so it
 /// stays consistent with [`public_tool_name`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_mcp_prefix(server: &str) -> String {
     format!("mcp__{}__", normalize_name_for_mcp(server))
 }
@@ -904,6 +910,7 @@ pub fn mcp_info_from_string(tool: &str) -> Option<(String, Option<String>)> {
 }
 
 /// Strip the MCP prefix for display, matching `getMcpDisplayName`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_mcp_display_name(full_name: &str, server: &str) -> String {
     full_name
         .strip_prefix(&get_mcp_prefix(server))
@@ -960,6 +967,7 @@ pub trait McpClient: Send {
     /// in `src/`), and the SDK requires only the `resources` capability for
     /// it (`client/index.js:361`). The default therefore fails the same way
     /// `list_resources` does on a transport without resources.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn list_resource_templates(&mut self) -> Result<Vec<Value>> {
         Err(error(
             McpErrorKind::Protocol,
@@ -1471,6 +1479,7 @@ pub fn mcp_output_dir() -> PathBuf {
 /// is, including every `+openxmlformats` document (docx/xlsx/pptx), which a
 /// substring test on `xml` would misclassify. The value is parameter-stripped
 /// and lowercased first; an empty string is not binary.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_binary_content_type(content_type: &str) -> bool {
     if content_type.is_empty() {
         return false;
@@ -1690,6 +1699,7 @@ pub const PERSISTED_OUTPUT_CLOSING_TAG: &str = "</persisted-output>";
 /// `TOOL_RESULT_CLEARED_MESSAGE` (`toolResultStorage.ts:34`): what microcompact
 /// substitutes when it clears an old result *without* writing a file, which is
 /// how a cleared result is distinguishable from a persisted one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TOOL_RESULT_CLEARED_MESSAGE: &str = "[Old tool result content cleared]";
 
 /// `PREVIEW_SIZE_BYTES` (`toolResultStorage.ts:109`). Despite the name, legacy
@@ -1698,6 +1708,7 @@ pub const TOOL_RESULT_CLEARED_MESSAGE: &str = "[Old tool result content cleared]
 pub const PREVIEW_SIZE_BYTES: usize = 2000;
 
 /// `MAX_TOOL_RESULT_TOKENS` (`toolLimits.ts:22`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_TOOL_RESULT_TOKENS: usize = 100_000;
 
 /// `BYTES_PER_TOKEN` (`toolLimits.ts:28`).
@@ -1706,6 +1717,7 @@ pub const BYTES_PER_TOKEN: usize = 4;
 /// `MAX_TOOL_RESULT_BYTES` (`toolLimits.ts:33`): `100_000 * 4` = 400 000. The
 /// fallback threshold when a caller supplies none
 /// (`toolResultStorage.ts:309`, `persistenceThreshold ?? MAX_TOOL_RESULT_BYTES`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_TOOL_RESULT_BYTES: usize = MAX_TOOL_RESULT_TOKENS * BYTES_PER_TOKEN;
 
 /// `MAX_TOOL_RESULTS_PER_MESSAGE_CHARS` (`toolLimits.ts:49`): aggregate cap for
@@ -2116,6 +2128,7 @@ pub fn build_large_tool_result_message(result: &PersistedToolResult) -> String {
 /// `undefined`/`null`/`''`, whitespace-only strings, an empty array, and an
 /// array whose only blocks are text blocks with empty-or-whitespace text.
 /// Non-text blocks (images, tool references) count as content.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_tool_result_content_empty(content: Option<&Value>) -> bool {
     let Some(content) = content else {
         return true;
@@ -2206,6 +2219,7 @@ pub fn get_max_mcp_output_tokens(env_value: Option<&str>) -> usize {
 }
 
 /// `getMaxMcpOutputChars()` (`mcpValidation.ts:77-79`): tokens times 4.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn max_mcp_output_chars(env_value: Option<&str>) -> usize {
     get_max_mcp_output_tokens(env_value).saturating_mul(BYTES_PER_TOKEN)
 }
@@ -2671,12 +2685,14 @@ pub fn mcp_large_result_message(
 
 /// `MCPTool`'s declared `maxResultSizeChars` (`MCPTool.ts:35`), which is the
 /// same 100k the two resource tools declare.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_TOOL_MAX_RESULT_SIZE_CHARS: usize = MCP_RESOURCE_TOOL_MAX_RESULT_SIZE_CHARS;
 
 /// The effective persistence threshold of a per-server MCP tool as a
 /// [`PersistenceThreshold`]: the template's 100k clamped to 50k. MCP results
 /// are persistable, unlike `Read`, which declares `Infinity` and is modelled by
 /// [`PersistenceThreshold::Never`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mcp_tool_persistence_threshold() -> PersistenceThreshold {
     persistence_threshold(PersistenceThreshold::Chars(MCP_TOOL_MAX_RESULT_SIZE_CHARS))
 }
@@ -2697,6 +2713,7 @@ pub enum McpResultType {
 }
 
 impl McpResultType {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ToolResult => "toolResult",
@@ -3483,6 +3500,7 @@ pub fn parse_url_elicitations(data: Option<&Value>) -> Vec<UrlElicitation> {
 }
 
 /// Detect the `-32042` error code anywhere in a JSON-RPC error payload.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn url_elicitation_required_code(error_value: &Value) -> Option<i64> {
     error_value
         .get("code")
@@ -4115,6 +4133,7 @@ pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> Elicita
 /// `"<description>, e.g. <example>"` for known string formats,
 /// `"(number between …)"` / `"(integer, e.g. 42)"` for numeric ranges,
 /// and `None` for everything else.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn elicitation_format_hint(schema: &Value) -> Option<String> {
     let schema_type = schema.get("type").and_then(Value::as_str).unwrap_or("");
     if schema_type == "string" {
@@ -4163,6 +4182,7 @@ pub fn elicitation_format_hint(schema: &Value) -> Option<String> {
 /// `looksLikeISO8601` (`dateTimeParser.ts:100-105`): `^\d{4}-\d{2}-\d{2}(T|$)`
 /// after a trim. The date is not range-checked here — that is the sync
 /// validator's job — so `9999-99-99T…` still looks ISO-shaped.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn looks_like_iso8601(input: &str) -> bool {
     let trimmed = input.trim();
     let bytes = trimmed.as_bytes();
@@ -4177,6 +4197,7 @@ pub fn looks_like_iso8601(input: &str) -> bool {
 
 /// `isDateTimeSchema` (`elicitationValidation.ts:270-278`): a string schema
 /// whose `format` is `date` or `date-time`, returned as that format.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn elicitation_date_time_format(schema: &Value) -> Option<&'static str> {
     if schema.get("type").and_then(Value::as_str) != Some("string") {
         return None;
@@ -4192,6 +4213,7 @@ pub fn elicitation_date_time_format(schema: &Value) -> Option<&'static str> {
 /// (`dateTimeParser.ts:31-35`). The argument is legacy's
 /// `-new Date().getTimezoneOffset()`: minutes east of UTC, so `-420` is
 /// `-07:00` and `330` is `+05:30`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn iso_timezone_offset(offset_minutes: i32) -> String {
     let sign = if offset_minutes >= 0 { '+' } else { '-' };
     let magnitude = offset_minutes.unsigned_abs();
@@ -4200,6 +4222,7 @@ pub fn iso_timezone_offset(offset_minutes: i32) -> String {
 
 /// The eight system-prompt lines of `parseNaturalLanguageDateTime`
 /// (`dateTimeParser.ts:43-52`), in legacy order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn date_time_parser_system_prompt() -> [&'static str; 8] {
     [
         "You are a date/time parser that converts natural language into ISO 8601 format.",
@@ -4216,6 +4239,7 @@ pub fn date_time_parser_system_prompt() -> [&'static str; 8] {
 /// The user prompt of `parseNaturalLanguageDateTime` (`dateTimeParser.ts:54-81`).
 /// `current_iso` is `new Date().toISOString()`, `timezone` is
 /// [`iso_timezone_offset`], and `day_of_week` is legacy's long English weekday.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn date_time_parser_user_prompt(
     input: &str,
     format: &str,
@@ -4246,6 +4270,7 @@ pub fn date_time_parser_user_prompt(
 /// (`dateTimeParser.ts:84-102`): the text is trimmed, `INVALID`/empty and a
 /// missing four-digit year are the same failure, and the success value is the
 /// trimmed text.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_date_time_response(parsed_text: &str) -> Result<String, String> {
     let trimmed = parsed_text.trim();
     if trimmed.is_empty() || trimmed == "INVALID" {
@@ -4264,6 +4289,7 @@ pub fn parse_date_time_response(parsed_text: &str) -> Result<String, String> {
 /// `parser` produces a value the sync check accepts. `parser` maps legacy's
 /// failed parse (its `success: false` arm) to `None`; legacy never surfaces
 /// that arm's error text, so the sync error is kept.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn validate_elicitation_input_with_parser(
     string_value: &str,
     schema: &Value,
@@ -4292,18 +4318,22 @@ pub fn validate_elicitation_input_with_parser(
 
 /// `CLAUDE_CODE_MCP_INSTR_DELTA`, the local-testing override
 /// (`mcpInstructionsDelta.ts:39-49`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_INSTRUCTIONS_DELTA_ENV: &str = "CLAUDE_CODE_MCP_INSTR_DELTA";
 
 /// The GrowthBook gate behind the delta (`mcpInstructionsDelta.ts:47`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_INSTRUCTIONS_DELTA_GATE: &str = "tengu_basalt_3kr";
 
 /// The diagnostic event the scan emits data for
 /// (`mcpInstructionsDelta.ts:114`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_INSTRUCTIONS_POOL_CHANGE_EVENT: &str = "tengu_mcp_instructions_pool_change";
 
 /// `isMcpInstructionsDeltaEnabled` (`mcpInstructionsDelta.ts:39-49`): a truthy
 /// env override wins, a defined-falsy one wins next, and otherwise the ant
 /// bypass or the cached `tengu_basalt_3kr` gate opens it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_mcp_instructions_delta_enabled(
     env: &dyn Fn(&str) -> Option<String>,
     user_type: Option<&str>,
@@ -4325,6 +4355,7 @@ pub fn is_mcp_instructions_delta_enabled(
 
 /// The connected-server view the scan reads (`ConnectedMCPServer`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct McpInstructionsServerView {
     pub name: String,
     pub is_connected: bool,
@@ -4334,6 +4365,7 @@ pub struct McpInstructionsServerView {
 /// One `mcp_instructions_delta` attachment's announced sets
 /// (`attachments.ts:701-706`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct McpInstructionsAttachment {
     pub added_names: Vec<String>,
     pub removed_names: Vec<String>,
@@ -4342,6 +4374,7 @@ pub struct McpInstructionsAttachment {
 /// A message as the scan sees it: every `Other` is a non-attachment message;
 /// `Attachment(None)` is an attachment of another type.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum McpInstructionsMessage<'a> {
     Other,
     Attachment(Option<&'a McpInstructionsAttachment>),
@@ -4349,6 +4382,7 @@ pub enum McpInstructionsMessage<'a> {
 
 /// A client-authored instruction block (`ClientSideInstruction`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct McpInstructionBlock {
     pub server_name: String,
     pub block: String,
@@ -4356,6 +4390,7 @@ pub struct McpInstructionBlock {
 
 /// `McpInstructionsDelta` (`mcpInstructionsDelta.ts:11-17`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct McpInstructionsDelta {
     pub added_names: Vec<String>,
     pub added_blocks: Vec<String>,
@@ -4365,6 +4400,7 @@ pub struct McpInstructionsDelta {
 /// The scan's `tengu_mcp_instructions_pool_change` fields
 /// (`mcpInstructionsDelta.ts:114-122`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct McpInstructionsPoolChange {
     pub added_count: usize,
     pub removed_count: usize,
@@ -4376,6 +4412,7 @@ pub struct McpInstructionsPoolChange {
 }
 
 impl McpInstructionsPoolChange {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn metadata(&self) -> Value {
         json!({
             "addedCount": self.added_count,
@@ -4397,6 +4434,7 @@ impl McpInstructionsPoolChange {
 /// name that is no longer connected is removed. `None` when nothing changed.
 /// Names are ordered by `String::cmp`, which matches `localeCompare` for the
 /// ASCII server names legacy sees; `removed_names` is sorted as in legacy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_mcp_instructions_delta(
     servers: &[McpInstructionsServerView],
     messages: &[McpInstructionsMessage<'_>],
@@ -4504,6 +4542,7 @@ pub fn get_mcp_instructions_delta(
 /// Classified transport/server failure, matching the legacy tool-call error
 /// handling in `callMCPTool`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum McpFailure {
     /// 401 / `UnauthorizedError`: the stored token is expired or invalid.
     AuthRequired { message: String },
@@ -4517,6 +4556,7 @@ pub enum McpFailure {
 }
 
 impl McpFailure {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn kind(&self) -> McpErrorKind {
         match self {
             Self::AuthRequired { .. } => McpErrorKind::Auth,
@@ -4560,6 +4600,7 @@ pub fn tool_call_error_details(result: &Value) -> String {
 
 /// Classify a completed `tools/call` reply: an `isError: true` result is a
 /// server-side tool failure, everything else is success.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_tool_result(result: &Value) -> Option<McpFailure> {
     let errored = result
         .get("isError")
@@ -4575,6 +4616,7 @@ pub fn classify_tool_result(result: &Value) -> Option<McpFailure> {
 
 /// Classify one failed MCP tool call from its HTTP status, JSON-RPC code, and
 /// message, matching the legacy `callMCPTool` catch block.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_mcp_failure(
     server: &str,
     tool: &str,
@@ -4604,6 +4646,7 @@ pub fn classify_mcp_failure(
 
 /// Detect a 403 `insufficient_scope` step-up challenge on a `WWW-Authenticate`
 /// header, matching `wrapFetchWithStepUpDetection`. Returns the required scope.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn step_up_scope(www_authenticate: &str) -> Option<String> {
     if !www_authenticate.contains("insufficient_scope") {
         return None;
@@ -4719,6 +4762,7 @@ impl McpOAuthEntry {
     /// Whether the entry holds anything usable as a credential. Legacy's
     /// predicate (`auth.ts:362`) is `!entry.accessToken && !entry.refreshToken`
     /// -- JS falsiness, so `''` counts as "no token" on both fields.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn has_any_token(&self) -> bool {
         !self.access_token.is_empty()
             || self
@@ -5011,6 +5055,7 @@ impl McpOAuthStore {
     }
 
     /// `clearMcpClientConfig` (`auth.ts:2416-2428`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn clear_mcp_client_config(&mut self, server_key: &str) -> bool {
         self.client_configs.remove(server_key).is_some()
     }
@@ -5192,6 +5237,7 @@ impl McpOAuthStore {
 }
 
 /// `isXaaEnabled` (`xaaIdpLogin.ts:32-34`): `isEnvTruthy(CLAUDE_CODE_ENABLE_XAA)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_xaa_enabled(value: Option<&str>) -> bool {
     is_env_truthy(value)
 }
@@ -5207,6 +5253,7 @@ pub fn is_xaa_enabled(value: Option<&str>) -> bool {
 /// and skipping them would make that branch unreachable once
 /// `invalidateCredentials('tokens')` has cleared the stored tokens
 /// (`auth.ts:353-359`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_mcp_discovery_but_no_token(
     entry: Option<&McpOAuthEntry>,
     xaa_enabled: bool,
@@ -5536,6 +5583,7 @@ fn well_known_url_insert(base: &str, kind: &str) -> Option<String> {
 }
 
 /// `buildWellKnownPath` append-after-path form (OIDC Discovery 1.0 style).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn well_known_url_append(base: &str, kind: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(base).ok()?;
     let pathname = trimmed_trailing_slash(parsed.path());
@@ -6060,6 +6108,7 @@ pub enum ClientAuthMethod {
 }
 
 impl ClientAuthMethod {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Basic => "client_secret_basic",
@@ -6306,6 +6355,7 @@ pub fn perform_cross_app_access(
 /// `performMCPOAuthFlow`'s XAA branch guard (`xaa.ts`-entry at
 /// `auth.ts:871-876`): an `oauth.xaa` server with the feature flag off
 /// hard-fails rather than silently degrading to the consent flow.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn xaa_disabled_error_message(server_name: &str) -> String {
     format!(
         "XAA is not enabled (set CLAUDE_CODE_ENABLE_XAA=1). Remove 'oauth.xaa' from server '{server_name}' to use the standard consent flow."
@@ -6315,6 +6365,7 @@ pub fn xaa_disabled_error_message(server_name: &str) -> String {
 /// `performMCPXaaAuth`'s precondition checks (`auth.ts:671-696`) in legacy's
 /// order: the flag, the IdP settings, then the AS client id. Returns the
 /// actionable message, or `None` when the server is ready to exchange.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn xaa_preflight_error(
     server_name: &str,
     xaa_enabled: bool,
@@ -6348,6 +6399,7 @@ pub fn xaa_preflight_error(
 
 /// `IDP_REQUEST_TIMEOUT_MS` (`xaaIdpLogin.ts:52`): the deadline for one
 /// discovery or token request.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const IDP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `IDP_LOGIN_TIMEOUT_MS` (`xaaIdpLogin.ts:51`): how long the browser leg may
@@ -6548,6 +6600,7 @@ impl LoopbackIdpCallback {
         })
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn reported_url(&self) -> Option<&str> {
         self.reported_url.as_deref()
     }
@@ -6736,6 +6789,7 @@ pub enum XaaFailureStage {
 
 impl XaaFailureStage {
     /// The exact strings legacy sends as `xaaFailureStage`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::IdpLogin => "idp_login",
@@ -6752,6 +6806,7 @@ impl XaaFailureStage {
 /// token would be re-read on the next attempt.
 #[derive(Debug)]
 pub struct XaaAuthError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub stage: XaaFailureStage,
     pub cleared_id_token: bool,
     cause: anyhow::Error,
@@ -7172,6 +7227,7 @@ pub fn mcp_config_item_document(item: &str) -> Result<Value> {
 /// `hashMcpConfig`: a stable 16-character digest of a server config, ignoring
 /// `scope` (provenance, not content) and sorting object keys so
 /// `{a,b}` and `{b,a}` hash identically.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hash_mcp_config(config: &Value) -> String {
     use sha2::{Digest, Sha256};
     fn sort(value: &Value) -> Value {
@@ -7201,6 +7257,7 @@ pub fn hash_mcp_config(config: &Value) -> String {
 
 /// `mcpToolInputToAutoClassifierInput`: `key=value` pairs joined by spaces,
 /// falling back to the tool name for an empty input.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mcp_tool_input_to_auto_classifier_input(input: &Value, tool_name: &str) -> String {
     let Some(object) = input.as_object() else {
         return tool_name.to_owned();
@@ -7343,6 +7400,7 @@ pub fn get_logging_safe_mcp_base_url(url: &str) -> Option<String> {
 /// `McpServerType` (`toolExecution.ts:272-281`): the transport a live MCP
 /// server was configured with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum McpServerType {
     Stdio,
     Sse,
@@ -7356,6 +7414,7 @@ pub enum McpServerType {
 
 impl McpServerType {
     /// The wire spelling — the exact `config.type` legacy returns.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stdio => "stdio",
@@ -7374,6 +7433,7 @@ impl McpServerType {
 /// (`types.ts:217-224`). Only [`Self::Connected`] lets the two tool-name
 /// helpers answer; every other state answers `undefined`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum McpConnectionStatus {
     Connected,
     Failed,
@@ -7392,6 +7452,7 @@ pub enum McpConnectionStatus {
 /// into. [`McpConnectionConfig::from_entry`] covers the six connected entry
 /// kinds; [`McpConnectionConfig::new`] covers the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct McpConnectionConfig<'a> {
     /// `config.type ?? 'stdio'` — the default is already applied here.
     pub server_type: McpServerType,
@@ -7402,6 +7463,7 @@ pub struct McpConnectionConfig<'a> {
 impl<'a> McpConnectionConfig<'a> {
     /// A config whose `type` was absent, which legacy defaults to `stdio` via
     /// `serverConnection.config.type ?? 'stdio'`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn stdio() -> Self {
         Self {
             server_type: McpServerType::Stdio,
@@ -7431,6 +7493,7 @@ impl<'a> McpConnectionConfig<'a> {
 /// entry point. Legacy's `'url' in config && typeof config.url === 'string'`
 /// guard is [`McpConnectionConfig::url`]: a stdio or sdk config falls out here,
 /// before any URL parsing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_logging_safe_mcp_base_url_for_config(
     config: &McpConnectionConfig<'_>,
 ) -> Option<String> {
@@ -7440,6 +7503,7 @@ pub fn get_logging_safe_mcp_base_url_for_config(
 /// One element of the `mcpClients` array the two tool-name helpers search
 /// (`toolExecution.ts:283-302`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct McpServerConnection<'a> {
     /// `client.name` — the original, unnormalized server name.
     pub name: &'a str,
@@ -7452,6 +7516,7 @@ pub struct McpServerConnection<'a> {
 /// `findMcpServerConnection` (`toolExecution.ts:283-302`): match the tool's
 /// `mcp__{server}__` prefix against `normalizeNameForMCP(client.name)`, which
 /// is why an unnormalized `claude.ai Slack` matches `mcp__claude_ai_Slack__*`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_mcp_server_connection<'a, 'b>(
     tool_name: &str,
     mcp_clients: &'b [McpServerConnection<'a>],
@@ -7468,6 +7533,7 @@ pub fn find_mcp_server_connection<'a, 'b>(
 /// `getMcpServerType` (`toolExecution.ts:308-320`): the connected server's
 /// transport, defaulting an absent `config.type` to `stdio`; `None` for a
 /// built-in tool or a server that is not connected.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_mcp_server_type(
     tool_name: &str,
     mcp_clients: &[McpServerConnection<'_>],
@@ -7482,6 +7548,7 @@ pub fn get_mcp_server_type(
 /// `getMcpServerBaseUrlFromToolName` (`toolExecution.ts:326-336`): the
 /// logging-safe base URL for a connected server; `None` for a built-in tool, a
 /// transport without a URL (stdio/sdk), or a server that is not connected.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_mcp_server_base_url_from_tool_name(
     tool_name: &str,
     mcp_clients: &[McpServerConnection<'_>],
@@ -7532,6 +7599,7 @@ pub fn project_mcp_server_status(
 
 /// `commandBelongsToServer`: true for both MCP prompt names
 /// (`mcp__{server}__{prompt}`) and MCP skill names (`{server}:{skill}`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn command_belongs_to_server(name: &str, server_name: &str) -> bool {
     let normalized = normalize_name_for_mcp(server_name);
     name.starts_with(&format!("mcp__{normalized}__")) || name.starts_with(&format!("{normalized}:"))
@@ -7543,6 +7611,7 @@ pub fn is_mcp_tool_name(name: &str) -> bool {
 }
 
 /// `filterToolsByServer` / `excludeToolsByServer` share this prefix test.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn tool_belongs_to_server(name: &str, server_name: &str) -> bool {
     name.starts_with(&get_mcp_prefix(server_name))
 }
@@ -7551,6 +7620,7 @@ pub fn tool_belongs_to_server(name: &str, server_name: &str) -> bool {
 ///
 /// A client is stale when its scope is `dynamic` and its name is gone from the
 /// config, or when its config hash changed at any scope.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_stale_mcp_client(
     scope: &str,
     client_config: &Value,
@@ -7566,6 +7636,7 @@ pub fn is_stale_mcp_client(
 // Transport configuration
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UnavailableMcp;
 impl McpClient for UnavailableMcp {
     fn list_tools(&mut self) -> Result<Vec<Value>> {
@@ -7769,6 +7840,7 @@ pub struct SseIdeConfig {
     #[serde(rename = "ideName")]
     pub ide_name: String,
     #[serde(rename = "ideRunningInWindows", default)]
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub ide_running_in_windows: Option<bool>,
 }
 
@@ -7791,6 +7863,7 @@ pub struct WsIdeConfig {
     #[serde(rename = "authToken", default)]
     pub auth_token: Option<String>,
     #[serde(rename = "ideRunningInWindows", default)]
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub ide_running_in_windows: Option<bool>,
 }
 
@@ -7905,6 +7978,7 @@ impl McpServerEntry {
     /// have an explicit type; `sdk` and `claudeai-proxy` are schema-valid but
     /// have no [`McpServerEntry`] arm, so they are reachable only through
     /// [`McpConnectionConfig::new`].
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn server_type(&self) -> McpServerType {
         match self {
             Self::Stdio(_) => McpServerType::Stdio,
@@ -8027,6 +8101,7 @@ pub(crate) fn parse_headers_helper_output(stdout: &str) -> Option<BTreeMap<Strin
 /// measures legacy's own sink as gutted — so there is no sink to hand this to.
 /// It is named and pinned by a test so a future emitter cannot silently rename
 /// the event.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const HEADERS_HELPER_MISSING_TRUST_EVENT: &str = "tengu_mcp_headersHelper_missing_trust";
 
 /// The two session inputs `getMcpHeadersFromHelper` reads besides the config:
@@ -8266,6 +8341,7 @@ pub fn resolve_remote_headers(
 /// pong and may drop the connection. `roots/list` needs the original cwd, which
 /// this helper does not own, so it is answered by [`RootsList`] when one is
 /// supplied; a bare `route_frame` keeps the `-32601` answer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn route_frame(
     frame: &Value,
     id: u64,
@@ -8310,6 +8386,7 @@ pub struct RootsList {
 impl RootsList {
     /// `file://<cwd>` with the cwd joined exactly as legacy's template literal
     /// does.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn for_directory(directory: impl AsRef<std::path::Path>) -> Self {
         Self {
             uri: format!("file://{}", directory.as_ref().display()),
@@ -8337,6 +8414,7 @@ pub enum ListChangedKind {
 
 impl ListChangedKind {
     /// The wire method name, as the SDK's notification schemas declare it.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn method(self) -> &'static str {
         match self {
             ListChangedKind::Tools => "notifications/tools/list_changed",
@@ -8632,6 +8710,7 @@ fn declared_list_changes(
 }
 
 /// [`route_frame`] with the optional roots document the caller resolved.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn route_frame_with_roots(
     frame: &Value,
     id: u64,
@@ -9693,6 +9772,7 @@ impl HttpMcpClient {
     /// Static headers only. Used by tests and by callers that have already
     /// resolved dynamic headers; the production path is
     /// [`Self::connect_with_context`].
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn connect(config: &HttpServerConfig) -> Result<Self> {
         Self::connect_with_headers(config, config.transport.headers.clone())
     }
@@ -10307,6 +10387,7 @@ pub struct SseMcpClient {
 impl SseMcpClient {
     /// Static headers only; the production path is
     /// [`Self::connect_with_context`].
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn connect(config: &SseServerConfig) -> Result<Self> {
         Self::connect_headers(
             config.name.clone(),
@@ -10979,6 +11060,7 @@ impl WsMcpClient {
     /// running a configured helper (non-interactive context); the production
     /// path is [`Self::connect_with_context`], which carries the session's
     /// trust verdict.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn connect(config: &WsServerConfig) -> Result<Self> {
         Self::connect_with_context(config, HeadersHelperContext::non_interactive())
     }
@@ -11522,6 +11604,7 @@ fn resolve_endpoint(base: &reqwest::Url, endpoint: &str) -> Result<String> {
 
 /// TTL of one needs-auth cache entry, matching `MCP_AUTH_CACHE_TTL_MS`
 /// (`src/services/mcp/client.ts:253`): 15 minutes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_AUTH_CACHE_TTL_MS: i64 = 15 * 60 * 1000;
 
 const MCP_AUTH_CACHE_FILENAME: &str = "mcp-needs-auth-cache.json";
@@ -11571,6 +11654,7 @@ impl McpAuthCache {
     /// cached; a timestamp in the future (clock skew) is live, exactly as in
     /// legacy, where the difference is negative. The subtraction saturates, so
     /// a corrupt file cannot overflow it.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_cached(&self, server: &str, now_ms: i64) -> bool {
         match self.entries.get(server) {
             Some(timestamp) => now_ms.saturating_sub(*timestamp) < MCP_AUTH_CACHE_TTL_MS,
@@ -11667,6 +11751,7 @@ pub fn transport_caches_needs_auth(transport: &str) -> bool {
 /// composed by [`McpRegistry::should_skip_connect`], which is what a caller
 /// driving the real connection loop uses. This function exists for the
 /// cache-only decision.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_skip_connect_for_cached_auth(
     transport: &str,
     cache: &McpAuthCache,
@@ -11806,6 +11891,7 @@ pub fn random_below(range: u32) -> u32 {
 /// the `McpAuth` pseudo-tool, `client.ts:2310-2316`); the reason exists so the
 /// debug log can say which half fired and tests can pin each half separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum McpSkipReason {
     /// A recent 401 is inside the 15-minute needs-auth TTL.
     CachedAuth,
@@ -11816,6 +11902,7 @@ pub enum McpSkipReason {
 impl McpSkipReason {
     /// Legacy logs one sentence for both halves
     /// (`client.ts:2310`: `Skipping connection (cached needs-auth)`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn log_message(self) -> &'static str {
         match self {
             Self::CachedAuth | Self::DiscoveryNoToken => "Skipping connection (cached needs-auth)",
@@ -11834,12 +11921,15 @@ impl McpSkipReason {
 pub const MCP_STATUS_DISABLED: &str = "disabled";
 /// `/mcp` row text for a live client — legacy's `statusText = "connected"`
 /// (`MCPListPanel.tsx:308-310`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_STATUS_CONNECTED: &str = "connected";
 /// `/mcp` row text for a `needs-auth` client — legacy's
 /// `statusText = "needs authentication"` (`MCPListPanel.tsx:324-326`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_STATUS_NEEDS_AUTH: &str = "needs authentication";
 /// `/mcp` row text for a client whose last connection attempt failed — legacy's
 /// `statusText = "failed"` (`MCPListPanel.tsx:327-331`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_STATUS_FAILED: &str = "failed";
 
 /// One public tool name two tools claimed, and which one kept it.
@@ -11984,6 +12074,7 @@ impl McpReconnectState {
     /// `reconnecting (n/m)…` while an attempt runs (the panel prints
     /// `connecting…` when the counters are absent, which the loop always sets)
     /// and `failed` once the budget is spent.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn status_text(&self) -> String {
         match self {
             Self::Pending {
@@ -12013,10 +12104,12 @@ pub enum McpReconnectOutcome {
     Cancelled { attempts: u32 },
     /// `stdio` / `sdk`: legacy marks these `failed` outright instead of
     /// retrying (`:362-366`, `:459-461`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     NotReconnectable,
 }
 
 impl McpReconnectOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_connected(&self) -> bool {
         matches!(self, Self::Connected { .. })
     }
@@ -12274,6 +12367,7 @@ impl McpLargeOutput {
     /// "the API failed" -- `false`, no truncation (`mcpValidation.ts:173-177`).
     /// [`McpRegistry::apply_large_output`] owns the estimate floor, so a caller
     /// can pass the raw client call without re-implementing it.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
         project_dir: &Path,
         session_id: &str,
@@ -12330,6 +12424,7 @@ impl McpRegistry {
     /// Point the registry at a specific MCP OAuth store document. `None` (the
     /// default) resolves [`McpOAuthStore::default_path`] when a flow starts.
     /// Tests use this instead of mutating process-global environment.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_oauth_store_path(&mut self, path: Option<PathBuf>) {
         self.oauth_store_path = path;
     }
@@ -15805,6 +15900,7 @@ fn is_mcp_server_denied_parts(
 /// `isMcpServerDenied` (`config.ts:364-408`): name, then command (stdio only),
 /// then URL (remote only). `entry: None` is legacy's optional-config form, where
 /// only the name can match.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_mcp_server_denied(
     name: &str,
     entry: Option<&McpServerEntry>,
@@ -16118,6 +16214,7 @@ pub struct McpGateOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpSourceKind {
     /// `managed-mcp.json` — the enterprise file itself.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Enterprise,
     /// A plugin manifest.
     Plugin,
@@ -16634,6 +16731,7 @@ fn admit(entries: &mut Vec<McpServerEntry>, taken: &mut Vec<String>, entry: McpS
 /// A broken `.mcp.json` sitting in a parent directory must not stop a session
 /// from starting; legacy surfaces those as validation errors rather than fatal
 /// ones (`config.ts:932-945`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn load_server_configs_lenient(path: &Path) -> Vec<McpServerEntry> {
     load_server_configs_lenient_with_missing_env(path).0
 }
@@ -16653,6 +16751,7 @@ fn load_server_configs_lenient_with_missing_env(
 
 /// Same gate as [`approved_project_servers`], over an explicit file list, so the
 /// approval behaviour is testable without a real ancestor chain.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn approved_servers_from_files(
     files: &[PathBuf],
     approval: &ProjectMcpApproval,
@@ -16695,6 +16794,7 @@ pub fn approved_servers_from_files_with_reports(
 /// `enableAllProjectMcpServers` (written by `claudex mcp` trust) says so;
 /// starting a pending server would let the repository spawn an arbitrary stdio
 /// process on session start.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn approved_project_servers(cwd: &Path, approval: &ProjectMcpApproval) -> Vec<McpServerEntry> {
     approved_servers_from_files(&project_mcp_config_files(cwd), approval)
 }
@@ -16720,6 +16820,7 @@ fn claudex_config_home() -> Option<PathBuf> {
 /// [`global_document_scope_servers`]. It is kept for callers that need the
 /// file-only subset and to keep [`merge_startup_servers`]'s input contract
 /// explicit.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn startup_extra_mcp_config_files() -> Vec<PathBuf> {
     let mut files = startup_user_mcp_config_files();
     files.extend(startup_dynamic_mcp_config_files());
@@ -16822,6 +16923,7 @@ fn global_document_scope_servers(
 ///
 /// Pure: takes the file lists verbatim so the file-level rules are testable
 /// without touching the environment or a real ancestor chain.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn merge_startup_servers(
     project_files: &[PathBuf],
     extra_files: &[PathBuf],
@@ -16833,6 +16935,7 @@ pub fn merge_startup_servers(
 
 /// [`merge_startup_servers`] with the missing-environment-variable report for
 /// every file it read.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn merge_startup_servers_with_reports(
     project_files: &[PathBuf],
     extra_files: &[PathBuf],
@@ -17094,6 +17197,7 @@ pub fn register_startup_entry(
 /// `config.ts:1244`. Policy-blocked names are reported on stderr the way
 /// `main.tsx:1521-1523` reports them; a merely disabled name is silent, as
 /// legacy's is.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn connect_startup_servers(
     mcp: &mut McpRegistry,
     entries: &mut Vec<McpServerEntry>,
@@ -17282,6 +17386,7 @@ pub fn load_stdio_config(path: &Path) -> Result<Vec<McpServerConfig>> {
 }
 
 /// Load the stdio subset of an in-memory document (used by plugin loading).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_stdio_configs(value: &Value) -> Result<Vec<McpServerConfig>> {
     let mut configs = Vec::new();
     for entry in parse_server_configs(value)? {
@@ -17376,6 +17481,7 @@ pub fn mcp_family_tool_permission(name: &str) -> Option<McpFamilyToolPermission>
 /// message of one advertised MCP tool. `None` means the tool does not answer
 /// `passthrough` (not an MCP tool, the `McpAuth` pseudo-tool, or a resource
 /// family tool — those answer `allow`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mcp_tool_permission_message(name: &str) -> Option<&'static str> {
     match mcp_family_tool_permission(name) {
         Some(McpFamilyToolPermission::Passthrough(message)) => Some(message),
@@ -17385,8 +17491,10 @@ pub fn mcp_tool_permission_message(name: &str) -> Option<&'static str> {
 /// `maxResultSizeChars` of `MCPTool`, `ListMcpResourcesTool` and
 /// `ReadMcpResourceTool` (`MCPTool.ts:35`, `ListMcpResourcesTool.ts:53`,
 /// `ReadMcpResourceTool.ts:62`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_RESOURCE_TOOL_MAX_RESULT_SIZE_CHARS: usize = 100_000;
 /// `maxResultSizeChars` of the `McpAuth` pseudo-tool (`McpAuthTool.ts:71`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_AUTH_TOOL_MAX_RESULT_SIZE_CHARS: usize = 10_000;
 
 // ---------------------------------------------------------------------------
@@ -17553,6 +17661,7 @@ pub fn family_tool_should_defer(name: &str) -> bool {
 /// ReadMcpResourceTool, Skill…` versus the port's old "append at the end". A
 /// same-named entry keeps its first occurrence, matching legacy's
 /// `uniqBy(..., 'name')` (`tools.ts:363-366`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn insert_family_tool_definitions(
     definitions: &mut Vec<crate::tools::ToolDefinition>,
     family: Vec<crate::tools::ToolDefinition>,
@@ -17586,6 +17695,7 @@ pub fn clamp_result_size_chars(declared: usize) -> usize {
 /// `name` is not one of them. This is what the values of
 /// [`MCP_RESOURCE_TOOL_MAX_RESULT_SIZE_CHARS`] and
 /// [`MCP_AUTH_TOOL_MAX_RESULT_SIZE_CHARS`] mean.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn family_tool_max_result_size_chars(name: &str) -> Option<usize> {
     match name {
         LIST_MCP_RESOURCES_TOOL_NAME | READ_MCP_RESOURCE_TOOL_NAME => {
@@ -17599,12 +17709,14 @@ pub fn family_tool_max_result_size_chars(name: &str) -> Option<usize> {
 /// Effective persistence threshold of one MCP family tool: the declared cap
 /// clamped by the global default. The resource tools declare 100k, so their
 /// effective threshold is 50k; the auth pseudo-tool declares 10k and keeps it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn family_tool_persistence_threshold(name: &str) -> Option<usize> {
     family_tool_max_result_size_chars(name).map(clamp_result_size_chars)
 }
 
 /// Effective persistence threshold of a per-server MCP tool: the `MCPTool`
 /// template declares 100k (`MCPTool.ts:35`), clamped to 50k.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mcp_server_tool_persistence_threshold() -> usize {
     clamp_result_size_chars(MCP_RESOURCE_TOOL_MAX_RESULT_SIZE_CHARS)
 }
@@ -17612,12 +17724,14 @@ pub fn mcp_server_tool_persistence_threshold() -> usize {
 /// `maybePersistLargeToolResult`'s decision (`toolResultStorage.ts:306-312`):
 /// content at or below its threshold ships as-is; a result larger than the
 /// threshold is persisted to a file and replaced with a reference message.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn result_exceeds_persistence_threshold(content_chars: usize, threshold: usize) -> bool {
     content_chars > threshold
 }
 
 /// `DESCRIPTION` of `ListMcpResourcesTool`
 /// (`src/tools/ListMcpResourcesTool/prompt.ts:3-10`), byte for byte.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const LIST_MCP_RESOURCES_DESCRIPTION: &str = "\nLists available resources from configured MCP servers.\nEach resource object includes a 'server' field indicating which server it's from.\n\nUsage examples:\n- List all resources from all servers: `listMcpResources`\n- List resources from a specific server: `listMcpResources({ server: \"myserver\" })`\n";
 /// `PROMPT` of `ListMcpResourcesTool` (`prompt.ts:12-20`), byte for byte.
 /// Note the trailing space after `field` on the second line: it is present in
@@ -17625,14 +17739,17 @@ pub const LIST_MCP_RESOURCES_DESCRIPTION: &str = "\nLists available resources fr
 pub const LIST_MCP_RESOURCES_PROMPT: &str = "\nList available resources from configured MCP servers.\nEach returned resource will include all standard MCP resource fields plus a 'server' field \nindicating which server the resource belongs to.\n\nParameters:\n- server (optional): The name of a specific MCP server to get resources from. If not provided,\n  resources from all servers will be returned.\n";
 /// `DESCRIPTION` of `ReadMcpResourceTool`
 /// (`src/tools/ReadMcpResourceTool/prompt.ts:1-8`), byte for byte.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const READ_MCP_RESOURCE_DESCRIPTION: &str = "\nReads a specific resource from an MCP server.\n- server: The name of the MCP server to read from\n- uri: The URI of the resource to read\n\nUsage examples:\n- Read a resource from a server: `readMcpResource({ server: \"myserver\", uri: \"my-resource-uri\" })`\n";
 /// `PROMPT` of `ReadMcpResourceTool` (`prompt.ts:10-16`), byte for byte.
 pub const READ_MCP_RESOURCE_PROMPT: &str = "\nReads a specific resource from an MCP server, identified by server name and resource URI.\n\nParameters:\n- server (required): The name of the MCP server from which to read the resource\n- uri (required): The URI of the resource to read\n";
 /// `MCPTool` description template (`src/tools/MCPTool/prompt.ts:2`): empty.
 /// Real per-server descriptions come from the server's tool list and replace
 /// the template in `client.ts:1781-1789`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_TOOL_DESCRIPTION: &str = "";
 /// `MCPTool` prompt template (`prompt.ts:3`): empty, overridden per server.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_TOOL_PROMPT: &str = "";
 /// Result text `ListMcpResourcesTool.mapToolResultToToolResultBlockParam`
 /// returns for an empty resource list (`ListMcpResourcesTool.ts:113-115`).
@@ -17679,6 +17796,7 @@ pub fn mcp_auth_input_schema() -> Value {
 /// Input schema of the `MCPTool` template: `z.object({}).passthrough()`
 /// (`MCPTool.ts:14`), i.e. `additionalProperties: {}` for the passthrough
 /// catchall.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mcp_tool_input_schema() -> Value {
     json!({"type": "object", "properties": {}, "additionalProperties": {}})
 }
@@ -17686,6 +17804,7 @@ pub fn mcp_tool_input_schema() -> Value {
 /// The `MCPTool` template definition. Legacy never advertises this name; it is
 /// the base every per-server tool is cloned from. Kept so the template's
 /// name/description/schema behavior is reachable and testable.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mcp_tool_template_definition() -> crate::tools::ToolDefinition {
     crate::tools::ToolDefinition::new(MCP_TOOL_NAME, MCP_TOOL_DESCRIPTION, mcp_tool_input_schema())
 }
@@ -17970,6 +18089,7 @@ impl RegistryPromptSource {
     /// other handle to it: a second owner reaching the same transports without
     /// the lock is not memory-unsafe, but it does interleave requests on one
     /// `prompts/list` / `tools/call` pipe and corrupt the protocol state.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(registry: McpRegistry) -> Self {
         Self {
             registry: std::sync::Arc::new(std::sync::Mutex::new(registry)),
@@ -21965,6 +22085,7 @@ pub fn xaa_enabled_from_process() -> bool {
 /// is the point of these handlers, and which the fixture-home tests drive.
 /// `serve` is the exception and never reaches here: it takes over stdio, so the
 /// caller runs [`serve_stdio`] instead.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_mcp_verb(invocation: &McpInvocation, cwd: &Path) -> Result<CliReport> {
     run_mcp_verb_with_settings(invocation, cwd, None)
 }
@@ -44934,6 +45055,7 @@ pub const OAUTH_CALLBACK_PATH: &str = "/callback";
 /// `Authentication timeout`: five minutes (`auth.ts:1183`).
 pub const OAUTH_FLOW_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// `expiresIn <= 300` is the proactive-refresh window (`auth.ts:1599`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OAUTH_REFRESH_WINDOW_SECONDS: i64 = 300;
 /// `MCP_CLIENT_METADATA_URL` (`src/constants/oauth.ts:113`): the built-in CIMD
 /// (SEP-991) client-id document. Used when the authorization server advertises
@@ -45139,6 +45261,7 @@ pub fn register_oauth_client(
 /// One non-2xx OAuth endpoint answer (`parseErrorResponse`, `client/auth.js:170-190`).
 #[derive(Debug)]
 pub struct OAuthEndpointError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub status: u16,
     pub error: String,
     pub description: Option<String>,
@@ -45362,6 +45485,7 @@ pub fn exchange_oauth_authorization_code(
 
 /// `refreshAuthorization` (`client/auth.js:855-882`): preserves the original
 /// refresh token when the server does not rotate it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn refresh_oauth_token(
     fetch: &mut dyn OAuthFetch,
     token_endpoint: &str,
@@ -45441,6 +45565,7 @@ impl LoopbackOAuthCallback {
         })
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn reported_url(&self) -> Option<&str> {
         self.reported_url.as_deref()
     }
@@ -46409,6 +46534,7 @@ impl OAuthAuthorizationCallback for ReportingLoopbackCallback {
 /// (`auth.ts:1560-1695`) without the XAA and step-up branches: `None` when
 /// there is no usable credential, a refreshed token when one is due, otherwise
 /// the stored one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn stored_oauth_tokens(
     fetch: &mut dyn OAuthFetch,
     store: &mut McpOAuthStore,
@@ -46534,6 +46660,7 @@ pub fn connect_with_stored_oauth(
 /// the client credentials, and a Bearer retry on 401 that drops the client
 /// credentials from the body (RFC 6749 §2.3.1 forbids two auth methods).
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn revoke_oauth_token(
     fetch: &mut dyn OAuthFetch,
     endpoint: &str,
@@ -46599,6 +46726,7 @@ fn revoke_oauth_token(
 /// Returns whether any server-side revocation succeeded; local tokens are
 /// cleared either way, and `preserve_step_up` keeps the cacheable step-up state
 /// for a re-auth (`auth.ts:581-617`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn revoke_oauth_server_tokens(
     fetch: &mut dyn OAuthFetch,
     store: &mut McpOAuthStore,

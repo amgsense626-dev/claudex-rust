@@ -1,4 +1,4 @@
-
+﻿
 //! Default external auto-memory from `src/memdir/{paths,memdir,memoryTypes}.ts`,
 //! plus the private+team combined prompt from `src/memdir/teamMemPrompts.ts`.
 //! Native defaults are writable; legacy home remains a read-only compatibility
@@ -470,6 +470,7 @@ pub fn build_memory_lines(
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct CombinedMemorySections {
     default_lines: Vec<String>,
     skip_index_how_to_save: Vec<String>,
@@ -480,7 +481,9 @@ struct CombinedMemorySections {
 /// NUL-delimited deliberately: a Windows path cannot contain U+0000, so the
 /// substituted value can never look like a placeholder and be rewritten a
 /// second time. The marker-directory golden fixture pins that.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const AUTO_DIRECTORY_PLACEHOLDER: &str = "\u{0}__CLAUDEX_MEMORY_AUTO_DIRECTORY__\u{0}";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const TEAM_DIRECTORY_PLACEHOLDER: &str = "\u{0}__CLAUDEX_MEMORY_TEAM_DIRECTORY__\u{0}";
 
 /// Source `buildCombinedMemoryPrompt` (`src/memdir/teamMemPrompts.ts:22-100`):
@@ -503,6 +506,7 @@ const TEAM_DIRECTORY_PLACEHOLDER: &str = "\u{0}__CLAUDEX_MEMORY_TEAM_DIRECTORY__
 /// renders the gate-off branch — the same branch the existing
 /// [`build_memory_lines`] port composes — so this function has no searching
 /// tail and ends with the blank line before it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_combined_memory_prompt(
     auto_dir: &str,
     team_dir: &str,
@@ -543,6 +547,7 @@ pub fn build_combined_memory_prompt(
 /// One pass matters: the value inserted for `auto_dir` is never rescanned for
 /// the team placeholder, so a directory whose name spells the other token is
 /// reproduced verbatim instead of being substituted twice.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn substitute_memory_directories(line: &str, auto_dir: &str, team_dir: &str) -> String {
     let mut result = String::with_capacity(line.len());
     let mut rest = line;

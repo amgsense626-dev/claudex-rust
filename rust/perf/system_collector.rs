@@ -1,4 +1,4 @@
-//! System-level metrics collection using Windows APIs
+﻿//! System-level metrics collection using Windows APIs
 
 use crate::perf::MetricsCollector;
 use std::sync::Arc;
@@ -286,6 +286,7 @@ impl SystemCollector {
     }
 
     /// Get the underlying metrics collector
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn metrics_collector(&self) -> &MetricsCollector {
         &self.collector
     }

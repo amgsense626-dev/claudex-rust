@@ -1,4 +1,4 @@
-
+﻿
 //! `CronCreate` / `CronList` / `CronDelete`: scheduled prompts.
 //!
 //! Ported from `src/tools/ScheduleCronTool/` (5 files, 501 lines) plus the two
@@ -165,6 +165,7 @@ const CRON_LOCK_BUDGET: Duration = Duration::from_secs(5);
 /// How long [`CronScheduler::set_owner`] waits for another live scheduler to
 /// release the durable ownership lease. This is a startup decision, not a hot
 /// path; the same retry budget as the store lock keeps failure bounded.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const CRON_OWNER_LEASE_BUDGET: Duration = Duration::from_secs(5);
 
 /// The local override legacy honours above the GrowthBook gate
@@ -248,6 +249,7 @@ pub(crate) fn teammate_agent_id(team_identity: &super::TeamIdentity) -> Option<S
 // ---------------------------------------------------------------------------
 
 /// `buildCronCreateDescription(durableEnabled)` (`prompt.ts:68-72`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_cron_create_description(durable_enabled: bool) -> &'static str {
     if durable_enabled {
         "Schedule a prompt to run at a future time — either recurring on a cron schedule, or once at a specific time. Pass durable: true to persist to .doge/scheduled_tasks.json; otherwise session-only."
@@ -257,8 +259,10 @@ pub fn build_cron_create_description(durable_enabled: bool) -> &'static str {
 }
 
 /// `CRON_DELETE_DESCRIPTION` (`prompt.ts:123`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CRON_DELETE_DESCRIPTION: &str = "Cancel a scheduled cron job by ID";
 /// `CRON_LIST_DESCRIPTION` (`prompt.ts:130`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CRON_LIST_DESCRIPTION: &str = "List scheduled cron jobs";
 
 /// `buildCronCreatePrompt(durableEnabled)` (`prompt.ts:74-121`), with the
@@ -490,6 +494,7 @@ pub fn parse_cron_expression(expr: &str) -> Option<CronFields> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CronZone {
     Local,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Fixed(chrono::FixedOffset),
 }
 
@@ -532,6 +537,7 @@ impl CronZone {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MINUTE_MS: i64 = 60_000;
 
 /// `computeNextCronRun` (`cron.ts:119-181`): the next match strictly after
@@ -880,6 +886,7 @@ pub enum CronRead {
 }
 
 impl CronRead {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn is_usable(&self) -> bool {
         matches!(self, CronRead::Ok { .. })
     }
@@ -905,6 +912,7 @@ impl CronFileLock {
             .ok_or_else(|| anyhow::anyhow!("could not lock cron store: {}", shown.display()))
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn acquire_within(path: PathBuf, budget: Duration) -> Result<Self> {
         let shown = path.clone();
         Self::try_acquire_within(path, budget)?
@@ -1023,6 +1031,7 @@ impl CronStore {
     }
 
     /// `getCronFilePath()`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1480,6 +1489,7 @@ pub fn now_millis() -> i64 {
 /// client in this build, so production reads [`DEFAULT_CRON_JITTER_CONFIG`] and
 /// a caller that wants live tuning passes its own ([`CronScheduler::with_jitter`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CronJitterConfig {
     /// Recurring-task forward delay as a fraction of the interval between fires.
     pub recurring_frac: f64,
@@ -1499,6 +1509,7 @@ pub struct CronJitterConfig {
 /// `DEFAULT_CRON_JITTER_CONFIG` (`cronTasks.ts:348-355`), verbatim. The
 /// `recurring_max_age_ms` value is what [`DEFAULT_MAX_AGE_DAYS`] is derived
 /// from, so the two cannot disagree.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_CRON_JITTER_CONFIG: CronJitterConfig = CronJitterConfig {
     recurring_frac: 0.1,
     recurring_cap_ms: 15 * 60 * 1000,
@@ -1523,6 +1534,7 @@ pub const DEFAULT_CRON_JITTER_CONFIG: CronJitterConfig = CronJitterConfig {
 ///   `parseInt("\u008512", 16)` is `NaN` → 0.
 ///
 /// U+180E and U+200B are whitespace to neither, which is why they are absent.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_white_space(ch: char) -> bool {
     // `Zs` is one contiguous run plus its outliers; the rest are the
     // line terminators and the two non-`Zs` odd members.
@@ -1556,6 +1568,7 @@ fn js_white_space(ch: char) -> bool {
 /// `NaN`, which `jitterFrac` maps to 0. Values are returned as `f64` because the
 /// caller divides by 2^32 and the result is fractional; a negative is legal and
 /// means "fire early".
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_parse_int_hex(value: &str) -> Option<f64> {
     let trimmed = value.trim_start_matches(js_white_space);
     let (negative, rest) = match trimmed.as_bytes().first() {
@@ -1586,6 +1599,7 @@ fn js_parse_int_hex(value: &str) -> Option<f64> {
 /// `jitterFrac(taskId)` (`cronTasks.ts:362-365`): the first eight characters of
 /// an 8-hex-char id, parsed as a u32 and normalised to `[0, 1)`; anything
 /// unparseable (hand-edited JSON) is 0, i.e. no jitter.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn jitter_frac(task_id: &str) -> f64 {
     // `.slice(0, 8)` counts UTF-16 code units; every id this module generates
     // is ASCII hex, and `take(8)` chars is the same answer for those. A
@@ -1600,6 +1614,7 @@ pub fn jitter_frac(task_id: &str) -> f64 {
 /// the one after it, capped at `recurring_cap_ms`. A cron with no second match
 /// in the next year (a pinned date) fires on the first match — there is nothing
 /// to proportion against and near-certainly no herd to spread.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn jittered_next_cron_run_ms(
     cron: &str,
     from_ms: i64,
@@ -1630,6 +1645,7 @@ pub fn jittered_next_cron_run_ms(
 ///
 /// The minute is read in the cron's own zone, not UTC: in a `UTC+5:30` zone
 /// local :00 is UTC :30, and `cronTasks.ts:431-434` calls that out explicitly.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn one_shot_jittered_next_cron_run_ms(
     cron: &str,
     from_ms: i64,
@@ -1662,6 +1678,7 @@ pub fn one_shot_jittered_next_cron_run_ms(
 /// `isRecurringTaskAged` (`cronScheduler.ts:53-60`): a recurring task created
 /// more than `max_age_ms` ago is deleted after its next fire. `permanent` tasks
 /// never age, and `max_age_ms == 0` means unlimited.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_recurring_task_aged(task: &CronTask, now_ms: i64, max_age_ms: i64) -> bool {
     max_age_ms != 0 && task.recurring && !task.permanent && now_ms - task.created_at >= max_age_ms
 }
@@ -1670,6 +1687,7 @@ pub fn is_recurring_task_aged(task: &CronTask, now_ms: i64, max_age_ms: i64) -> 
 /// match computed from its `created_at` is already in the past. Recurring tasks
 /// are included — the caller filters, because only one-shots need a user
 /// decision (`cronScheduler.ts:195-197`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_missed_tasks(tasks: &[CronTask], now_ms: i64, zone: CronZone) -> Vec<CronTask> {
     tasks
         .iter()
@@ -1692,6 +1710,7 @@ pub fn find_missed_tasks(tasks: &[CronTask], now_ms: i64, zone: CronZone) -> Vec
 /// one: the per-task timestamp is `toLocaleString()`, whose output is a wall
 /// clock reading, so a test that could not pin the zone would be asserting
 /// against the host's timezone.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_missed_task_notification(missed: &[CronTask], zone: CronZone) -> String {
     let plural = missed.len() > 1;
     let header = format!(
@@ -1738,6 +1757,7 @@ pub fn build_missed_task_notification(missed: &[CronTask], zone: CronZone) -> St
 /// byte-stable across hosts, which is what a test can assert; a host whose
 /// legacy default locale differs would render the same instant differently.
 /// Recorded in the lane report as the divergence it is.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn format_created_at(millis: i64, zone: CronZone) -> String {
     let Some(naive) = zone.naive_from_millis(millis) else {
         return millis.to_string();
@@ -1759,6 +1779,7 @@ fn format_created_at(millis: i64, zone: CronZone) -> String {
 
 /// The three definitions in legacy's registration order (`src/tools.ts:31-33`
 /// lists create, delete, list).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![create_definition(), delete_definition(), list_definition()]
 }
@@ -1924,6 +1945,7 @@ pub struct CronContext {
 impl CronContext {
     /// The production context: whatever the two gates say, plus this process's
     /// teammate identity.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_session(team_identity: &super::TeamIdentity) -> Self {
         Self {
             durable_enabled: durable_cron_enabled(),
@@ -1951,6 +1973,7 @@ pub struct CreateOutcome {
 }
 
 impl CreateOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         let mut out = Map::new();
         out.insert("id".into(), json!(self.id));
@@ -2044,6 +2067,7 @@ pub struct ListOutcome {
 }
 
 impl ListOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         json!({ "jobs": self.jobs })
     }
@@ -2051,6 +2075,7 @@ impl ListOutcome {
 
 /// `CronListTool`: read the merged store, scope it to this teammate, and render
 /// one line per job.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn list(store: &CronStore) -> Result<ListOutcome> {
     let all = store.list_all()?;
     // Teammates only see their own crons; the team lead (no ctx) sees all.
@@ -2129,6 +2154,7 @@ pub struct DeleteOutcome {
 }
 
 impl DeleteOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         json!({ "id": self.id })
     }
@@ -2181,6 +2207,7 @@ fn required_string(map: &Map<String, Value>, name: &str) -> Result<String> {
 /// as the model is concerned. Returning both facts together is what keeps that
 /// order expressible without a callback that could observe a half-applied tick.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CronFire {
     /// The task as the store held it, including `agent_id`. A caller routes a
     /// teammate's prompt to that teammate's queue and everything else to the
@@ -2194,6 +2221,7 @@ pub struct CronFire {
 /// What one [`CronScheduler::tick`] did. Empty is the common case: the tick loop
 /// runs every second and only a due task produces a fire.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CronTick {
     /// Normal fires, in task order (file-backed first, then session-only).
     pub fired: Vec<CronFire>,
@@ -2216,6 +2244,7 @@ pub struct CronTick {
 
 impl CronTick {
     /// Whether this tick needs the caller to do anything at all.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_empty(&self) -> bool {
         self.fired.is_empty() && self.missed.is_empty() && self.removed.is_empty()
     }
@@ -2244,6 +2273,7 @@ impl CronTick {
 /// are, because they are process-private and invisible to the other session, so
 /// there is no double-fire risk (`cronScheduler.ts:371-378`).
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CronScheduler {
     store: CronStore,
     zone: CronZone,
@@ -2264,6 +2294,7 @@ pub struct CronScheduler {
 /// its raw prompt. A sentinel variant is clearer than the float and cannot be
 /// mistaken for a timestamp by arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum NextFire {
     At(i64),
     Never,
@@ -2273,6 +2304,7 @@ impl CronScheduler {
     /// A scheduler over one store. `is_owner` starts false: legacy only processes
     /// file-backed tasks after `tryAcquireSchedulerLock()` succeeds, so the
     /// conservative default is "I own nothing until told".
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(store: CronStore) -> Self {
         Self {
             store,

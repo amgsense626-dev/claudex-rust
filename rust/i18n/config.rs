@@ -1,10 +1,11 @@
-use crate::i18n::Locale;
+﻿use crate::i18n::Locale;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// I18n configuration for persistence
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct I18nConfig {
     pub locale: String,
     pub use_24h: bool,
@@ -12,6 +13,7 @@ pub struct I18nConfig {
 }
 
 impl I18nConfig {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(locale: Locale) -> Self {
         Self {
             locale: locale.code().to_string(),

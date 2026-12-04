@@ -1,4 +1,4 @@
-//! Remote Control status/UI surface.
+﻿//! Remote Control status/UI surface.
 //!
 //! Port of `src/bridge/bridgeUI.ts` (530 lines) — `createBridgeLogger`, the
 //! terminal-facing logger used by `claude remote-control`. Everything it
@@ -77,6 +77,7 @@ use time::OffsetDateTime;
 // ---------------------------------------------------------------------------
 
 /// `BRIDGE_SPINNER_FRAMES` (`figures.ts:38-43`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const BRIDGE_SPINNER_FRAMES: [&str; 4] = [
     "\u{00b7}|\u{00b7}",
     "\u{00b7}/\u{00b7}",
@@ -85,27 +86,36 @@ pub const BRIDGE_SPINNER_FRAMES: [&str; 4] = [
 ];
 
 /// `BRIDGE_READY_INDICATOR` (`figures.ts:44`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const BRIDGE_READY_INDICATOR: &str = "\u{00b7}\u{2714}\u{fe0e}\u{00b7}";
 
 /// `BRIDGE_FAILED_INDICATOR` (`figures.ts:45`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const BRIDGE_FAILED_INDICATOR: &str = "\u{00d7}";
 
 /// `TOOL_DISPLAY_EXPIRY_MS` (`bridgeStatusUtil.ts:18`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TOOL_DISPLAY_EXPIRY_MS: i64 = 30_000;
 
 /// `SHIMMER_INTERVAL_MS` (`bridgeStatusUtil.ts:21`) — also the connecting
 /// spinner interval (`bridgeUI.ts:176`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SHIMMER_INTERVAL_MS: u64 = 150;
 
 /// The `chalk.dim(' · ')` separator used between status fragments.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DOT_SEP: &str = " \u{00b7} ";
 
 /// `claude.ai` bases (`src/constants/product.ts:4-6`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLAUDE_AI_BASE_URL: &str = "https://claude.ai";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLAUDE_AI_STAGING_BASE_URL: &str = "https://claude-ai.staging.ant.dev";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLAUDE_AI_LOCAL_BASE_URL: &str = "http://localhost:4000";
 
 /// `FAILED_FOOTER_TEXT` (`bridgeStatusUtil.ts:154`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FAILED_FOOTER_TEXT: &str = "Something went wrong, please try again";
 
 // ---------------------------------------------------------------------------
@@ -114,6 +124,7 @@ pub const FAILED_FOOTER_TEXT: &str = "Something went wrong, please try again";
 
 /// `StatusState` (`bridgeStatusUtil.ts:10-15`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum StatusState {
     Idle,
     Attached,
@@ -124,6 +135,7 @@ pub enum StatusState {
 
 /// `SpawnMode` (`types.ts`). Wire/CLI spellings are the TS string values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SpawnMode {
     SingleSession,
     Worktree,
@@ -132,6 +144,7 @@ pub enum SpawnMode {
 
 impl SpawnMode {
     /// The exact string legacy interpolates (`${config.spawnMode}`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             SpawnMode::SingleSession => "single-session",
@@ -149,6 +162,7 @@ impl std::fmt::Display for SpawnMode {
 
 /// `SessionActivityType` (`types.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SessionActivityType {
     ToolStart,
     Text,
@@ -160,6 +174,7 @@ pub enum SessionActivityType {
 /// `bridge_main` copy (`kind`, `summary`, `timestamp`) so wiring stays a field
 /// copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionActivity {
     pub kind: SessionActivityType,
     /// e.g. `"Editing src/foo.ts"`, `"Reading package.json"`.
@@ -170,6 +185,7 @@ pub struct SessionActivity {
 /// The fields of `BridgeConfig` (`types.ts`) that `printBanner` reads
 /// (`bridgeUI.ts:295-320`). Deliberately minimal: other modules own the rest.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeConfig {
     pub session_ingress_url: String,
     pub spawn_mode: SpawnMode,
@@ -179,6 +195,7 @@ pub struct BridgeConfig {
 
 /// Per-session display info (`bridgeUI.ts:81-84`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionDisplayInfo {
     pub title: Option<String>,
     pub url: String,
@@ -191,6 +208,7 @@ pub struct SessionDisplayInfo {
 // ---------------------------------------------------------------------------
 
 /// `isRemoteSessionLocal` (`product.ts:27-32`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_remote_session_local(session_id: Option<&str>, ingress_url: Option<&str>) -> bool {
     session_id.map(|s| s.contains("_local_")).unwrap_or(false)
         || ingress_url
@@ -199,6 +217,7 @@ pub fn is_remote_session_local(session_id: Option<&str>, ingress_url: Option<&st
 }
 
 /// `isRemoteSessionStaging` (`product.ts:17-22`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_remote_session_staging(session_id: Option<&str>, ingress_url: Option<&str>) -> bool {
     session_id.map(|s| s.contains("_staging_")).unwrap_or(false)
         || ingress_url.map(|s| s.contains("staging")).unwrap_or(false)
@@ -206,6 +225,7 @@ pub fn is_remote_session_staging(session_id: Option<&str>, ingress_url: Option<&
 
 /// `getClaudeAiBaseUrl` (`product.ts:39-50`). Order matters: local wins over
 /// staging.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_claude_ai_base_url(session_id: Option<&str>, ingress_url: Option<&str>) -> String {
     if is_remote_session_local(session_id, ingress_url) {
         return CLAUDE_AI_LOCAL_BASE_URL.to_string();
@@ -220,6 +240,7 @@ pub fn get_claude_ai_base_url(session_id: Option<&str>, ingress_url: Option<&str
 /// gate (`tengu_bridge_repl_v2_cse_shim_enabled`) defaults to *active*, and
 /// when the gate is unregistered it stays active too; no Rust caller can
 /// observe the gate going off in this build, so the shim always retags.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_compat_session_id(id: &str) -> String {
     if !id.starts_with("cse_") {
         return id.to_string();
@@ -228,6 +249,7 @@ pub fn to_compat_session_id(id: &str) -> String {
 }
 
 /// `getRemoteSessionUrl` (`product.ts:65-76`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_remote_session_url(session_id: &str, ingress_url: Option<&str>) -> String {
     let compat_id = to_compat_session_id(session_id);
     let base = get_claude_ai_base_url(Some(&compat_id), ingress_url);
@@ -235,12 +257,14 @@ pub fn get_remote_session_url(session_id: &str, ingress_url: Option<&str>) -> St
 }
 
 /// `buildBridgeConnectUrl` (`bridgeStatusUtil.ts:39-45`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_bridge_connect_url(environment_id: &str, ingress_url: Option<&str>) -> String {
     let base = get_claude_ai_base_url(None, ingress_url);
     format!("{base}/code?bridge={environment_id}")
 }
 
 /// `buildBridgeSessionUrl` (`bridgeStatusUtil.ts:52-58`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_bridge_session_url(
     session_id: &str,
     environment_id: &str,
@@ -253,16 +277,19 @@ pub fn build_bridge_session_url(
 }
 
 /// `wrapWithOsc8Link` (`bridgeStatusUtil.ts:161-163`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn wrap_with_osc8_link(text: &str, url: &str) -> String {
     format!("\x1b]8;;{url}\x07{text}\x1b]8;;\x07")
 }
 
 /// `buildIdleFooterText` (`bridgeStatusUtil.ts:144-146`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_idle_footer_text(url: &str) -> String {
     format!("Code everywhere with the Claude app or {url}")
 }
 
 /// `buildActiveFooterText` (`bridgeStatusUtil.ts:149-151`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_active_footer_text(url: &str) -> String {
     format!("Continue coding in the Claude app or {url}")
 }
@@ -273,6 +300,7 @@ pub fn build_active_footer_text(url: &str) -> String {
 
 /// `Number.prototype.toString` shape for the values legacy interpolates
 /// (`js_number` in `rust/bridge_main.rs:673`, same contract).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_number(value: f64) -> String {
     if value.is_finite() && value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
         format!("{}", value as i64)
@@ -283,6 +311,7 @@ pub fn js_number(value: f64) -> String {
 
 /// `formatDuration` (`src/utils/format.ts:34-105`) with legacy's default
 /// options (`hideTrailingZeros` / `mostSignificantOnly` unset).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_duration(ms: f64) -> String {
     if ms < 60_000.0 {
         if ms == 0.0 {
@@ -328,6 +357,7 @@ pub fn format_duration(ms: f64) -> String {
 /// Remove ANSI CSI and OSC sequences, mirroring `strip-ansi` for the shapes
 /// this module produces (SGR colors and OSC 8 hyperlinks). Used by
 /// [`string_width`] / [`count_visual_lines`] (`bridgeUI.ts:96-113`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -367,6 +397,7 @@ pub fn strip_ansi(input: &str) -> String {
 
 /// Zero-width codepoints: controls, combining marks, variation selectors,
 /// joiners, BOM. Matches the families `stringWidth.ts:isZeroWidth` handles.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_zero_width(cp: u32) -> bool {
     if cp <= 0x1f || (0x7f..=0x9f).contains(&cp) {
         return true;
@@ -402,6 +433,7 @@ fn is_zero_width(cp: u32) -> bool {
 /// East Asian Wide / Fullwidth ranges (the subset that appears in titles and
 /// paths). `eastAsianWidth(..., { ambiguousAsWide: false })` treats ambiguous
 /// characters as narrow, so `·`, `×`, `—`, `…` are *not* in this table.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_wide(cp: u32) -> bool {
     matches!(cp,
         0x1100..=0x115f
@@ -424,10 +456,12 @@ fn is_wide(cp: u32) -> bool {
 /// Emoji-presentation bases that `stringWidth.ts` measures as two columns
 /// (`getEmojiWidth`). `U+2714` (`✔`, used in the ready indicator) lives in the
 /// 0x2600 block and is matched by `emoji-regex`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_emoji(cp: u32) -> bool {
     matches!(cp, 0x2600..=0x27bf | 0x1f1e6..=0x1f1ff)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn char_width(c: char) -> usize {
     let cp = c as u32;
     if is_zero_width(cp) {
@@ -447,6 +481,7 @@ fn char_width(c: char) -> usize {
 /// walk legacy performs through `Bun.stringWidth`: single emoji and CJK match,
 /// while ZWJ sequences (e.g. 👩‍💻) may over-count. The only strings this module
 /// measures are status text, titles, and tool summaries.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn string_width(input: &str) -> usize {
     if input.is_empty() {
         return 0;
@@ -466,6 +501,7 @@ pub fn string_width(input: &str) -> usize {
 /// Split into grapheme-ish clusters: a base character plus any following
 /// zero-width / extending codepoints. Enough for width-accurate truncation of
 /// paths, titles, and CJK text.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn grapheme_slices(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
@@ -491,6 +527,7 @@ fn grapheme_slices(text: &str) -> Vec<&str> {
 
 /// `truncateToWidth` (`src/utils/truncate.ts:70-83`) / `truncatePrompt`
 /// (`bridgeStatusUtil.ts:31`). Appends `…` when the text is cut.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn truncate_to_width(text: &str, max_width: usize) -> String {
     if string_width(text) <= max_width {
         return text.to_string();
@@ -526,11 +563,13 @@ pub fn truncate_to_width(text: &str, max_width: usize) -> String {
 }
 
 /// `truncatePrompt` alias (`bridgeStatusUtil.ts:31`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn truncate_prompt(text: &str, max_width: usize) -> String {
     truncate_to_width(text, max_width)
 }
 
 /// `countVisualLines` (`bridgeUI.ts:95-115`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn count_visual_lines(text: &str, columns: usize) -> i64 {
     let cols = if columns == 0 { 80 } else { columns };
     let mut count: i64 = 0;
@@ -550,6 +589,7 @@ pub fn count_visual_lines(text: &str, columns: usize) -> i64 {
 }
 
 /// `timestamp()` (`bridgeStatusUtil.ts:23-29`), local time `HH:MM:SS`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn timestamp() -> String {
     OffsetDateTime::now_utc()
         .format(&time::macros::format_description!(
@@ -566,6 +606,7 @@ pub fn timestamp() -> String {
 /// in a non-TTY or under `NO_COLOR`); `Ansi` matches level ≥ 1 for the basic
 /// colors used here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ColorMode {
     Plain,
     Ansi,
@@ -573,6 +614,7 @@ pub enum ColorMode {
 
 impl ColorMode {
     /// `supports-color`'s decision order for the flags this module honours.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn detect() -> ColorMode {
         if let Some(v) = std::env::var_os("FORCE_COLOR") {
             let s = v.to_string_lossy();
@@ -605,6 +647,7 @@ impl ColorMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum StyleOp {
     Dim,
     Italic,
@@ -616,6 +659,7 @@ enum StyleOp {
 }
 
 impl StyleOp {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn open(self) -> &'static str {
         match self {
             StyleOp::Dim => "\x1b[2m",
@@ -643,12 +687,14 @@ impl StyleOp {
 /// A chainable chalk-style builder. `style.dim().italic().paint(text)` is
 /// `chalk.dim.italic(text)`.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Style {
     mode: ColorMode,
     ops: Vec<StyleOp>,
 }
 
 impl Style {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(mode: ColorMode) -> Self {
         Self {
             mode,
@@ -715,6 +761,7 @@ impl Style {
 
 /// Chalk's `stringEncaseCRLFWithFirstIndex`: each logical line is individually
 /// wrapped, and `\r\n` is kept together (the `\r` belongs to the break).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn beg_lines(body: &str, open_all: &str, close_all: &str) -> String {
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len() + 8);
@@ -753,12 +800,14 @@ fn beg_lines(body: &str, open_all: &str, close_all: &str) -> String {
 
 /// Async `qrcode.toString(url)` seam (`bridgeUI.ts:37-40`). Implementations
 /// return the non-empty lines in order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait QrGenerator: Send + Sync {
     fn generate(&self, url: &str) -> Result<Vec<String>, String>;
 }
 
 /// Default: no encoder available, so no lines. This is the same visible output
 /// as legacy when generation fails (the failure path also skips rendering).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct NoQrGenerator;
 
 impl QrGenerator for NoQrGenerator {
@@ -768,6 +817,7 @@ impl QrGenerator for NoQrGenerator {
 }
 
 /// Test/diagnostic generator returning fixed lines.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct StaticQr {
     pub lines: Vec<String>,
 }
@@ -779,6 +829,7 @@ impl QrGenerator for StaticQr {
 }
 
 /// Generator that always fails, to exercise the legacy `catch` path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FailingQr {
     pub error: String,
 }
@@ -797,6 +848,7 @@ impl QrGenerator for FailingQr {
 /// the remaining fields are seams that replace process globals
 /// (`process.stdout.columns`, `Date.now`, `process.env.USER_TYPE`,
 /// `MACRO.VERSION`) and the async QR/timer machinery.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeUiOptions {
     pub verbose: bool,
     /// Sink for every `write(...)` call. Defaults to stdout.
@@ -817,6 +869,7 @@ pub struct BridgeUiOptions {
     pub qr_generator: Arc<dyn QrGenerator>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn default_write(text: &str) {
     use std::io::Write;
     let mut stdout = std::io::stdout();
@@ -826,6 +879,7 @@ fn default_write(text: &str) {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn default_now_ms() -> i64 {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => duration.as_millis() as i64,
@@ -855,6 +909,7 @@ impl Default for BridgeUiOptions {
 }
 
 impl BridgeUiOptions {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(verbose: bool) -> Self {
         Self {
             verbose,
@@ -864,6 +919,7 @@ impl BridgeUiOptions {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct State {
     status_line_count: i64,
     current_state: StatusState,
@@ -927,6 +983,7 @@ impl Default for State {
 /// `bridge_main::BridgeLogger` trait shape (`&self + Send + Sync`) so wiring is
 /// a delegation impl. Callbacks (`write`, `debug`, `qr_generator`) must not
 /// re-enter this logger.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeUiLogger {
     verbose: bool,
     write: Arc<dyn Fn(&str) + Send + Sync>,
@@ -942,11 +999,13 @@ pub struct BridgeUiLogger {
 }
 
 /// `createBridgeLogger` (`bridgeUI.ts:42`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_bridge_logger(options: BridgeUiOptions) -> BridgeUiLogger {
     BridgeUiLogger::new(options)
 }
 
 impl BridgeUiLogger {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(options: BridgeUiOptions) -> Self {
         Self {
             verbose: options.verbose,

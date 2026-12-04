@@ -1,4 +1,4 @@
-
+﻿
 //! Session-list model and formatters, ported from `src/components/ResumeTask.tsx`
 //! (and the `LogSelector` helpers it overlaps).
 //!
@@ -48,12 +48,14 @@ use ratatui::text::Span;
 
 /// The `Updated` column header (`ResumeTask.tsx:23`), padded to the widest
 /// time string before rendering (`:195`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const UPDATED_HEADER: &str = "Updated";
 
 /// The two-space gap between the time column and the title
 /// (`ResumeTask.tsx:24`): the label template at `:170` emits
 /// `{paddedTime}  {title}` — two literal spaces, not `' · '` as
 /// `formatLogMetadata` uses on the `LogSelector` side.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const COLUMN_GAP: &str = "  ";
 
 /// The initial `focusedIndex` as legacy stores it (`ResumeTask.tsx:41`):
@@ -69,6 +71,7 @@ pub const FOCUSED_INDEX_INITIAL: usize = 1;
 /// title (1) + marginY (2) + header (1) + footer (1) = 7. Carried as the
 /// same named constant so a future interactive port can share the same
 /// arithmetic when it computes `maxVisibleOptions`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const LAYOUT_OVERHEAD: usize = 7;
 
 /// `maxVisibleOptions` (`ResumeTask.tsx:178`):
@@ -77,6 +80,7 @@ pub const LAYOUT_OVERHEAD: usize = 7;
 /// `Math.max(1, …)` floor applied to the outer expression. `rows` is the
 /// terminal row count (`useTerminalSize().rows`). `sessions_len` is the
 /// filtered-and-sorted session count.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn max_visible_options(sessions_len: usize, rows: usize, is_embedded: bool) -> usize {
     let capped = if is_embedded {
         sessions_len
@@ -98,6 +102,7 @@ pub fn show_scroll_position(sessions_len: usize, max_visible: usize) -> bool {
 /// `ResumeTask.tsx:166-171` builds the `Select` option label
 /// (`{paddedTime}  {title}`, time padded to the widest entry's width via
 /// `String.prototype.padEnd`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resume_row_label(time_string: &str, title: &str, max_time_width: usize) -> String {
     format!(
         "{}{}{}",
@@ -111,6 +116,7 @@ pub fn resume_row_label(time_string: &str, title: &str, max_time_width: usize) -
 /// header itself competing for the width (`ResumeTask.tsx:160`:
 /// `Math.max(UPDATED_STRING.length, ...sessionMetadata.map(m =>
 /// m.timeString.length))`). Width, not char count.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn max_time_string_width(time_strings: &[&str]) -> usize {
     time_strings
         .iter()
@@ -124,6 +130,7 @@ pub fn max_time_string_width(time_strings: &[&str]) -> usize {
 /// The header row label (`ResumeTask.tsx:195`): `Updated` padded to the
 /// same width as the time column, then the two-space gap, then
 /// `Session Title`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn header_row_label(max_time_width: usize) -> String {
     format!(
         "{}{}Session Title",
@@ -137,6 +144,7 @@ pub fn header_row_label(max_time_width: usize) -> String {
 /// the same way `truncate.ts`'s width-aware helpers measure. If the
 /// string already meets or exceeds `width` it is returned unchanged —
 /// `padEnd` never truncates.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn pad_end(text: &str, width: usize) -> String {
     let current = Span::raw(text).width();
     if current >= width {
@@ -201,6 +209,7 @@ pub fn format_relative_time_narrow(delta_seconds: i64) -> String {
 /// [`crate::attachments::format_file_size`] for the measured divergence
 /// note (naive `{:.1}` multiplies before dividing back out, yielding
 /// `10KB` for 1024).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_file_size(size_in_bytes: f64) -> String {
     crate::attachments::format_file_size(size_in_bytes)
 }
@@ -220,6 +229,7 @@ pub fn format_file_size(size_in_bytes: f64) -> String {
 /// timestamps keep insertion order (`Array.prototype.sort` is stable in
 /// the engines legacy runs on); the Rust caller's `sort_by` is stable
 /// too, so the tie case agrees.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn newest_first(a_modified_ms: u64, b_modified_ms: u64) -> std::cmp::Ordering {
     b_modified_ms.cmp(&a_modified_ms)
 }
@@ -392,6 +402,7 @@ impl TeleportLoadState {
     /// The raw loader message while the error screen is up
     /// (`ResumeTask.tsx:129`). Never rendered as-is: the screen shows
     /// [`classify_load_error`]'s guidance instead.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }

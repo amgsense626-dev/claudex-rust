@@ -1,4 +1,4 @@
-//! AWS `application/vnd.amazon.eventstream` framing — the transport Bedrock
+﻿//! AWS `application/vnd.amazon.eventstream` framing — the transport Bedrock
 //! actually puts on the wire for a streaming `Converse`/`InvokeModelWithResponse
 //! Stream` call.
 //!
@@ -53,6 +53,7 @@ use serde_json::{Value, json};
 /// The content type Bedrock uses for its event-stream responses. Checked by the
 /// transport before it hands bytes to [`EventStreamDecoder`], because AWS also
 /// answers a non-streaming request with plain JSON on the same endpoint.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const EVENT_STREAM_CONTENT_TYPE: &str = "application/vnd.amazon.eventstream";
 
 /// Smithy event-stream header type codes.
@@ -169,6 +170,7 @@ impl EventStreamDecoder {
 
     /// Lower the frame ceiling (tests, or a caller that knows its model's
     /// maximum event size).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
         self.max_frame_bytes = max_frame_bytes.max(PREAMBLE_BYTES + MIN_TRAILER_BYTES);
         self
@@ -457,6 +459,7 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// Encode one model-payload frame (`:event-type: chunk`, the real
 /// `InvokeModelWithResponseStream` member name — see
 /// [`frame_to_json_event`], which also accepts the older `response` spelling).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn encode_frame(event_type: &str, payload: &[u8]) -> Vec<u8> {
     let mut headers = Vec::new();
     write_string_header(&mut headers, ":message-type", "event");
@@ -468,6 +471,7 @@ pub fn encode_frame(event_type: &str, payload: &[u8]) -> Vec<u8> {
 /// Encode one capture-faithful `chunk` frame, the shape
 /// `InvokeModelWithResponseStream` actually puts on the wire: the Anthropic
 /// event JSON is base64-wrapped in the `bytes` member of the `PayloadPart`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn encode_chunk_frame(event_json: &str) -> Vec<u8> {
     let payload = json!({ "bytes": base64_encode(event_json.as_bytes()) });
     encode_frame("chunk", payload.to_string().as_bytes())
@@ -476,6 +480,7 @@ pub fn encode_chunk_frame(event_json: &str) -> Vec<u8> {
 /// Encode one shaped Bedrock exception frame (`:message-type: exception` plus
 /// the `:exception-type` name), which is how Bedrock reports a model or
 /// throttling error mid-stream.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn encode_exception_frame(exception_type: &str, payload: &[u8]) -> Vec<u8> {
     let mut headers = Vec::new();
     write_string_header(&mut headers, ":message-type", "exception");
@@ -488,6 +493,7 @@ pub fn encode_exception_frame(exception_type: &str, payload: &[u8]) -> Vec<u8> {
 /// reports a rejection that has no shaped member (a throttle at the edge, a
 /// capacity error). The SDK turns this into an `Error` named by `:error-code`
 /// and worded by `:error-message` (`getUnmarshalledStream.js:18-22`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn encode_error_frame(error_code: &str, error_message: &str) -> Vec<u8> {
     let mut headers = Vec::new();
     write_string_header(&mut headers, ":message-type", "error");
@@ -496,6 +502,7 @@ pub fn encode_error_frame(error_code: &str, error_message: &str) -> Vec<u8> {
     encode_frame_with_headers(&headers, &[])
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn write_string_header(headers: &mut Vec<u8>, name: &str, value: &str) {
     headers.push(name.len() as u8);
     headers.extend_from_slice(name.as_bytes());
@@ -504,6 +511,7 @@ fn write_string_header(headers: &mut Vec<u8>, name: &str, value: &str) {
     headers.extend_from_slice(value.as_bytes());
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn encode_frame_with_headers(headers: &[u8], payload: &[u8]) -> Vec<u8> {
     let total = PREAMBLE_BYTES + headers.len() + payload.len() + MIN_TRAILER_BYTES;
     let mut frame = Vec::with_capacity(total);
@@ -664,6 +672,7 @@ fn base64_decode(text: &str) -> Result<Vec<u8>> {
 
 /// Minimal base64 encoder for the `bytes` blob, so a fixture can produce the
 /// exact payload shape `PayloadPart` carries without a second dependency.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);

@@ -1,4 +1,4 @@
-//! `/doctor`'s interactive Diagnostics pane.
+﻿//! `/doctor`'s interactive Diagnostics pane.
 //!
 //! The headless command keeps the exhaustive text report; this pane mirrors the
 //! compact `Doctor.tsx` surface users see in the TUI.
@@ -13,6 +13,7 @@ pub const DISMISS_MESSAGE: &str = "Claude Code diagnostics dismissed";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DoctorDialogOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Redraw,
     Close,
     Ignore,
@@ -30,6 +31,7 @@ impl DoctorDialogState {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn lines(&self) -> &[String] {
         &self.lines
     }

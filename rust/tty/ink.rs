@@ -1,4 +1,4 @@
-//! Ink-compatible renderer: a port of `src/ink/{screen,output,log-update,
+﻿//! Ink-compatible renderer: a port of `src/ink/{screen,output,log-update,
 //! terminal,optimizer}.ts`.
 //!
 //! The legacy TUI is React/Ink. Its terminal bytes come from a pipeline that is
@@ -300,6 +300,7 @@ pub(crate) enum CellWidth {
     Narrow,
     Wide,
     SpacerTail,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     SpacerHead,
 }
 
@@ -486,6 +487,7 @@ impl Screen {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn clear_region(&mut self, rect: Rect) {
         let start_x = rect.x.max(0);
         let start_y = rect.y.max(0);
@@ -527,6 +529,7 @@ impl Screen {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) struct Clip {
     pub x1: Option<i32>,
     pub x2: Option<i32>,
@@ -534,6 +537,7 @@ pub(crate) struct Clip {
     pub y2: Option<i32>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn intersect_clip(parent: Option<Clip>, child: Clip) -> Clip {
     let Some(parent) = parent else {
         return child;
@@ -546,6 +550,7 @@ fn intersect_clip(parent: Option<Clip>, child: Clip) -> Clip {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn max_defined(a: Option<i32>, b: Option<i32>) -> Option<i32> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -555,6 +560,7 @@ fn max_defined(a: Option<i32>, b: Option<i32>) -> Option<i32> {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn min_defined(a: Option<i32>, b: Option<i32>) -> Option<i32> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -566,6 +572,7 @@ fn min_defined(a: Option<i32>, b: Option<i32>) -> Option<i32> {
 
 /// A styled run: the exact text, style ID and hyperlink to place at `(x, y)`.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) struct StyledRun {
     pub text: String,
     pub style_id: u32,
@@ -573,6 +580,7 @@ pub(crate) struct StyledRun {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum Op {
     Write {
         x: i32,
@@ -584,6 +592,7 @@ enum Op {
     Unclip,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) struct Output {
     width: i32,
     height: i32,
@@ -592,6 +601,7 @@ pub(crate) struct Output {
 }
 
 impl Output {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub(crate) fn new(width: i32, height: i32) -> Self {
         Self {
             width,
@@ -657,6 +667,7 @@ impl Output {
 }
 
 /// Flatten runs into grapheme clusters with their style and link.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct Cluster {
     text: String,
     width: i32,
@@ -664,6 +675,7 @@ struct Cluster {
     hyperlink: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn flatten_runs(runs: &[StyledRun]) -> Vec<Cluster> {
     let mut clusters = Vec::new();
     for run in runs {
@@ -690,6 +702,7 @@ fn flatten_runs(runs: &[StyledRun]) -> Vec<Cluster> {
 
 /// A grapheme's terminal width with Ink's control-character rule: C0 controls
 /// and DEL occupy no cell (a tab is width 0 to `Bun.stringWidth`, not a stop).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn cluster_width(text: &str) -> i32 {
     let Some(first) = text.chars().next() else {
         return 0;
@@ -703,6 +716,7 @@ fn cluster_width(text: &str) -> i32 {
 
 /// `stringWidth` for the classes the renderer measures, sharing the cluster
 /// rule above so layout and cell writing cannot disagree.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn measure_width(text: &str) -> usize {
     let boundaries = super::cursor::grapheme_boundaries(text);
     let mut byte_offsets: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
@@ -715,6 +729,7 @@ pub(crate) fn measure_width(text: &str) -> usize {
         .sum()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn write_runs(screen: &mut Screen, mut x: i32, y: i32, runs: &[StyledRun], clip: Option<Clip>) {
     let mut clusters = flatten_runs(runs);
     let mut lines: Vec<Vec<Cluster>> = vec![Vec::new()];
@@ -789,6 +804,7 @@ fn write_runs(screen: &mut Screen, mut x: i32, y: i32, runs: &[StyledRun], clip:
 
 /// `sliceAnsi(line, from, to)` in display columns. Wide glyphs that cross the
 /// right edge are retried one column earlier, matching Output.get().
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn slice_clusters(line: Vec<Cluster>, x: i32, clip_x1: i32, clip_x2: i32) -> Vec<Cluster> {
     let from = if x < clip_x1 { clip_x1 - x } else { 0 };
     let width: i32 = line.iter().map(|cluster| cluster.width).sum();
@@ -822,6 +838,7 @@ fn slice_clusters(line: Vec<Cluster>, x: i32, clip_x1: i32, clip_x2: i32) -> Vec
     out
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn write_cluster(screen: &mut Screen, offset_x: &mut i32, y: i32, cluster: &Cluster) {
     if cluster.text == "\t" {
         let stop = 8;
@@ -1009,6 +1026,7 @@ pub(crate) enum Patch {
     Stdout(String),
     Clear(i32),
     ClearTerminal,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     CursorHide,
     CursorShow,
     CursorMove(i32, i32),
@@ -1025,6 +1043,7 @@ pub(crate) struct Frame {
     pub viewport_height: i32,
     pub cursor_x: i32,
     pub cursor_y: i32,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub cursor_visible: bool,
 }
 

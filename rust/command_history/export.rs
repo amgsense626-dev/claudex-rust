@@ -1,4 +1,4 @@
-//! Export and import command history to/from JSON.
+﻿//! Export and import command history to/from JSON.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use super::database::CommandEntry;
 
 /// Serializable format for export.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HistoryExport {
     pub version: u32,
     pub exported_at: i64,
@@ -16,6 +17,7 @@ pub struct HistoryExport {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ExportedCommand {
     pub command: String,
     pub timestamp: i64,
@@ -41,6 +43,7 @@ impl From<CommandEntry> for ExportedCommand {
 }
 
 /// Export command history to JSON file.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn export_history(entries: &[CommandEntry], path: impl AsRef<Path>) -> Result<()> {
     let export = HistoryExport {
         version: 1,
@@ -59,6 +62,7 @@ pub fn export_history(entries: &[CommandEntry], path: impl AsRef<Path>) -> Resul
 }
 
 /// Import command history from JSON file.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn import_history(path: impl AsRef<Path>) -> Result<Vec<ExportedCommand>> {
     let json = fs::read_to_string(path.as_ref()).context("Failed to read import file")?;
 

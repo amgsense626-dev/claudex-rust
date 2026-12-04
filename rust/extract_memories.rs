@@ -1,4 +1,4 @@
-
+﻿
 //! Turn-end memory extraction — the `src/services/extractMemories/` lifecycle.
 //!
 //! Port of `extractMemories.ts` (615 raw lines) plus `prompts.ts` (154). The
@@ -718,6 +718,7 @@ pub fn format_memory_manifest(memories: &[MemoryHeader]) -> String {
 /// `SELECT_MEMORIES_SYSTEM_PROMPT` (`findRelevantMemories.ts:18-24`),
 /// byte-for-byte. The selector returns filenames, never paths, so a memory the
 /// scan did not produce cannot be surfaced even if the model invents it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SELECT_MEMORIES_SYSTEM_PROMPT: &str = "You are selecting memories that will be useful to Claude Code as it processes a user's query. You will be given the user's query and a list of available memory files with their filenames and descriptions.
 
 Return a list of filenames for the memories that will clearly be useful to Claude Code as it processes the user's query (up to 5). Only include memories that you are certain will be helpful based on their name and description.
@@ -730,6 +731,7 @@ Return a list of filenames for the memories that will clearly be useful to Claud
 /// JSON schema (`findRelevantMemories.ts:98-122`); the request shape stays at
 /// the implementation and this seam carries only the two strings, so the local
 /// selection logic is testable without a provider.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait MemorySelector: Send + Sync {
     /// Return the response text, which must be a
     /// `{"selected_memories": [filename, ...]}` document.
@@ -740,6 +742,7 @@ pub trait MemorySelector: Send + Sync {
 /// transport: build the manifest prompt, ask the selector, then keep only
 /// filenames the scan produced. A selector error is legacy's `catch` — an
 /// empty list, never an error surfaced to the turn.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn select_relevant_memory_filenames(
     query: &str,
     memories: &[MemoryHeader],
@@ -766,6 +769,7 @@ pub fn select_relevant_memory_filenames(
 /// The JSON half of `selectRelevantMemories` (`:129-130`): parse
 /// `selected_memories`, then filter through the scan's filename set in the
 /// model's order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_selected_memories(text: &str, valid: &HashSet<&str>) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
@@ -786,6 +790,7 @@ fn parse_selected_memories(text: &str, valid: &HashSet<&str>) -> Vec<String> {
 /// call so its five slots are spent on fresh candidates, then return the
 /// selected files as `(absolute path, mtime)`. `MEMORY.md` is excluded by
 /// [`scan_memory_files`], matching the scan.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_relevant_memories(
     query: &str,
     memory_dir: &Path,

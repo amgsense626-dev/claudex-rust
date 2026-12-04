@@ -1,4 +1,4 @@
-
+﻿
 //! Legacy tool-progress payloads (D7).
 //!
 //! Legacy carries a `data` object on every in-process `progress` message
@@ -37,11 +37,16 @@ use std::collections::VecDeque;
 /// `data.type` discriminators (the legacy literal strings).
 pub const BASH_PROGRESS: &str = "bash_progress";
 pub const POWERSHELL_PROGRESS: &str = "powershell_progress";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const WAITING_FOR_TASK: &str = "waiting_for_task";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SKILL_PROGRESS: &str = "skill_progress";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const AGENT_PROGRESS: &str = "agent_progress";
 /// WebSearch adapter progress (`bingAdapter.ts:47`, `:95-99`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const QUERY_UPDATE: &str = "query_update";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SEARCH_RESULTS_RECEIVED: &str = "search_results_received";
 
 /// `#updateProgress` keeps at most this many recent lines
@@ -80,6 +85,7 @@ pub struct ShellProgressData {
 impl ShellProgressData {
     /// The `data` object exactly as legacy builds it. `undefined` fields are
     /// dropped by `JSON.stringify`, so `None` omits the key.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         let mut object = Map::new();
         object.insert("type".into(), Value::String(self.kind.clone()));
@@ -129,6 +135,7 @@ pub struct WaitingForTask {
 }
 
 impl WaitingForTask {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         let mut object = Map::new();
         object.insert("type".into(), Value::String(WAITING_FOR_TASK.into()));
@@ -150,6 +157,7 @@ pub struct SearchProgress {
 }
 
 impl SearchProgress {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn query_update(query: impl Into<String>) -> Self {
         Self {
             kind: QUERY_UPDATE.into(),
@@ -189,6 +197,7 @@ pub struct SkillProgress {
 }
 
 impl SkillProgress {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         let mut object = Map::new();
         object.insert("message".into(), self.message.clone());
@@ -210,6 +219,7 @@ pub struct AgentProgress {
 }
 
 impl AgentProgress {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         let mut object = Map::new();
         object.insert("message".into(), self.message.clone());
@@ -227,12 +237,14 @@ impl AgentProgress {
 pub enum Payload {
     Shell(Box<ShellProgressData>),
     WaitingForTask(WaitingForTask),
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Search(SearchProgress),
     Skill(SkillProgress),
     Agent(AgentProgress),
 }
 
 impl Payload {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         match self {
             Payload::Shell(data) => data.to_json(),
@@ -257,6 +269,7 @@ impl Payload {
 /// `"elapsedTimeSeconds": 2`). `js_number_to_string` is the crate's existing
 /// JS-number formatter (`format.rs:46`), so the progress payload and the rest
 /// of the wire agree on number spelling.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn json_number(value: f64) -> Value {
     if !value.is_finite() {
         return Value::Null;
@@ -281,6 +294,7 @@ pub fn publish_thread_payload(payload: Payload) {
 }
 
 /// Drain the payload published by the current tick.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn take_thread_payload() -> Option<Payload> {
     THREAD_PAYLOAD.with(|slot| slot.borrow_mut().take())
 }

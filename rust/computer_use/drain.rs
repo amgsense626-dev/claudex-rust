@@ -1,4 +1,4 @@
-//! Port of `src/utils/computerUse/drainRunLoop.ts`.
+﻿//! Port of `src/utils/computerUse/drainRunLoop.ts`.
 //!
 //! Swift's four `@MainActor` async methods (`captureExcluding`, `captureRegion`,
 //! `apps.listInstalled`, `resolvePrepareCapture`) and the enigo `key()`/`keys()`
@@ -84,6 +84,7 @@ impl PumpState {
         self.slot().ticks += 1;
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn pending(&self) -> i64 {
         self.slot().pending
     }
@@ -206,6 +207,7 @@ where
 
 /// A [`DrainEnv`] over the real OS: darwin-only pumping, the shared process
 /// pump, and the legacy 30s budget.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SystemDrainEnv {
     pump: Arc<PumpState>,
     darwin: bool,
@@ -213,6 +215,7 @@ pub struct SystemDrainEnv {
 }
 
 impl SystemDrainEnv {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self {
             pump: Arc::clone(process_pump()),

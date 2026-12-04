@@ -1,4 +1,4 @@
-//! `src/utils/markdownConfigLoader.ts` — the shared Markdown configuration
+﻿//! `src/utils/markdownConfigLoader.ts` — the shared Markdown configuration
 //! loader: which `.claude` generations exist, how a project's ancestor
 //! directories are walked, how frontmatter tool lists are normalised, and how
 //! a description is recovered from a Markdown body.
@@ -391,6 +391,7 @@ pub fn resolve_stop_boundary_in(cwd: &Path, session_root: &Path) -> Option<PathB
 /// git boundary, so the repository root itself is probed and nothing above it
 /// is. The walk also probes the filesystem root once, exactly like legacy's
 /// loop, which ends on `parent === current` (`:281-283`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_project_dirs_up_to_home(subdir: &str, cwd: &Path) -> Vec<PathBuf> {
     get_project_dirs_up_to_home_in(subdir, cwd, home_dir().as_deref(), None)
 }
@@ -398,6 +399,7 @@ pub fn get_project_dirs_up_to_home(subdir: &str, cwd: &Path) -> Vec<PathBuf> {
 /// [`get_project_dirs_up_to_home`] with the home and session root supplied by
 /// the caller, so a test never reads the operator's real home and an owner can
 /// hand in [`crate::config::home_dir`] rather than a second resolution rule.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_project_dirs_up_to_home_in(
     subdir: &str,
     cwd: &Path,
@@ -569,6 +571,7 @@ pub struct MarkdownSourceGates {
 }
 
 impl MarkdownSourceGates {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const ALL: Self = Self {
         managed: true,
         user: true,
@@ -880,6 +883,7 @@ pub fn config_markdown_files(inputs: &MarkdownRootInputs<'_>) -> Vec<PathBuf> {
 /// `homedir()` as legacy resolves it: `USERPROFILE` while non-empty, then the
 /// known folder (`src/utils/envUtils.ts:10`; the same order
 /// `config::home_dir` implements in `rust/config.rs:25-40`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .filter(|value| !value.is_empty())

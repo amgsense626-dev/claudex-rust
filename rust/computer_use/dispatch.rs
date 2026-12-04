@@ -1,4 +1,4 @@
-
+﻿
 //! Port of the `packages/@ant/computer-use-mcp/src/toolCalls.ts` dispatch table
 //! (`dispatchAction`, `:3394-3475`) — the handler half of the in-process CU
 //! server.
@@ -341,6 +341,7 @@ fn as_record(args: &Value) -> Map<String, Value> {
     args.as_object().cloned().unwrap_or_default()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn require_number(a: &Map<String, Value>, key: &str) -> Result<f64, String> {
     match a.get(key).and_then(Value::as_f64) {
         Some(value) if value.is_finite() => Ok(value),

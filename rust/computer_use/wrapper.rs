@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/computerUse/wrapper.tsx` — the computer-use call
 //! dispatcher.
 //!
@@ -579,6 +579,7 @@ pub struct GrantedApp {
 
 impl GrantedApp {
     /// The shape a caller that only has a bundle id can build honestly.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(bundle_id: impl Into<String>, display_name: impl Into<String>) -> Self {
         Self {
             bundle_id: bundle_id.into(),
@@ -593,6 +594,7 @@ impl GrantedApp {
 /// `bindSessionContext` only when the ctx supplies no `formatLockHeldMessage`;
 /// [`SessionContext`] always installs `formatLockHeld` (`wrapper.tsx:227`), so
 /// this is the fallback seen only by a ctx built without one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_LOCK_HELD_MESSAGE: &str = "Another Claude session is currently using the computer. Wait for that session to finish, or find a non-computer-use approach.";
 
 /// `formatLockHeld` (`wrapper.tsx:56-58`).
@@ -685,6 +687,7 @@ pub trait CuLockEnv: Send + Sync {
     /// `tryAcquireComputerUseLock()` (`computerUseLock.ts:148`).
     fn try_acquire(&self) -> Result<AcquireResult, String>;
     /// `isLockHeldLocally()` — the handle's local flag, shared with `cleanup`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn is_held_locally(&self) -> bool;
 }
 
@@ -763,6 +766,7 @@ pub struct SessionContext {
 impl SessionContext {
     /// A context over every injectable piece. The general constructor.
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
         cu_lock: Arc<dyn CuLockEnv>,
         app_state: Arc<Mutex<ComputerUseMcpState>>,
@@ -1390,6 +1394,7 @@ impl WrapperDispatcher {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn ctx(&self) -> &Arc<SessionContext> {
         &self.ctx
     }
@@ -1744,6 +1749,7 @@ pub struct CuDeniedApp {
 /// `wrapper.tsx:268-278` — MCP content blocks → Anthropic API blocks. CU emits
 /// only text and pre-sized JPEG, so the image arm is a direct base64 map (no
 /// resize); anything else coerces to empty text.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn map_to_api_blocks(content: &[CuContentBlock]) -> Vec<CuContentBlock> {
     content
         .iter()
@@ -1763,6 +1769,7 @@ pub fn map_to_api_blocks(content: &[CuContentBlock]) -> Vec<CuContentBlock> {
 
 /// A convenience constructor for the coordinate mode a session dispatches with
 /// (`wrapper.tsx:235`, `getChicagoCoordinateMode`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn dispatch_coordinate_mode() -> CoordinateMode {
     crate::computer_use::gates::get_chicago_coordinate_mode()
 }

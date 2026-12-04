@@ -1,4 +1,4 @@
-
+﻿
 //! `src/bridge/trustedDevice.ts` — trusted-device token source for bridge
 //! (remote-control) sessions.
 //!
@@ -77,6 +77,7 @@ fn js_truthy(value: Option<&str>) -> bool {
 /// JS truthiness for a JSON value, for the `data?.trustedDeviceToken` test at
 /// `:79`. `null`, `false`, `0`, `0n`, `""` and `undefined` (absent) are falsy;
 /// every object and array is truthy, including `[]` and `{}`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_truthy_value(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -129,6 +130,7 @@ pub fn token_for_request(
 /// logout, and a cached token must be dropped whether or not enforcement is on —
 /// contrast [`forget_credential`], which returns early when the gate is off.
 /// That asymmetry is the whole of `LogoutOutcome.cache_cleared`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_token_cache(cache: &mut MemoizedToken) {
     cache.clear();
 }
@@ -136,6 +138,7 @@ pub fn clear_token_cache(cache: &mut MemoizedToken) {
 /// What `clearTrustedDeviceToken` (`trustedDevice.ts:72-87`) does to a storage
 /// document.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ForgetOutcome {
     /// `Some(doc)` when `secureStorage.update(doc)` must be called, i.e. when
     /// `:79`'s `if (data?.trustedDeviceToken)` passed. `None` means no write.
@@ -158,6 +161,7 @@ pub struct ForgetOutcome {
 ///    string survives logout.
 /// 3. The cache clear at `:86` is outside the `try`, so it runs even when the
 ///    read throws.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn forget_credential(gate_enabled: bool, storage: StorageRead) -> ForgetOutcome {
     if !gate_enabled {
         return ForgetOutcome {
@@ -205,6 +209,7 @@ pub fn forget_credential(gate_enabled: bool, storage: StorageRead) -> ForgetOutc
 /// The shape of `getSecureStorage().read()` as the callers see it: a document,
 /// nothing at all, or an exception.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum StorageRead {
     /// Read succeeded. `None` is a falsy result (`data?.` at `:79`, `!storageData`
     /// at `:184`).
@@ -222,6 +227,7 @@ pub enum StorageRead {
 /// log string verbatim; the arm is named here so the mapping cannot drift
 /// silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum EnrollmentStep {
     /// `:103-108` — `checkGate_CACHED_OR_BLOCKING` resolved false.
     GateOff,
@@ -261,6 +267,7 @@ pub enum EnrollmentStep {
 
 /// The parts of the HTTP response and storage round that a caller can observe.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnrollmentResponse<'a> {
     /// `true` when `axios.post` threw (`:160`).
     pub request_failed: bool,
@@ -282,6 +289,7 @@ pub struct EnrollmentResponse<'a> {
 impl<'a> EnrollmentResponse<'a> {
     /// A response that got as far as a `200` with a usable body and writable
     /// storage. Test shorthand; not a canned success — every arm stays reachable.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn enrolled(token: &str, device_id: Option<&str>) -> Self {
         Self {
             request_failed: false,
@@ -295,6 +303,7 @@ impl<'a> EnrollmentResponse<'a> {
 }
 
 /// Synthesize the `{ device_token, device_id }` response shape (`:145-148`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn body_of(token: Option<&str>, device_id: Option<&str>) -> Value {
     let mut map = serde_json::Map::new();
     if let Some(token) = token {
@@ -313,6 +322,7 @@ pub fn body_of(token: Option<&str>, device_id: Option<&str>) -> Value {
 /// a hard enrollment failure, not "close enough". Pinned separately from
 /// `decide_enrollment` because it is the one predicate here worth reading on its
 /// own.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn accept_enrollment_status(status: u16) -> bool {
     status == 200 || status == 201
 }
@@ -323,6 +333,7 @@ pub fn accept_enrollment_status(status: u16) -> bool {
 /// `:103` is `checkGate_CACHED_OR_BLOCKING`, which (unlike `isGateEnabled`) also
 /// consults the eval-harness overrides (`growthbook.ts:894-902`) — the caller
 /// owns that and passes the resolved boolean.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn decide_enrollment(
     gate_enabled: bool,
     env: &dyn Fn(&str) -> Option<String>,
@@ -409,6 +420,7 @@ pub fn decide_enrollment(
 /// [`TRUSTED_DEVICE_STORAGE_KEY`]; reading only the wire name is what `:174` does,
 /// so a body keyed the storage way is `MissingDeviceToken` — pinned by
 /// `response_body_token_reads_only_the_wire_name`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn response_body_token(body: &Value) -> Option<String> {
     body.get("device_token")
         .and_then(Value::as_str)
@@ -424,6 +436,7 @@ pub fn response_body_token(body: &Value) -> Option<String> {
 ///
 /// `home` is `hostname()` from `os` (`:3`); it is a parameter so this stays
 /// testable and so no real machine name is baked into the tree.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn enrollment_display_name(node_platform: &str, home: &str) -> String {
     format!("Claude Code on {home} · {node_platform}")
 }
@@ -431,6 +444,7 @@ pub fn enrollment_display_name(node_platform: &str, home: &str) -> String {
 /// Map a Rust `std::env::consts::OS` value onto Node's `process.platform`
 /// spelling, for [`enrollment_display_name`]. Unknown platforms are passed
 /// through rather than guessed at.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn node_platform_for(rust_os: &str) -> &str {
     match rust_os {
         "windows" => "win32",
@@ -472,6 +486,7 @@ impl MemoizedToken {
 
     /// `readStoredToken.cache?.clear?.()` — the optional-chained `?.` in legacy
     /// means the call can't throw; this one can't either.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn clear(&mut self) {
         self.slot = None;
     }

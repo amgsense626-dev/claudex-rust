@@ -1,4 +1,4 @@
-//! Interactive OAuth login-dialog state machine, ported from
+﻿//! Interactive OAuth login-dialog state machine, ported from
 //! `src/components/ConsoleOAuthFlow.tsx` (858 lines).
 //!
 //! This is the **dialog state machine** half of the port: the `OAuthStatus`
@@ -97,18 +97,22 @@ pub const PASTE_HERE_MSG: &str = "Paste code here if prompted > ";
 
 /// `about_to_retry` → next-state delay: `setTimeout(setOAuthStatus, 1000,
 /// …)` (`:145`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ABOUT_TO_RETRY_DELAY_MS: u64 = 1000;
 
 /// The paste affordance appears 3000 ms after the browser opens
 /// (`setTimeout(setShowPastePrompt, 3000, true)`, `:357`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SHOW_PASTE_PROMPT_DELAY_MS: u64 = 3000;
 
 /// The `(Copied!)` indicator resets 2000 ms after a copy
 /// (`setTimeout(setUrlCopied, 2000, false)`, `:189`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const URL_COPIED_RESET_MS: u64 = 2000;
 
 /// setup-token mode auto-exits 500 ms after success so the token renders
 /// before the dialog closes (`setTimeout(…, 500, …)`, `:443`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SETUP_TOKEN_AUTO_EXIT_MS: u64 = 500;
 
 /// The setup-token lifetime in seconds: `365 * 24 * 60 * 60` (`:361`).
@@ -181,6 +185,7 @@ pub enum FlowMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForceLoginMethod {
     ClaudeAi,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Console,
 }
 
@@ -240,6 +245,7 @@ pub enum OAuthStatus {
     WaitingForLogin { url: String },
     /// Got access token, creating API key (`:54-55`). Render arm only —
     /// see the module header.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     CreatingApiKey,
     /// Brief pause before the retry target renders (`:57-58`).
     AboutToRetry { next: Box<OAuthStatus> },
@@ -545,6 +551,7 @@ pub fn success_requires_enter(mode: FlowMode) -> bool {
 
 /// The paste-input width (`:118`): `columns - PASTE_HERE_MSG.length - 1`,
 /// floored at zero for narrow terminals.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn text_input_columns(terminal_columns: usize) -> usize {
     terminal_columns
         .saturating_sub(PASTE_HERE_MSG.len())
@@ -553,6 +560,7 @@ pub fn text_input_columns(terminal_columns: usize) -> usize {
 
 /// The baseURL step reserves 12 more columns for the path suffix
 /// (`Math.max(20, textInputColumns - 12)`, `:590`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn base_url_input_columns(terminal_columns: usize) -> usize {
     text_input_columns(terminal_columns)
         .saturating_sub(12)
@@ -704,6 +712,7 @@ impl ConsoleOAuthDriver {
         self.mode
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn force(&self) -> Option<ForceLoginMethod> {
         self.force
     }
@@ -1023,6 +1032,7 @@ pub enum BrowserLoginOutcome {
     Failed { message: String },
     /// The browser is open (or the host deliberately withheld it) and the user
     /// may paste a code: the dialog takes over the waiting screen.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     WaitingForCode { url: String },
 }
 
@@ -1030,6 +1040,7 @@ pub enum BrowserLoginOutcome {
 /// reports back (`:331-346`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManualCodeOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Succeeded { access_token: Option<String> },
     Failed { message: String },
 }
@@ -1555,6 +1566,7 @@ impl OnboardingWizard {
         self.stage
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn theme_setting(&self) -> &str {
         &self.theme_setting
     }

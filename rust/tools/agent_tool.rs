@@ -1,4 +1,4 @@
-
+﻿
 //! The `Agent` tool — the entry point the model uses to delegate work to a
 //! subagent. Mirrors `src/tools/AgentTool/AgentTool.tsx`.
 //!
@@ -438,6 +438,7 @@ pub fn agent_prompt_roster(
 
 /// The `SubagentRequest` [`run_agent_tool`] would hand the runner, for a caller
 /// that wants to inspect or spawn it itself.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_request(
     definition: &AgentDefinition,
     input: &AgentToolInput,
@@ -453,6 +454,7 @@ pub fn build_request(
 
 /// The `async_launched` block the parent sees for a backgrounded agent: the
 /// `asyncOutputSchema` at `AgentTool.tsx:146-153`, projected by `:1327-1338`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn async_launched_json(handle: &BackgroundAgentHandle, can_read_output_file: bool) -> Value {
     let mut value = json!({
         "status": "async_launched",
@@ -769,6 +771,7 @@ pub const AGENT_LIST_IN_MESSAGES_ENV: &str = "CLAUDE_CODE_AGENT_LIST_IN_MESSAGES
 /// The GrowthBook flag that decides the gate when the env var is absent
 /// (`prompt.ts:63`, `getFeatureValue_CACHED_MAY_BE_STALE('tengu_agent_list_attach',
 /// false)`). Measured default: `false`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const AGENT_LIST_ATTACH_FLAG: &str = "tengu_agent_list_attach";
 
 /// Legacy's `isEnvDefinedFalsy` (`:39-47`) — note it is *defined*, so an unset variable
@@ -959,6 +962,7 @@ pub(super) fn session_tool_definition(swarms_enabled: bool) -> ToolDefinition {
 /// Routing through [`agent_prompt_roster`] rather than [`default_roster`] is also what
 /// drops an agent whose `requiredMcpServers` are absent, so the description cannot
 /// advertise a type the tool would then refuse to spawn.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn agent_prompt_description_default() -> String {
     let roster = agent_prompt_roster(&default_roster(), &[], None, &[]);
     agent_prompt_description(&roster)
@@ -1101,7 +1105,9 @@ pub fn input_schema() -> Value {
 
 /// The schema keys in one place, so [`input_fields`] cannot drift from
 /// [`input_schema`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const REQUIRED_FIELDS: &[&str] = &["description", "prompt"];
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const OPTIONAL_FIELDS: &[&str] = &[
     "subagent_type",
     "model",
@@ -1145,6 +1151,7 @@ pub fn input_fields(name: &str) -> Option<(&'static [&'static str], &'static [&'
 /// The keys the local `AgentToolInput` accepts, whether or not the
 /// advertised schema shows them: [`OPTIONAL_FIELDS`] plus `cwd`, which
 /// `inputSchema` omits under `KAIROS=false` but `call()` still honours.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ACCEPTED_FIELDS: &[&str] = &[
     "description",
     "prompt",
@@ -1169,6 +1176,7 @@ pub type RunnerHandle = Arc<dyn SubagentRunner + Send + Sync>;
 pub const TOOL_ALIASES: &[&str] = &[crate::agents::LEGACY_AGENT_TOOL_NAME];
 
 /// `maxResultSizeChars: 100_000` (`AgentTool.tsx:229`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_RESULT_SIZE_CHARS: usize = 100_000;
 
 // ---------------------------------------------------------------------------
@@ -1249,6 +1257,7 @@ impl super::LocalTools {
     /// Attach legacy's completed-Agent block array to the executor's existing
     /// structured-result handoff. The caller in `tools::mod` invokes this after
     /// `run_agent_tool`, keeping the generic `Result<String>` dispatch intact.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_agent_result_blocks(&mut self, result: &AgentToolResult) {
         self.pending_content_blocks = Some(completed_tool_result_blocks(result));
     }

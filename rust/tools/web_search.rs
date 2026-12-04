@@ -1,4 +1,4 @@
-
+﻿
 //! WebSearch: query a search backend and format the hits.
 //!
 //! Ported from `src/tools/WebSearchTool/WebSearchTool.ts` and
@@ -22,6 +22,7 @@ use std::time::Duration;
 
 pub const WEB_SEARCH_TOOL_NAME: &str = "WebSearch";
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESULTS: usize = 50;
 /// A Bing HTML result page is a few hundred KB; anything far larger is either
@@ -58,6 +59,7 @@ pub struct BingBackend {
 }
 
 impl BingBackend {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(timeout: Duration) -> Result<Self> {
         Self::with_base_url(timeout, "https://www.bing.com")
     }
@@ -98,6 +100,7 @@ pub fn factory_at(timeout: Duration, base_url: &str) -> Result<Arc<dyn SearchBac
 }
 
 /// [`factory_at`] with the loopback guard disabled: the offline-fixture seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn factory_at_allowing_private(
     timeout: Duration,
     base_url: &str,

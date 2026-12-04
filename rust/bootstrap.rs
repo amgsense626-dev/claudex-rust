@@ -1,4 +1,4 @@
-
+﻿
 //! Early dispatch and lifecycle bootstrap helpers.
 //!
 //! This module does not start services by itself. It classifies argv before
@@ -41,6 +41,7 @@ pub enum DispatchTarget {
 }
 
 impl DispatchTarget {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn is_long_running(self) -> bool {
         matches!(
             self,
@@ -205,6 +206,7 @@ impl DaemonWorkerSpec {
 
 /// Construct a child command using the current executable. The caller decides
 /// stdout/stderr policy and owns the resulting child handle.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn child_command(target: DispatchTarget, args: &[String]) -> Result<Command> {
     let name = target
         .command_name()
@@ -223,6 +225,7 @@ pub fn child_command(target: DispatchTarget, args: &[String]) -> Result<Command>
 /// Acquire the daemon lease and return a supervisor ready to own worker PIDs.
 /// The caller remains responsible for its event loop and calls `shutdown` on
 /// cancellation or transport failure.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn daemon_supervisor(paths: &LifecyclePaths, kind: &str) -> Result<DaemonSupervisor> {
     paths.ensure()?;
     DaemonSupervisor::acquire(&paths.daemon_lease, kind)
@@ -231,6 +234,7 @@ pub fn daemon_supervisor(paths: &LifecyclePaths, kind: &str) -> Result<DaemonSup
 /// Validate and normalize a remote-control destination before handing it to a
 /// transport owner. Authentication and network I/O intentionally stay outside
 /// this bootstrap layer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remote_endpoint(value: Option<&str>) -> Result<Option<RemoteEndpoint>> {
     value
         .filter(|value| !value.trim().is_empty())

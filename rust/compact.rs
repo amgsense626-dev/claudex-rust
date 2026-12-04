@@ -1,4 +1,4 @@
-
+﻿
 // Pure context-window / compaction decision math + the byte-exact summary
 // prompt, ported from `src/services/compact/`.
 //
@@ -479,6 +479,7 @@ pub fn rough_token_count(content: &str) -> i64 {
 /// One arm per block kind in microCompact.ts:164-205. The final `ceil(total *
 /// 4/3)` is applied by [`estimate_message_tokens`].
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum EstimatorBlock {
     /// `text` block.
     Text(String),
@@ -503,6 +504,7 @@ pub enum EstimatorBlock {
 /// (measured: `content: ''` and `content: 0` both estimate to 0, oracle-misc.json
 /// `tool_result_edge_shapes`).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ToolResultContent {
     Text(String),
     Blocks(Vec<ToolResultInner>),
@@ -519,6 +521,7 @@ pub enum ToolResultContent {
 /// characters, and `nested_text_plus_unknown` = 14 (the 40-character text only,
 /// the 400-character `redacted_thinking` dropped).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ToolResultInner {
     Text(String),
     /// `image` or `document`: flat [`IMAGE_MAX_TOKEN_SIZE`] regardless of
@@ -529,6 +532,7 @@ pub enum ToolResultInner {
 }
 
 /// `calculateToolResultTokens` (microCompact.ts:138).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn calculate_tool_result_tokens(content: &Option<ToolResultContent>) -> i64 {
     match content {
         None => 0,
@@ -544,6 +548,7 @@ pub fn calculate_tool_result_tokens(content: &Option<ToolResultContent>) -> i64 
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn estimator_block_tokens(block: &EstimatorBlock) -> i64 {
     match block {
         EstimatorBlock::Text(text) => rough_token_count(text),
@@ -573,6 +578,7 @@ fn estimator_block_tokens(block: &EstimatorBlock) -> i64 {
 /// messages and non-array content first — legacy `continue`s past both
 /// (measured: oracle-micro.json `combos["progress/attachment message types
 /// ignored"] = 0` and `["string-content-ignored"] = 0`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn raw_message_tokens(blocks: &[EstimatorBlock]) -> i64 {
     blocks.iter().fold(0i64, |total, block| {
         total.saturating_add(estimator_block_tokens(block))
@@ -597,6 +603,7 @@ pub fn pad_token_estimate(raw: i64) -> i64 {
 }
 
 /// `estimateMessageTokens` (microCompact.ts:164).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn estimate_message_tokens(messages: &[Vec<EstimatorBlock>]) -> i64 {
     let total = messages.iter().fold(0i64, |total, blocks| {
         total.saturating_add(raw_message_tokens(blocks))
@@ -826,6 +833,7 @@ pub fn time_based_compaction_is_noop(tokens_saved: i64, cleared_count: usize) ->
 /// One deletion in a `cache_edits` block (`CachedMCEditsBlock.edits`,
 /// claude.ts:3191-3192).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CacheEdit {
     /// Always the literal `"delete"` in legacy; kept as a field so an unknown
     /// future edit type round-trips instead of being silently rewritten.
@@ -836,6 +844,7 @@ pub struct CacheEdit {
 }
 
 impl CacheEdit {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn delete(cache_reference: impl Into<String>) -> Self {
         Self {
             kind: "delete".to_owned(),
@@ -852,11 +861,13 @@ impl CacheEdit {
 /// `CachedMCEditsBlock` (claude.ts:3190-3193): the block spliced into a user
 /// message's content array.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CacheEditsBlock {
     pub edits: Vec<CacheEdit>,
 }
 
 impl CacheEditsBlock {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(edits: Vec<CacheEdit>) -> Self {
         Self { edits }
     }
@@ -879,6 +890,7 @@ impl CacheEditsBlock {
 /// server-side) but moving it would change the prefix and invalidate the cache
 /// the edit exists to preserve.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PinnedCacheEdits {
     pub user_message_index: usize,
     pub block: CacheEditsBlock,
@@ -889,6 +901,7 @@ pub struct PinnedCacheEdits {
 /// transform reads — the block's `type` and, for `tool_result`, its
 /// `tool_use_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum WireBlock {
     /// Any block the transform does not inspect (text, image, thinking,
     /// tool_use, …), carried through untouched.
@@ -901,6 +914,7 @@ pub enum WireBlock {
 }
 
 impl WireBlock {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         match self {
             WireBlock::Passthrough(value) => value.clone(),
@@ -940,6 +954,7 @@ impl WireBlock {
 /// `content.length`, so the edit is inserted BEFORE the last block rather than
 /// appended. Case `e` (a single-element array) therefore puts the edit at index
 /// 0 and the continuation after it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn insert_block_after_tool_results(blocks: &mut Vec<WireBlock>, block: WireBlock) {
     let mut last_tool_result: Option<usize> = None;
     for (index, candidate) in blocks.iter().enumerate() {
@@ -987,6 +1002,7 @@ pub fn insert_block_after_tool_results(blocks: &mut Vec<WireBlock>, block: WireB
 /// A message whose content is not an array is treated as one text block — the
 /// `typeof content === 'string'` arm (claude.ts:3268-3270, 3284-3286), measured
 /// as case `e`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn apply_cache_edits_to_blocks(
     messages: &mut [Vec<WireBlock>],
     roles: &[&str],
@@ -1132,6 +1148,7 @@ pub fn apply_cache_edits_to_blocks(
 ///    and queues edits) but does NOT send the edits or the beta header. That
 ///    asymmetry is in legacy; it is reproduced here rather than harmonised,
 ///    and it is pinned by `cached_mc_wire_gate_is_stricter_than_the_compaction_gate`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cached_mc_wire_enabled(
     enabled: bool,
     model_supported: bool,
@@ -1141,6 +1158,7 @@ pub fn cached_mc_wire_enabled(
     enabled && model_supported && first_party_provider && query_source == Some("repl_main_thread")
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cached_mc_compaction_enabled(
     enabled: bool,
     model_supported: bool,
@@ -1465,6 +1483,7 @@ pub enum PartialCompactDirection {
     /// Summarize the recent tail, keep the earlier prefix verbatim (default).
     From,
     /// Summarize the prefix, keep the newer tail after the summary.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     UpTo,
 }
 
@@ -1563,18 +1582,24 @@ pub const PTL_RETRY_MARKER: &str = "[earlier conversation truncated for compacti
 pub const MAX_PTL_RETRIES: i64 = 3;
 
 /// `POST_COMPACT_MAX_FILES_TO_RESTORE` (compact.ts:122).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POST_COMPACT_MAX_FILES_TO_RESTORE: i64 = 5;
 /// `POST_COMPACT_TOKEN_BUDGET` (compact.ts:123).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POST_COMPACT_TOKEN_BUDGET: i64 = 50_000;
 /// `POST_COMPACT_MAX_TOKENS_PER_FILE` (compact.ts:124).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POST_COMPACT_MAX_TOKENS_PER_FILE: i64 = 5_000;
 /// `POST_COMPACT_MAX_TOKENS_PER_SKILL` (compact.ts:129).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POST_COMPACT_MAX_TOKENS_PER_SKILL: i64 = 5_000;
 /// `POST_COMPACT_SKILLS_TOKEN_BUDGET` (compact.ts:130).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const POST_COMPACT_SKILLS_TOKEN_BUDGET: i64 = 25_000;
 
 /// `mergeHookInstructions` (compact.ts:374). User instructions come first;
 /// empty strings normalize away.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn merge_hook_instructions(
     user_instructions: Option<&str>,
     hook_instructions: Option<&str>,
@@ -1593,6 +1618,7 @@ pub fn merge_hook_instructions(
 /// layout (which section each message index belongs to) rather than the
 /// messages themselves, so callers with any message type can use it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PostCompactSectionSizes {
     pub boundary: usize,
     pub summary: usize,
@@ -1604,6 +1630,7 @@ pub struct PostCompactSectionSizes {
 impl PostCompactSectionSizes {
     /// `buildPostCompactMessages(result).length` — the fixed order of the
     /// five sections compact.ts:330-338 concatenates.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn total(&self) -> usize {
         self.boundary
             .saturating_add(self.summary)
@@ -1968,6 +1995,7 @@ pub fn model_output_token_limits(model: &str) -> (i64, i64) {
 /// fall-through produced. `providers.rs` reads the same descriptor field
 /// directly on the request path; this helper is the compact-side seam for
 /// callers that need the ceiling without a request body.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn model_thinking_budget_upper(model: &str) -> u64 {
     crate::model_catalog::catalog()
         .lookup(model, crate::api::ProviderKind::Anthropic)
@@ -2216,6 +2244,7 @@ pub fn maybe_time_based_microcompact(
 /// Legacy never looks at block text here (`getToolResultIds`, :155;
 /// `hasToolUseWithIds`, :175; the `type === 'text'` tests in `hasTextBlocks`, :135).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SmBlock {
     Text,
     ToolUse {
@@ -2244,6 +2273,7 @@ pub enum SmBlock {
 /// would port a state the legacy pipeline cannot produce, and Rust would then
 /// have to invent the throw.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SmUserContent {
     /// `content` is an array of blocks.
     Blocks(Vec<SmBlock>),
@@ -2257,6 +2287,7 @@ pub enum SmUserContent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SmMessage {
     User {
         content: SmUserContent,
@@ -2281,6 +2312,7 @@ pub enum SmMessage {
 /// carry a fraction; `i64` would have to invent a rounding rule that the merge
 /// (:115-128) does not have.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionMemoryCompactConfig {
     pub min_tokens: f64,
     pub min_text_block_messages: f64,
@@ -2289,6 +2321,7 @@ pub struct SessionMemoryCompactConfig {
 
 /// `DEFAULT_SM_COMPACT_CONFIG` (sessionMemoryCompact.ts:57-61), measured at
 /// oracle-sm-index.json `defaults` and `after_reset`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_SM_COMPACT_CONFIG: SessionMemoryCompactConfig = SessionMemoryCompactConfig {
     min_tokens: 10_000.0,
     min_text_block_messages: 5.0,
@@ -2298,12 +2331,14 @@ pub const DEFAULT_SM_COMPACT_CONFIG: SessionMemoryCompactConfig = SessionMemoryC
 /// The GrowthBook key read by `initSessionMemoryCompactConfig` (:111), named so
 /// the caller's gate lookup matches legacy. A partial object: legacy spreads
 /// `{}` over the defaults, so an absent key is never a value.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SM_COMPACT_CONFIG_KEY: &str = "tengu_sm_compact_config";
 
 /// One field of the remote patch. `None` covers both "key absent" and
 /// "explicit null", which legacy cannot distinguish either: `remoteConfig.x && x > 0`
 /// is falsy for both and keeps the default (:115-128).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SmCompactRemoteConfig {
     pub min_tokens: Option<f64>,
     pub min_text_block_messages: Option<f64>,
@@ -2313,6 +2348,7 @@ pub struct SmCompactRemoteConfig {
 /// `initSessionMemoryCompactConfig`'s merge (sessionMemoryCompact.ts:109-128):
 /// a remote value is used only when it is truthy AND `> 0`, so a `0`, negative
 /// or `NaN` remote field cannot replace the default with a crippled one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sm_compact_config_from_remote(
     defaults: SessionMemoryCompactConfig,
     remote: SmCompactRemoteConfig,
@@ -2333,6 +2369,7 @@ pub fn sm_compact_config_from_remote(
 }
 
 /// `hasTextBlocks` (sessionMemoryCompact.ts:135-150).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_text_blocks(message: &SmMessage) -> bool {
     match message {
         SmMessage::Assistant { content, .. } => {
@@ -2362,6 +2399,7 @@ pub fn has_text_blocks(message: &SmMessage) -> bool {
 ///    (:195-199). This walk has NO early exit, so it can reach below where
 ///    step 1 stopped — measured at oracle-sm-index.json
 ///    `adjust.thinking_before_pair` = 0, below the pair answer of 1.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn adjust_index_to_preserve_api_invariants(
     messages: &[SmMessage],
     start_index: usize,
@@ -2489,6 +2527,7 @@ pub fn adjust_index_to_preserve_api_invariants(
 /// explains that the preserved-segment chain has a disk discontinuity at the
 /// boundary, so expanding past it would let the loader's tail→head walk bypass
 /// inner preserved messages.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn calculate_messages_to_keep_index(
     messages: &[SmMessage],
     weights: &[i64],
@@ -2589,6 +2628,7 @@ pub struct PendingCacheEdits {
 
 /// `MicrocompactResult` (microCompact.ts:215-220).
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct MicrocompactResult {
     pub messages: Vec<crate::api::RichMessage>,
     pub pending_cache_edits: Option<PendingCacheEdits>,
@@ -2601,6 +2641,7 @@ pub struct MicrocompactResult {
 /// fires the messages are returned byte-identical, because the legacy
 /// "microcompact" path that used to clear results was removed upstream
 /// (`tengu_cache_plum_violet` is always true, :288-292).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn microcompact_messages(
     messages: &[crate::api::RichMessage],
     query_source: Option<&str>,
@@ -2634,7 +2675,9 @@ pub fn microcompact_messages(
 
 /// The two overrides `shouldUseSessionMemoryCompaction` reads before the
 /// GrowthBook flags (sessionMemoryCompact.ts:405-410).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SM_COMPACT_ENABLE_ENV: &str = "ENABLE_CLAUDE_CODE_SM_COMPACT";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SM_COMPACT_DISABLE_ENV: &str = "DISABLE_CLAUDE_CODE_SM_COMPACT";
 
 /// `shouldUseSessionMemoryCompaction` (sessionMemoryCompact.ts:403-432).
@@ -2643,6 +2686,7 @@ pub const SM_COMPACT_DISABLE_ENV: &str = "DISABLE_CLAUDE_CODE_SM_COMPACT";
 /// `tengu_sm_compact`; both are cached GrowthBook reads in legacy and default
 /// false in this restore. The enable override wins over the disable override
 /// because legacy checks it first (:405-410).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_use_session_memory_compaction(
     enable_env: Option<&str>,
     disable_env: Option<&str>,
@@ -2662,6 +2706,7 @@ pub fn should_use_session_memory_compaction(
 /// (or, for [`Self::Disabled`], the early gate), and each one falls back to
 /// the traditional API-summary compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SessionMemoryCompactSkip {
     /// `shouldUseSessionMemoryCompaction()` false.
     Disabled,
@@ -2680,6 +2725,7 @@ pub enum SessionMemoryCompactSkip {
 /// `getCompactUserSummaryMessage`), the surviving message indices, and the
 /// token count that decides the threshold.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionMemoryCompaction {
     pub start_index: usize,
     pub messages_to_keep: Vec<usize>,
@@ -2690,12 +2736,14 @@ pub struct SessionMemoryCompaction {
 
 /// `trySessionMemoryCompaction`'s answer (sessionMemoryCompact.ts:514-630).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SessionMemoryCompactDecision {
     Compact(SessionMemoryCompaction),
     Skip(SessionMemoryCompactSkip),
 }
 
 impl SessionMemoryCompactDecision {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_compact(&self) -> bool {
         matches!(self, Self::Compact(_))
     }
@@ -2707,6 +2755,7 @@ impl SessionMemoryCompactDecision {
 /// [`calculate_messages_to_keep_index`]). `session_memory_is_empty` is
 /// `isSessionMemoryEmpty(content)` — async in legacy only because it may load
 /// the template, so the caller resolves it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionMemoryCompactionInput<'a> {
     pub enabled: bool,
     pub messages: &'a [SmMessage],
@@ -2733,6 +2782,7 @@ pub struct SessionMemoryCompactionInput<'a> {
 }
 
 /// `trySessionMemoryCompaction` (sessionMemoryCompact.ts:514-630).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn session_memory_compaction_decision(
     input: &SessionMemoryCompactionInput<'_>,
 ) -> SessionMemoryCompactDecision {
@@ -3040,6 +3090,7 @@ fn auto_compact_skip_reason(inputs: &AutoCompactInputs<'_>) -> Option<AutoCompac
 /// `token_count - snip_tokens_freed >= threshold`. JS subtraction is exact for
 /// these magnitudes; `saturating_sub` only changes an overflow that legacy
 /// would have rendered as a large negative number.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_auto_compact(inputs: &AutoCompactInputs<'_>) -> bool {
     auto_compact_skip_reason(inputs).is_none()
         && inputs.token_count.saturating_sub(inputs.snip_tokens_freed)

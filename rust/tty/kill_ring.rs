@@ -1,4 +1,4 @@
-//! The emacs-style kill ring behind the readline editing keys.
+﻿//! The emacs-style kill ring behind the readline editing keys.
 //!
 //! Port of `src/utils/Cursor.ts:9-111`. Legacy keeps the ring in module
 //! scope ("global state that shares one kill ring across all input fields",
@@ -121,6 +121,7 @@ impl KillRing {
     }
 
     /// `getKillRingItem` (`Cursor.ts:55-61`), normalised modulo the length.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn item(&self, index: usize) -> &str {
         if self.entries.is_empty() {
             return "";
@@ -235,6 +236,7 @@ impl KillRing {
 /// ([`super::vim`]'s `is_vim_word_char` is `[\p{L}\p{N}\p{M}_]` and
 /// deliberately different): selection word-char includes `/`, `.`, `-`,
 /// `+`, `~` and `\` but NOT the `\p{M}` marks vim's has.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn char_class(c: char) -> u8 {
     if c == ' ' {
         // `c === ' ' || c === ''` (`selection.ts:152`): the empty string
@@ -246,6 +248,7 @@ pub fn char_class(c: char) -> u8 {
 
 /// WORD_CHAR (`src/ink/selection.ts`, probed byte-for-byte under bun at
 /// `.tmp-vim-probe/cc-probe.mjs`): `[\p{L}\p{N}_/.\-+~\\]`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_selection_word_char(c: char) -> bool {
     // `\p{L}\p{N}` — Rust's `is_alphanumeric` is exactly `L | N`.
     c.is_alphanumeric()

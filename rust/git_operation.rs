@@ -1,4 +1,4 @@
-
+﻿
 //! Pure git-operation detection, ported from
 //! `src/tools/shared/gitOperationTracking.ts`.
 //!
@@ -204,6 +204,7 @@ pub struct GitDetected {
 
 impl GitDetected {
     /// Whether legacy would have returned `{}`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_empty(&self) -> bool {
         self.commit.is_none() && self.push.is_none() && self.branch.is_none() && self.pr.is_none()
     }

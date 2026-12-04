@@ -1,4 +1,4 @@
-
+﻿
 //! Team-file state: `src/utils/swarm/teamHelpers.ts` (619 lines).
 //!
 //! This is the whole of legacy's team-config surface — read/write the team file,
@@ -43,10 +43,12 @@ use std::{
 /// teammate's transcript is capped at this many entries — 500 turns otherwise
 /// means 500+ messages and 10-50 MB (the reason is spelled out at
 /// `inProcessRunner.ts:1118-1120`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAMMATE_MESSAGES_UI_CAP: usize = 50;
 
 /// `STOPPED_DISPLAY_MS` (`src/utils/task/framework.ts:25`): how long a killed
 /// teammate stays visible before the task is evicted from AppState.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const STOPPED_DISPLAY_MS: u64 = 3_000;
 
 // Tool names the swarm paths reference by string. `tools/team.rs` and
@@ -58,16 +60,24 @@ pub const STOPPED_DISPLAY_MS: u64 = 3_000;
 // Source: `src/tools/{SendMessage,TeamCreate,TeamDelete}Tool/constants.ts` and
 // `src/tools/Task{Create,Get,List,Update}Tool/constants.ts`, as collected at
 // `inProcessRunner.ts:51-57`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SEND_MESSAGE_TOOL_NAME: &str = "SendMessage";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAM_CREATE_TOOL_NAME: &str = "TeamCreate";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAM_DELETE_TOOL_NAME: &str = "TeamDelete";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TASK_CREATE_TOOL_NAME: &str = "TaskCreate";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TASK_GET_TOOL_NAME: &str = "TaskGet";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TASK_LIST_TOOL_NAME: &str = "TaskList";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TASK_UPDATE_TOOL_NAME: &str = "TaskUpdate";
 
 /// `TEAM_ALLOWED_PATHS` entry (`teamHelpers.ts:57-62`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamAllowedPath {
     /// Directory path (absolute) the rule applies to.
     pub path: String,
@@ -89,6 +99,7 @@ pub struct TeamAllowedPath {
 /// writer simply omits the unset optional keys, which [`TeamMember::to_json`]
 /// reproduces.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamMember {
     pub agent_id: String,
     pub name: String,
@@ -115,6 +126,7 @@ impl TeamMember {
     /// writer of a full member. Legacy's `TeamCreate` writes a shorter lead
     /// entry; both round-trip through this type because unset optional fields
     /// are skipped.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Json {
         Object::new()
             .set("agentId", self.agent_id.as_str())
@@ -211,6 +223,7 @@ impl TeamMember {
 
 /// `TeamFile` (`teamHelpers.ts:64-90`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamFile {
     pub name: String,
     pub description: Option<String>,
@@ -226,6 +239,7 @@ impl TeamFile {
     /// Key order is `teamHelpers.ts`'s `TeamFile` type order, which is also the
     /// order `TeamCreateTool.call`'s object literal produces (see the same
     /// sequence asserted in `tools/team.rs::team_file_lands_at_the_legacy_path_and_shape`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Json {
         Object::new()
             .set("name", self.name.as_str())
@@ -338,6 +352,7 @@ pub fn sanitize_name(name: &str) -> String {
 
 /// `sanitizeAgentName` (`teamHelpers.ts:108-110`): `@` becomes `-` so the
 /// `agentName@teamName` id format stays unambiguous.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sanitize_agent_name(name: &str) -> String {
     name.replace('@', "-")
 }
@@ -345,6 +360,7 @@ pub fn sanitize_agent_name(name: &str) -> String {
 /// `sanitizePathComponent` (`src/utils/tasks.ts`, the import at
 /// `teamHelpers.ts:28`/`teammateMailbox.ts:28`): case preserved, only
 /// characters that are unsafe in a path component replaced.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sanitize_path_component(input: &str) -> String {
     input
         .chars()
@@ -356,6 +372,7 @@ pub fn sanitize_path_component(input: &str) -> String {
 }
 
 /// `nowMillis()`, the `Date.now()` these files store.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -373,6 +390,7 @@ pub fn now_millis() -> u64 {
 /// fallback keeps the behaviour this tree already had: stamp the wall clock
 /// rather than panic. It reads chrono's clock directly instead of recursing into
 /// [`iso_timestamp`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn iso_from_millis(millis: u64) -> String {
     let secs = (millis / 1000) as i64;
     let rem = (millis % 1000) as u32;
@@ -383,38 +401,45 @@ pub fn iso_from_millis(millis: u64) -> String {
 
 /// The injectable clock type this module threads: a millisecond-epoch reading,
 /// which [`iso_from_millis`] renders in legacy's `toISOString()` form.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type Clock = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// The real wall clock — what every production caller passes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn wall_clock() -> Clock {
     std::sync::Arc::new(now_millis)
 }
 
 /// `new Date().toISOString()` — UTC with millisecond precision and a trailing
 /// `Z`, which is what every mailbox `timestamp` and `createdAt` string holds.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn iso_timestamp() -> String {
     iso_from_millis(now_millis())
 }
 
 /// `formatAgentId` (`src/utils/agentId.ts`): `agentName@teamName`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_agent_id(agent_name: &str, team_name: &str) -> String {
     format!("{agent_name}@{team_name}")
 }
 
 /// `parseAgentId` (`agentId.ts`): splits at the FIRST `@`, and returns `None`
 /// when there is none.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_agent_id(agent_id: &str) -> Option<(String, String)> {
     let at = agent_id.find('@')?;
     Some((agent_id[..at].to_owned(), agent_id[at + 1..].to_owned()))
 }
 
 /// `generateRequestId` (`agentId.ts`): `{requestType}-{Date.now()}@{agentId}`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn generate_request_id(request_type: &str, agent_id: &str) -> String {
     format!("{request_type}-{}@{agent_id}", now_millis())
 }
 
 /// `parseRequestId` (`agentId.ts`): splits the type from the timestamp at the
 /// LAST `-` before the first `@`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_request_id(request_id: &str) -> Option<(String, u64, String)> {
     let at = request_id.find('@')?;
     let prefix = &request_id[..at];
@@ -430,6 +455,7 @@ pub fn parse_request_id(request_id: &str) -> Option<(String, u64, String)> {
 
 /// `LOCK_OPTIONS` in `teammateMailbox.ts:35-41` — 10 retries at 5-100 ms. The
 /// same budget as a wall-clock deadline, as `tools/team.rs` models it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAILBOX_LOCK_BUDGET: Duration = Duration::from_millis(1_000);
 
 /// Outcome a [`SwarmStore::mutate`] closure reports back.
@@ -442,6 +468,7 @@ const MAILBOX_LOCK_BUDGET: Duration = Duration::from_millis(1_000);
 /// (`:285-348`) return `false` on a `findIndex` of `-1`. Collapsing the two into
 /// one flag made `mutate()` report success for a no-op member removal, so the
 /// kill path could release the same teammate twice.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum Mutation {
     /// The team existed and the subject was found (or the operation is one
     /// where "not changing anything" is still success). `changed` says whether
@@ -462,11 +489,13 @@ enum Mutation {
 /// [`crate::tools::TeamStore`], the one key-preserving team-file writer in the
 /// crate (see the module header for why sharing it is load-bearing).
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SwarmStore {
     teams: crate::tools::TeamStore,
 }
 
 impl SwarmStore {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(home: impl Into<PathBuf>) -> Self {
         Self {
             teams: crate::tools::TeamStore::new(home),
@@ -1007,15 +1036,18 @@ impl SwarmStore {
 }
 
 /// `<inbox>.json.lock`, the sidecar `writeToMailbox` passes as `lockfilePath`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn lock_path(inbox: &Path) -> PathBuf {
     inbox.with_extension("json.lock")
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct MailboxLock {
     path: PathBuf,
 }
 
 impl MailboxLock {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn acquire(path: PathBuf) -> Result<Self> {
         let deadline = Instant::now() + MAILBOX_LOCK_BUDGET;
         loop {
@@ -1048,6 +1080,7 @@ impl Drop for MailboxLock {
 /// `destroyWorktree`'s discovery step, plus its `git worktree remove` decision,
 /// returned as the command that would run. `None` when there is nothing to do
 /// (no `.git` pointer file) and the caller should just drop the directory.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn destroy_worktree(worktree_path: &str) -> Option<String> {
     let pointer = Path::new(worktree_path).join(".git");
     let content = fs::read_to_string(&pointer).ok()?;
@@ -1063,6 +1096,7 @@ fn destroy_worktree(worktree_path: &str) -> Option<String> {
 }
 
 /// `gitFileContent.match(/^gitdir:\s*(.+)$/)` (`teamHelpers.ts:500`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_gitdir_pointer(content: &str) -> Option<String> {
     let rest = content.strip_prefix("gitdir:")?;
     let dir = rest.trim_start();
@@ -1075,6 +1109,7 @@ fn parse_gitdir_pointer(content: &str) -> Option<String> {
 /// `TeammateMessage` (`teammateMailbox.ts:43-50`). `read` is part of the stored
 /// entry; senders build it without `read` and the store adds `false`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct MailboxEntry {
     pub from: String,
     pub text: String,
@@ -1085,6 +1120,7 @@ pub struct MailboxEntry {
 }
 
 impl MailboxEntry {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(from: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             from: from.into(),
@@ -1148,6 +1184,7 @@ fn session_created_teams() -> &'static Mutex<Vec<String>> {
 }
 
 /// `registerTeamForSessionCleanup` (`teamHelpers.ts:560-562`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn register_team_for_session_cleanup(team_name: &str) {
     let mut teams = session_created_teams()
         .lock()
@@ -1158,6 +1195,7 @@ pub fn register_team_for_session_cleanup(team_name: &str) {
 }
 
 /// `unregisterTeamForSessionCleanup` (`teamHelpers.ts:568-570`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn unregister_team_for_session_cleanup(team_name: &str) {
     let mut teams = session_created_teams()
         .lock()
@@ -1181,6 +1219,7 @@ pub fn session_created_teams_list() -> Vec<String> {
 /// spawn path uses, injected here so shutdown never launches a terminal itself;
 /// `kill_pane` is called only for members that are not the lead, have a pane id
 /// AND a pane backend type (`teamHelpers.ts:602-608`'s filter).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cleanup_session_teams<F>(store: &SwarmStore, kill_pane: F) -> Vec<String>
 where
     F: FnMut(&str, &str, &str, &str),
@@ -1222,6 +1261,7 @@ where
 
 /// `isPaneBackend` (`src/utils/swarm/backends/types.ts`): only `tmux` and
 /// `iterm2` manage panes; `in-process` does not.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_pane_backend(backend: &str) -> bool {
     matches!(backend, "tmux" | "iterm2")
 }
@@ -1241,6 +1281,7 @@ pub fn is_pane_backend(backend: &str) -> bool {
 /// which the runner renders as the bare `tasks/` relative form rather than
 /// inventing a home path — an unset override is a wiring bug the caller can see
 /// in the recorded `output_file`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn task_output_dir() -> &'static Mutex<Option<String>> {
     static DIR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
     DIR.get_or_init(|| Mutex::new(None))
@@ -1248,6 +1289,7 @@ fn task_output_dir() -> &'static Mutex<Option<String>> {
 
 /// `_resetTaskOutputDirForTest` (`diskOutput.ts:58-60`), plus the setter a real
 /// caller needs: install the directory `getTaskOutputPath` should join against.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_task_output_dir_override(dir: Option<String>) {
     let mut guard = task_output_dir()
         .lock()
@@ -1257,6 +1299,7 @@ pub fn set_task_output_dir_override(dir: Option<String>) {
 
 /// `getTaskOutputDir()`'s memoized value, or `None` when the session lane has
 /// not installed one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn task_output_dir_override() -> Option<String> {
     task_output_dir()
         .lock()

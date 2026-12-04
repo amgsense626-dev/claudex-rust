@@ -1,4 +1,4 @@
-
+﻿
 //! Legacy JSONL transcript model, read-only discovery, and loss-aware import.
 //!
 //! Three entry points share one parser:
@@ -154,6 +154,7 @@ impl EntryKind {
     }
 
     /// Entries that participate in the `parentUuid` chain.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_chain_participant(&self) -> bool {
         !matches!(self, Self::Progress)
     }
@@ -223,6 +224,7 @@ impl TranscriptBlock {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn tool_result_id(&self) -> Option<&str> {
         match self {
             Self::ToolResult { tool_use_id, .. } => Some(tool_use_id),
@@ -365,6 +367,7 @@ impl TranscriptEntry {
     }
 
     /// Legacy `hasVisibleAssistantContent`: a non-blank text block.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn has_visible_assistant_content(&self) -> bool {
         self.kind == EntryKind::Assistant
             && self
@@ -788,6 +791,7 @@ pub(crate) fn visible_branch_prompt(parts: Vec<&str>) -> Option<String> {
     Some(slice_utf16_units(&collapse_js_whitespace(&text), 100))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn derive_first_prompt(content: Option<&Value>) -> String {
     let prompt = (!content_has_tool_result(content))
         .then(|| visible_branch_prompt(content_text_blocks(content)))
@@ -1177,6 +1181,7 @@ pub fn attribution_snapshots_from_entries(
 /// A fully parsed legacy transcript. Read-only: constructing one never writes.
 #[derive(Clone, Debug)]
 pub struct LegacyTranscript {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub path: PathBuf,
     pub metadata: LegacyMetadata,
     /// Parsed entries in file order, with quarantined lines removed.
@@ -1257,6 +1262,7 @@ pub struct LiteSessionMetadata {
 impl LiteSessionMetadata {
     /// Legacy `extractFirstPrompt` fallback for a chain whose first message is
     /// not usable text (`'No prompt'` in `sessionStorage.ts:1785`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn first_prompt_or_placeholder(&self) -> &str {
         if self.first_prompt.is_empty() {
             "No prompt"
@@ -2027,6 +2033,7 @@ pub fn is_legacy_uuid(value: &str) -> bool {
 }
 
 /// Legacy `sessionIdExists`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn session_id_exists(projects_dir: &Path, cwd: &Path, session_id: &str) -> bool {
     let home = match projects_dir.parent() {
         Some(parent) => parent.to_path_buf(),
@@ -2862,6 +2869,7 @@ impl LegacyTranscript {
     /// user/assistant ancestor. Mirrors the legacy leaf computation over the
     /// post-rewrite map (relinked parents, pruned compact prefixes, replayed
     /// snip removals).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn leaf_uuids(&self) -> Vec<String> {
         self.leaf_uuids_in(&self.chain_view())
     }
@@ -3326,6 +3334,7 @@ fn slice_str(text: &str, range: std::ops::Range<usize>) -> &str {
 /// Like [`extract_json_string_field`] but tolerates a closing quote that never
 /// arrived: returns the first `max_len` characters of the value. Retained for
 /// callers that explicitly read a JSON string prefix.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_json_string_field_prefix(text: &str, key: &str, max_len: usize) -> String {
     let quoted_key = format!("\"{key}\"");
     for pattern in [format!("{quoted_key}:\""), format!("{quoted_key}: \"")] {
@@ -3701,6 +3710,7 @@ fn non_empty(value: &String) -> bool {
 /// directory across runs. The path tie-break gives the same winner regardless
 /// of input order and matches the descending-path tie-break the SDK listing
 /// uses.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn deduplicate_by_session_id(files: Vec<LegacySessionFile>) -> Vec<LegacySessionFile> {
     let mut by_id: HashMap<String, LegacySessionFile> = HashMap::new();
     for file in files {
@@ -3773,6 +3783,7 @@ pub(crate) fn stat_millis(time: std::io::Result<std::time::SystemTime>) -> Optio
 /// mid-tool-call, so the answer must survive a quarantined line elsewhere in the
 /// file rather than fail the whole lookup — and must see exactly the surviving
 /// chain (compact-pruned and snip-removed entries are gone, like legacy).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_unresolved_tool_use<'a>(
     transcript: &'a LegacyTranscript,
     tool_use_id: &str,
@@ -3805,6 +3816,7 @@ pub fn find_unresolved_tool_use<'a>(
 /// Legacy `countVisibleMessages`: turns a user/assistant entry counts as a
 /// visible conversation turn. System, attachment and progress entries never do,
 /// and neither does a user entry that is only a tool result or is flagged meta.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn count_visible_messages(entries: &[TranscriptEntry]) -> usize {
     entries
         .iter()
@@ -3819,6 +3831,7 @@ pub fn count_visible_messages(entries: &[TranscriptEntry]) -> usize {
 /// in place and moved out; the previous form cloned the whole `Value` and then
 /// cloned the object out of it a second time, which for a resumed or imported
 /// session is one full extra copy of every entry.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remove_extra_fields(entries: &[TranscriptEntry]) -> Vec<Value> {
     entries
         .iter()
@@ -4189,6 +4202,7 @@ pub fn project_directories(projects_dir: &Path) -> Result<Vec<PathBuf>> {
 /// `session_id` in any project directory. Existence is checked by metadata and
 /// a zero-byte file is treated as not found, so a truncated copy in one project
 /// does not hide a valid copy in a sibling.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_session_file_path(
     projects_dir: &Path,
     session_id: &str,
@@ -4230,6 +4244,7 @@ pub const MIGRATION_VERSION: u32 = 1;
 /// Stable digest of the source bytes an import consumed. FNV-1a keeps this
 /// dependency-free and stable across runs; it is an identity token, not a
 /// cryptographic hash, so a collision only means a same-source import no-ops.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn migration_source_digest(bytes: &[u8]) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in bytes {
@@ -5329,6 +5344,7 @@ fn append_queue_operations_bounded(
 /// Exposed for tests and for callers that need a synchronous durability point;
 /// production uses [`QueueAuditFileSink`] so the queue/UI path never waits on
 /// the filesystem.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn append_queue_operations(
     path: &Path,
     session_id: &str,
@@ -5792,6 +5808,7 @@ fn last_prompt_line(session: &Session, first_user_text: Option<String>) -> Resul
 }
 
 /// Build the full legacy JSONL projection, including the trailing prompt line.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
     let turns = transcript_turns(session);
     let context = legacy_transcript_context(session);
@@ -5823,6 +5840,7 @@ pub struct LegacyMirrorWrite {
 /// compaction, external edit, failed append) falls back to an atomic full
 /// replacement (temp file in the destination directory, then `persist`), whose
 /// committed bytes are exactly the lines [`legacy_transcript_lines`] produces.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_legacy_transcript(config_home: &Path, session: &Session) -> Result<PathBuf> {
     Ok(write_legacy_transcript_with_outcome(config_home, session)?.path)
 }

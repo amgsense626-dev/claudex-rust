@@ -1,4 +1,4 @@
-
+﻿
 //! EnterPlanMode and ExitPlanMode: the plan-mode lifecycle tools.
 //!
 //! Ported from `src/tools/EnterPlanModeTool/EnterPlanModeTool.ts` and
@@ -333,6 +333,7 @@ pub fn render_exit_message(
 }
 
 /// Structured output for callers that need the ExitPlanMode output object.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn exit_outcome_json(outcome: &ExitPlanOutcome) -> Value {
     json!({
         "plan": outcome.plan,

@@ -1,4 +1,4 @@
-//! Model metadata catalog.
+﻿//! Model metadata catalog.
 //!
 //! Phases 2 and 3 make the catalog authoritative for the call sites wired so
 //! far:
@@ -339,6 +339,7 @@ where
 
 /// Install a catalogue. Returns `Err` if one is already installed; `main.rs`
 /// does not need to call this, the built-in table is the default.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn install(catalog: ModelCatalog) -> Result<(), ModelCatalog> {
     INSTALLED.set(catalog)
 }

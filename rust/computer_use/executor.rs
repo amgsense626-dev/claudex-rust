@@ -1,4 +1,4 @@
-//! Port of `src/utils/computerUse/executor.ts`.
+﻿//! Port of `src/utils/computerUse/executor.ts`.
 //!
 //! The orchestration layer between the MCP tool dispatcher and the machine.
 //! Everything here is *sequencing* —what order to poke the OS in, and what to do
@@ -130,6 +130,7 @@ fn with_display_geometry(mut shot: ScreenshotResult, display: DisplayGeometry) -
 
 /// `executor.ts:473-478`'s options object.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ResolvePrepareCaptureOptions {
     pub allowed_bundle_ids: Vec<String>,
     pub preferred_display_id: Option<i64>,
@@ -139,6 +140,7 @@ pub struct ResolvePrepareCaptureOptions {
 
 /// `ResolvePrepareCaptureResult`.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ResolvedCapture {
     pub shot: ScreenshotResult,
     pub hidden: Vec<String>,
@@ -234,6 +236,7 @@ impl ExecutorEnvBuilder {
     }
     /// Install the native module. The aggregate is split into its two halves
     /// here —see the field comment on [`ExecutorEnv::surface`].
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn host(mut self, host: Arc<dyn ComputerUseHost>) -> Self {
         let env = self.env();
         env.surface = Arc::clone(&host).as_surface();
@@ -355,6 +358,7 @@ impl ComputerExecutor {
         self.env.sleep.sleep_ms(ms as f64);
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn surrogate_host(&self) -> &str {
         &self.surrogate_host
     }

@@ -1,4 +1,4 @@
-//! Shared external-command read-only tables — the `git` / `gh` / `docker`
+﻿//! Shared external-command read-only tables — the `git` / `gh` / `docker`
 //! allowlists that the Bash and PowerShell tools read from one place.
 //!
 //! Source of truth: legacy `src/utils/shell/readOnlyCommandValidation.ts`,
@@ -83,6 +83,7 @@ pub enum SharedCallback {
 impl SharedCallback {
     /// The legacy table key this marker is attached to — `"gh"` standing for all
     /// 17 `gh *` entries that carry it. Used by the wiring test.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn key_fragment(self) -> &'static str {
         match self {
             SharedCallback::GitReflog => "git reflog",
@@ -286,6 +287,7 @@ pub fn gh_is_dangerous_callback(_raw: &str, args: &[String]) -> bool {
 /// validator supplies its own resolver to [`shared_command_config`]; this one is
 /// what that resolver must agree with, and the wiring test compares the two
 /// views key by key.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn callback_for_key(key: &str) -> Option<DangerousCallback> {
     match key {
         "git reflog" => Some(git_reflog_dangerous),

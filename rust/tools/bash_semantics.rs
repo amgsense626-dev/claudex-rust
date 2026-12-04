@@ -1,4 +1,4 @@
-//! Ports of the legacy `BashTool` bash-command semantics as pure functions.
+﻿//! Ports of the legacy `BashTool` bash-command semantics as pure functions.
 //!
 //! Legacy sources (the TypeScript tree is the behavioural spec):
 //!
@@ -1124,6 +1124,7 @@ mod shell_write_target_tests {
 
 /// `RegexParsedCommand_DEPRECATED.getPipeSegments`: the tree-sitter-free
 /// fallback that joins each `|`-separated run with spaces.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn regex_pipe_segments(command: &str) -> Vec<String> {
     let parts = split_command_with_operators(command);
     let mut segments: Vec<String> = Vec::new();
@@ -1150,6 +1151,7 @@ pub fn regex_pipe_segments(command: &str) -> Vec<String> {
 
 /// `isCommandList`: every token is a word, glob, command-list separator or a
 /// supported redirection — i.e. splitting the command is safe.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_command_list(command: &str) -> bool {
     let salt = placeholder_salt_for(command);
     let single_quote_ph = format!("__SINGLE_QUOTE_{salt}__");
@@ -1191,6 +1193,7 @@ pub fn is_command_list(command: &str) -> bool {
 
 /// `isUnsafeCompoundCommand_DEPRECATED`: commands that split into several
 /// parts but are not a plain command list must always prompt.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_unsafe_compound_command_deprecated(command: &str) -> bool {
     let salt = placeholder_salt_for(command);
     let (processed_command, _heredocs) = extract_heredocs(command, &salt, false);
@@ -1356,6 +1359,7 @@ fn strip_sed_prefix(command: &str) -> Option<&str> {
 }
 
 /// `isSedInPlaceEdit`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_sed_in_place_edit(command: &str) -> bool {
     parse_sed_edit_command(command).is_some()
 }
@@ -1510,6 +1514,7 @@ pub fn parse_sed_edit_command(command: &str) -> Option<SedEditInfo> {
 /// BRE→ERE conversion from `applySedSubstitution`: in BRE, escaped
 /// metacharacters are operators and bare ones are literal; JavaScript regexes
 /// follow ERE, so the escaping is flipped.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn bre_to_ere(pattern: &str) -> String {
     const BACKSLASH: &str = "\u{0}BACKSLASH\u{0}";
     const PLUS: &str = "\u{0}PLUS\u{0}";
@@ -1538,6 +1543,7 @@ fn bre_to_ere(pattern: &str) -> String {
 }
 
 /// Whitespace members of the ECMAScript `\s` class, as regex-class content.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const JS_SPACE_MEMBERS: &str =
     r"\t\n\x0B\f\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}";
 
@@ -1554,6 +1560,7 @@ const JS_SPACE_MEMBERS: &str =
 ///
 /// Patterns using JavaScript-only features (backreferences, lookaround) do not
 /// compile in Rust; `applySedSubstitution` then returns the content unchanged.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_pattern_to_rust(pattern: &str) -> String {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len());
@@ -1729,6 +1736,7 @@ fn js_pattern_to_rust(pattern: &str) -> String {
 
 /// The closing `}` index when `{` at `index` opens a valid `{n}`, `{n,}` or
 /// `{n,m}` repetition.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn repetition_end(chars: &[char], index: usize) -> Option<usize> {
     let mut i = index + 1;
     let digits_start = i;
@@ -1754,6 +1762,7 @@ fn repetition_end(chars: &[char], index: usize) -> Option<usize> {
 /// ECMAScript `GetSubstitution` for `String.prototype.replace` with a string
 /// replacement: `$$`, `$&`, ``$` ``, `$'`, `$n` are expanded; `$<name>` stays
 /// literal because sed patterns never declare named groups.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn expand_js_replacement(
     template: &str,
     haystack: &str,
@@ -1823,6 +1832,7 @@ fn expand_js_replacement(
 /// Deviations from the JS engine are documented on [`js_pattern_to_rust`];
 /// patterns Rust cannot compile return the content unchanged, exactly like
 /// JavaScript's `catch` path for invalid patterns.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn apply_sed_substitution(content: &str, info: &SedEditInfo) -> String {
     let global = info.flags.contains('g');
     let case_insensitive = info.flags.contains('i') || info.flags.contains('I');
@@ -2352,6 +2362,7 @@ pub fn contains_dangerous_operations(expression: &str) -> bool {
 }
 
 /// `checkSedConstraints`: block dangerous sed commands in any subcommand.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn check_sed_constraints(segments: &[String], mode: PermissionMode) -> PermissionResult {
     for segment in segments {
         let trimmed = js_trim(segment);
@@ -2504,6 +2515,7 @@ impl PermissionResult {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn ask_with_reason(message: &str, reason: PermissionDecisionReason) -> Self {
         Self {
             behavior: PermissionBehavior::Ask,
@@ -2529,6 +2541,7 @@ pub const BASH_CLASSIFIER_FEATURE: bool = false;
 pub const TRANSCRIPT_CLASSIFIER_FEATURE: bool = false;
 
 /// `plural` from `utils/stringUtils.ts`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn plural(n: usize, word: &str, plural_word: &str) -> String {
     if n == 1 {
         word.to_string()
@@ -2538,6 +2551,7 @@ fn plural(n: usize, word: &str, plural_word: &str) -> String {
 }
 
 /// `escapeRuleContent` from `permissionRuleParser.ts`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn escape_rule_content(content: &str) -> String {
     content
         .replace('\\', "\\\\")
@@ -2546,6 +2560,7 @@ fn escape_rule_content(content: &str) -> String {
 }
 
 /// `permissionRuleValueToString`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn permission_rule_value_to_string(rule_value: &PermissionRuleValue) -> String {
     match &rule_value.rule_content {
         None => rule_value.tool_name.clone(),
@@ -2554,6 +2569,7 @@ pub fn permission_rule_value_to_string(rule_value: &PermissionRuleValue) -> Stri
 }
 
 /// `getSettingSourceDisplayNameLowercase`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn permission_rule_source_display_string(source: &str) -> String {
     match source {
         "userSettings" => "user settings",
@@ -2570,6 +2586,7 @@ pub fn permission_rule_source_display_string(source: &str) -> String {
 }
 
 /// `permissionModeTitle`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn permission_mode_title(mode: &str) -> String {
     match mode {
         "default" => "Default",
@@ -2588,6 +2605,7 @@ fn permission_mode_title(mode: &str) -> String {
 /// for `Bash` subcommand results (identity for commands without redirections);
 /// that helper (`utils/bash/commands.ts` + `ParsedCommand`) is out of lane
 /// this wave.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_permission_request_message(
     tool_name: &str,
     decision_reason: Option<&PermissionDecisionReason>,
@@ -2884,9 +2902,11 @@ pub fn get_destructive_command_warning(command: &str) -> Option<String> {
 // ============================================================================
 
 /// `ACCEPT_EDITS_ALLOWED_COMMANDS`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ACCEPT_EDITS_ALLOWED_COMMANDS: [&str; 7] =
     ["mkdir", "touch", "rm", "rmdir", "mv", "cp", "sed"];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn validate_command_for_mode(cmd: &str, mode: PermissionMode) -> PermissionResult {
     let trimmed = js_trim(cmd);
     let base = js_first_word(trimmed);
@@ -2913,6 +2933,7 @@ fn validate_command_for_mode(cmd: &str, mode: PermissionMode) -> PermissionResul
 }
 
 /// `checkPermissionMode`: auto-allow filesystem commands in Accept Edits mode.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn check_permission_mode(input: &BashInput, mode: PermissionMode) -> PermissionResult {
     if mode == PermissionMode::BypassPermissions {
         return PermissionResult::passthrough("Bypass mode is handled in main permission flow");
@@ -2931,6 +2952,7 @@ pub fn check_permission_mode(input: &BashInput, mode: PermissionMode) -> Permiss
 }
 
 /// `getAutoAllowedCommands`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_auto_allowed_commands(mode: PermissionMode) -> Vec<&'static str> {
     if mode == PermissionMode::AcceptEdits {
         ACCEPT_EDITS_ALLOWED_COMMANDS.to_vec()
@@ -2944,6 +2966,7 @@ pub fn get_auto_allowed_commands(mode: PermissionMode) -> Vec<&'static str> {
 // ============================================================================
 
 /// `CommandIdentityCheckers` from `bashCommandHelpers.ts`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CommandIdentityCheckers<'a> {
     pub is_normalized_cd_command: &'a dyn Fn(&str) -> bool,
     pub is_normalized_git_command: &'a dyn Fn(&str) -> bool,
@@ -2953,6 +2976,7 @@ pub struct CommandIdentityCheckers<'a> {
 /// Production callers derive them from `ParsedCommand.parse` (tree-sitter),
 /// which is out of lane; [`regex_pipe_segments`] is the legacy fallback for
 /// the pipe segments.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ParsedCommandView {
     pub pipe_segments: Vec<String>,
     /// `getTreeSitterAnalysis().compoundStructure`, when tree-sitter is
@@ -2961,6 +2985,7 @@ pub struct ParsedCommandView {
 }
 
 /// `compoundStructure.hasSubshell` / `hasCommandGroup`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CompoundStructure {
     pub has_subshell: bool,
     pub has_command_group: bool,
@@ -2970,6 +2995,7 @@ pub struct CompoundStructure {
 /// segment enters permission checking. `strip_output_redirections` must
 /// implement `ParsedCommand.withoutOutputRedirections()` (identity when no
 /// redirections exist); that parser is out of lane this wave.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn build_segment_without_redirections(
     segment_command: &str,
     strip_output_redirections: &dyn Fn(&str) -> String,
@@ -2982,6 +3008,7 @@ fn build_segment_without_redirections(
 
 /// `segmentedCommandPermissionResult`: check each pipe segment through the
 /// full permission system, with the cross-segment `cd`+`git` guard.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn segmented_command_permission_result(
     input: &BashInput,
     segments: &[String],
@@ -3121,6 +3148,7 @@ pub fn segmented_command_permission_result(
 /// `safety_message` carries the result of `bashCommandIsSafeAsync_DEPRECATED`
 /// for unsafe compound commands (out of lane); `None` uses the legacy default
 /// text.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn check_command_operator_permissions(
     input: &BashInput,
     parsed: Option<&ParsedCommandView>,

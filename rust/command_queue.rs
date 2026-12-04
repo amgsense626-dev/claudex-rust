@@ -1,4 +1,4 @@
-//! Pure state machine for the unified command queue.
+﻿//! Pure state machine for the unified command queue.
 //!
 //! Ports `src/utils/messageQueueManager.ts` (481 lines). The legacy queue is a
 //! single module-level array (`commandQueue`, line 53) that every producer —
@@ -84,6 +84,7 @@ impl QueuePriority {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_legacy(s: &str) -> Option<Self> {
         match s {
             "now" => Some(Self::Now),
@@ -113,6 +114,7 @@ pub enum PromptInputMode {
 }
 
 impl PromptInputMode {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_legacy(s: &str) -> Option<Self> {
         match s {
             "bash" => Some(Self::Bash),
@@ -300,6 +302,7 @@ impl QueueOperationKind {
 
 /// Snapshot of the queue's audit buffer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct QueueAuditStats {
     pub pending: usize,
     /// Events evicted because the bounded buffer was full.
@@ -359,6 +362,7 @@ pub struct CommandQueue {
 }
 
 impl CommandQueue {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -588,6 +592,7 @@ impl TurnQueue {
     /// Enqueue one user prompt the way `handlePromptSubmit.ts:302-337` does
     /// while a query is active: trimmed, `mode: 'prompt'`, default priority
     /// `next`. Empty input is a no-op — the prompt input never submits it.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn enqueue_user_prompt(&self, value: &str) -> Option<QueuedCommand> {
         self.enqueue_user_prompt_with_pasted_contents(value, Vec::new())
     }
@@ -975,6 +980,7 @@ fn best_index(
 /// `query.ts:1572-1578` applies the thread/agent filter afterwards), and it
 /// never sorts — `3.at-later` came back `now, unset, later`, i.e. array order,
 /// not rank order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_commands_by_max_priority(
     queue: &[QueuedCommand],
     max_priority: QueuePriority,
@@ -1004,6 +1010,7 @@ pub fn get_commands_by_max_priority(
 /// and returns nothing; the audit log fires once per *requested* command,
 /// including requests that matched nothing — see the count in
 /// [`remove_ops`]).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remove(queue: &mut Vec<QueuedCommand>, uuids: &[String]) -> Vec<QueuedCommand> {
     if uuids.is_empty() {
         return Vec::new();
@@ -1026,6 +1033,7 @@ pub fn remove(queue: &mut Vec<QueuedCommand>, uuids: &[String]) -> Vec<QueuedCom
 /// The audit events `remove` would emit: one `remove` per *requested* command
 /// (`messageQueueManager.ts:289-291` iterates `commandsToRemove`, not the
 /// actually-removed ones), and none at all when the request list is empty.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remove_ops(requested: &[String]) -> Vec<QueueOperation> {
     requested
         .iter()
@@ -1360,11 +1368,13 @@ pub fn is_slash_command(cmd: &QueuedCommand) -> bool {
 }
 
 /// `hasCommandsInQueue` (`messageQueueManager.ts:104-106`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_commands_in_queue(queue: &[QueuedCommand]) -> bool {
     !queue.is_empty()
 }
 
 /// `getCommandQueueLength` (`messageQueueManager.ts:97-99`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_command_queue_length(queue: &[QueuedCommand]) -> usize {
     queue.len()
 }
@@ -1386,6 +1396,7 @@ pub fn is_main_thread(cmd: &QueuedCommand) -> bool {
 /// **invisible** to a mid-turn drain (threshold `Next`, probe trace
 /// `C.A1-at-next` = `[]`) and is only picked up on a turn whose tool calls
 /// included `Sleep`, or at the end-of-turn re-check.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_subagent_drainable(cmd: &QueuedCommand, current_agent_id: &str) -> bool {
     cmd.mode == PromptInputMode::TaskNotification
         && cmd.agent_id.as_deref() == Some(current_agent_id)

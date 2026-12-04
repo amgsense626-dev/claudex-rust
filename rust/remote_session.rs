@@ -1,4 +1,4 @@
-//! Remote CCR session port — the four `src/remote/` files that wire the CLI to
+﻿//! Remote CCR session port — the four `src/remote/` files that wire the CLI to
 //! a remote Claude Code session:
 //!
 //! - `RemoteSessionManager.ts` (343 L, class at `:95`) — the facade that
@@ -78,18 +78,25 @@ use serde_json::{Map, Value, json};
 // ---------------------------------------------------------------------------
 
 /// `RECONNECT_DELAY_MS` (`SessionsWebSocket.ts:17`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const RECONNECT_DELAY_MS: u64 = 2000;
 /// `MAX_RECONNECT_ATTEMPTS` (`SessionsWebSocket.ts:18`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 /// `PING_INTERVAL_MS` (`SessionsWebSocket.ts:19`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PING_INTERVAL_MS: u64 = 30000;
 /// `MAX_SESSION_NOT_FOUND_RETRIES` (`SessionsWebSocket.ts:26`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_SESSION_NOT_FOUND_RETRIES: u32 = 3;
 /// `PERMANENT_CLOSE_CODES` (`SessionsWebSocket.ts:34-36`) — 4003 unauthorized.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PERMANENT_CLOSE_CODES: &[i32] = &[4003];
 /// Legacy's literal forced-reconnect delay (`SessionsWebSocket.ts:402`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FORCED_RECONNECT_DELAY_MS: u64 = 500;
 /// `NO_CONTENT_MESSAGE` (`src/constants/messages.ts:1`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const NO_CONTENT_MESSAGE: &str = "(no content)";
 
 // ---------------------------------------------------------------------------
@@ -98,6 +105,7 @@ pub const NO_CONTENT_MESSAGE: &str = "(no content)";
 
 /// JS `String(value)` for the values these files stringify (log labels,
 /// `Array.prototype.join`, template interpolation).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_string(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
@@ -112,6 +120,7 @@ pub fn js_string(value: &Value) -> String {
 /// `Array.prototype.join` renders null/undefined elements as `""`; plain
 /// `String(null)` is `"null"`. Both call sites that join are `join(', ')`
 /// (`sdkMessageAdapter.ts:58`) and `Array.toString`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn join_element(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -122,6 +131,7 @@ fn join_element(value: &Value) -> String {
 /// JS `String(number)` for the interpolation used by tool progress
 /// (`sdkMessageAdapter.ts:117`). Integers print without a decimal point
 /// (`String(3)` → `"3"`), unlike Rust's `{}` on `3.0`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_number_string(value: &Value) -> String {
     match value {
         Value::Number(n) => number_to_js_string(n),
@@ -129,6 +139,7 @@ pub fn js_number_string(value: &Value) -> String {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn number_to_js_string(n: &serde_json::Number) -> String {
     if let Some(i) = n.as_i64() {
         return i.to_string();
@@ -149,6 +160,7 @@ fn number_to_js_string(n: &serde_json::Number) -> String {
 /// `JSON.stringify(value)` (`utils/slowOperations.ts:170`). JS returns
 /// `undefined` for values JSON cannot represent; that maps to `"undefined"`
 /// in a template literal.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn json_stringify(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "undefined".to_string())
 }
@@ -199,6 +211,7 @@ pub fn random_uuid_v4() -> String {
 /// implementation has no read half and always returns [`SocketPoll::Idle`], so
 /// the fake sockets the state-machine tests inject are unaffected.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SocketPoll {
     Idle,
     Text(String),
@@ -206,6 +219,7 @@ pub enum SocketPoll {
 }
 
 /// Legacy `WebSocketLike` (`SessionsWebSocket.ts:67-72`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait SessionSocket {
     fn send(&mut self, data: &str);
     fn close(&mut self);
@@ -223,6 +237,7 @@ pub trait SessionSocket {
 /// The connect request legacy hands to `new WebSocket(url, { headers })`
 /// (`SessionsWebSocket.ts:115-118`, `:166-170`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ConnectRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
@@ -232,10 +247,12 @@ pub struct ConnectRequest {
 /// (`SessionsWebSocket.ts:100-205`). `open` is a synchronous handshake in this
 /// port, so a failure is reported to the state machine instead of surfacing as
 /// an asynchronous `error` event.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait SocketConnector {
     fn open(&mut self, request: &ConnectRequest) -> Result<Box<dyn SessionSocket>, String>;
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 type WsSocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
 
 /// The live transport: `tungstenite` text frames over `ws://`/`wss://`.
@@ -243,11 +260,13 @@ type WsSocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::
 /// Legacy built the same connection inline with Bun's `WebSocket` or the `ws`
 /// package (`SessionsWebSocket.ts:120-204`). Header auth is identical; proxy
 /// and mTLS options stay with the caller's connector configuration.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TungsteniteSessionSocket {
     socket: WsSocket,
 }
 
 impl TungsteniteSessionSocket {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(socket: WsSocket) -> Self {
         Self { socket }
     }
@@ -321,11 +340,13 @@ impl SessionSocket for TungsteniteSessionSocket {
 /// `poll_timeout_ms` bounds [`TungsteniteSessionSocket::try_recv_text`] on both
 /// plaintext and rustls connections by applying the timeout to the underlying
 /// TCP stream.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TungsteniteConnector {
     pub poll_timeout_ms: u64,
 }
 
 impl TungsteniteConnector {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(poll_timeout_ms: u64) -> Self {
         Self { poll_timeout_ms }
     }
@@ -373,6 +394,7 @@ impl SocketConnector for TungsteniteConnector {
 /// from `BASE_API_URL` before rewriting `https` to `wss`; tungstenite speaks
 /// the `ws`/`wss` scheme, so a loopback or proxy-supplied base URL is converted
 /// here rather than changing the legacy-derived URL builder.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn normalize_ws_url(url: &str) -> String {
     if let Some(rest) = url.strip_prefix("http://") {
         format!("ws://{rest}")
@@ -386,6 +408,7 @@ fn normalize_ws_url(url: &str) -> String {
 /// Clock + timer seam replacing `setTimeout`/`setInterval`/`Date.now`
 /// (`SessionsWebSocket.ts:295-313`). `schedule` returns an id `handle_timer`
 /// can recognize; `cancel` is `clearTimeout`/`clearInterval`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait SessionScheduler {
     fn now_ms(&mut self) -> u64;
     fn schedule(&mut self, delay_ms: u64) -> u64;
@@ -393,10 +416,12 @@ pub trait SessionScheduler {
 }
 
 /// `randomUUID()` calls (`SessionsWebSocket.ts:349`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait IdGenerator {
     fn new_id(&mut self) -> String;
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RandomIdGenerator;
 
 impl IdGenerator for RandomIdGenerator {
@@ -407,11 +432,13 @@ impl IdGenerator for RandomIdGenerator {
 
 /// `logForDebugging` / `logError` sink. Both are user-visible in CLI logs, so
 /// every legacy string is passed through verbatim.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait RemoteLog {
     fn debug(&mut self, message: &str);
     fn error(&mut self, message: &str);
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct NoopLog;
 
 impl RemoteLog for NoopLog {
@@ -421,10 +448,12 @@ impl RemoteLog for NoopLog {
 
 /// `config.getAccessToken()` — read fresh for every connection attempt
 /// (`SessionsWebSocket.ts:113-114`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait AccessTokenSource {
     fn access_token(&mut self) -> String;
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FnTokenSource<F: FnMut() -> String>(pub F);
 
 impl<F: FnMut() -> String> AccessTokenSource for FnTokenSource<F> {
@@ -433,13 +462,16 @@ impl<F: FnMut() -> String> AccessTokenSource for FnTokenSource<F> {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type SharedTokenSource = Rc<RefCell<Box<dyn AccessTokenSource>>>;
 
 /// A cloneable handle so several owners (manager, WS callbacks) can log.
 #[derive(Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SharedLog(pub Rc<RefCell<Box<dyn RemoteLog>>>);
 
 impl SharedLog {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(log: Box<dyn RemoteLog>) -> Self {
         Self(Rc::new(RefCell::new(log)))
     }
@@ -466,6 +498,7 @@ impl RemoteLog for SharedLog {
 
 /// `ConvertedMessage` (`sdkMessageAdapter.ts:145-148`).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ConvertedMessage {
     Message(Value),
     StreamEvent(Value),
@@ -474,6 +507,7 @@ pub enum ConvertedMessage {
 
 /// `ConvertOptions` (`sdkMessageAdapter.ts:150-163`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ConvertOptions {
     pub convert_tool_results: bool,
     pub convert_user_text_messages: bool,
@@ -481,6 +515,7 @@ pub struct ConvertOptions {
 
 /// The deterministic inputs legacy reads inline: `new Date().toISOString()`,
 /// `randomUUID()` (via `createUserMessage`), and `logForDebugging`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AdapterContext<'a> {
     pub now_iso: &'a str,
     pub new_uuid: &'a mut dyn FnMut() -> String,
@@ -488,17 +523,20 @@ pub struct AdapterContext<'a> {
 }
 
 impl<'a> AdapterContext<'a> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn debug(&mut self, message: &str) {
         self.log.debug(message);
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn insert_if_present(map: &mut Map<String, Value>, key: &str, value: Option<&Value>) {
     if let Some(v) = value {
         map.insert(key.to_string(), v.clone());
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn message_with_uuid_and_timestamp(
     mut map: Map<String, Value>,
     uuid: Option<&Value>,
@@ -510,6 +548,7 @@ fn message_with_uuid_and_timestamp(
 }
 
 /// `convertAssistantMessage` (`sdkMessageAdapter.ts:31-40`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn convert_assistant_message(msg: &Value, now_iso: &str) -> Value {
     let mut map = Map::new();
     map.insert("type".to_string(), json!("assistant"));
@@ -524,6 +563,7 @@ fn convert_assistant_message(msg: &Value, now_iso: &str) -> Value {
 }
 
 /// `convertStreamEvent` (`sdkMessageAdapter.ts:45-50`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn convert_stream_event(msg: &Value) -> Value {
     let mut map = Map::new();
     map.insert("type".to_string(), json!("stream_event"));
@@ -535,6 +575,7 @@ fn convert_stream_event(msg: &Value) -> Value {
 }
 
 /// `convertResultMessage` (`sdkMessageAdapter.ts:55-69`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn convert_result_message(msg: &Value, now_iso: &str) -> Value {
     let is_error = msg.get("subtype").and_then(Value::as_str) != Some("success");
     let content = if is_error {
@@ -566,6 +607,7 @@ fn convert_result_message(msg: &Value, now_iso: &str) -> Value {
 }
 
 /// `convertInitMessage` (`sdkMessageAdapter.ts:74-83`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn convert_init_message(msg: &Value, now_iso: &str) -> Value {
     let model = msg
         .get("model")
@@ -584,6 +626,7 @@ fn convert_init_message(msg: &Value, now_iso: &str) -> Value {
 
 /// `convertStatusMessage` (`sdkMessageAdapter.ts:88-104`). Returns `None` for
 /// a falsy `status` (legacy `if (!msg.status) return null`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn convert_status_message(msg: &Value, now_iso: &str) -> Option<Value> {
     let status = match msg.get("status") {
         Some(Value::String(s)) if !s.is_empty() => s,
@@ -607,6 +650,7 @@ fn convert_status_message(msg: &Value, now_iso: &str) -> Option<Value> {
 }
 
 /// `convertToolProgressMessage` (`sdkMessageAdapter.ts:111-123`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn convert_tool_progress_message(msg: &Value, now_iso: &str) -> Value {
     let tool_name = msg
         .get("tool_name")
@@ -629,6 +673,7 @@ fn convert_tool_progress_message(msg: &Value, now_iso: &str) -> Value {
 }
 
 /// `fromSDKCompactMetadata` (`utils/messages/mappers.ts:98-113`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn from_sdk_compact_metadata(meta: &Value) -> Value {
     let mut out = Map::new();
     insert_if_present(&mut out, "trigger", meta.get("trigger"));
@@ -647,6 +692,7 @@ fn from_sdk_compact_metadata(meta: &Value) -> Value {
 }
 
 /// `convertCompactBoundaryMessage` (`sdkMessageAdapter.ts:128-140`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn convert_compact_boundary_message(msg: &Value, now_iso: &str) -> Value {
     let mut map = Map::new();
     map.insert("type".to_string(), json!("system"));
@@ -663,6 +709,7 @@ fn convert_compact_boundary_message(msg: &Value, now_iso: &str) -> Value {
 }
 
 /// `createUserMessage` (`utils/messages.ts:460-520`) as used by the adapter.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn create_user_message(
     content: Value,
     tool_use_result: Option<&Value>,
@@ -699,6 +746,7 @@ fn create_user_message(
 }
 
 /// `msg.type === 'user'` arm (`sdkMessageAdapter.ts:176-215`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn convert_user_message(
     msg: &Value,
     opts: ConvertOptions,
@@ -732,6 +780,7 @@ fn convert_user_message(
 }
 
 /// `convertSDKMessage` (`sdkMessageAdapter.ts:168-278`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn convert_sdk_message(
     msg: &Value,
     opts: ConvertOptions,
@@ -798,6 +847,7 @@ pub fn convert_sdk_message(
 
 /// Clock/uuid convenience for a production caller. Tests use
 /// [`convert_sdk_message`] with fixed inputs instead.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn convert_sdk_message_now(msg: &Value, opts: ConvertOptions) -> ConvertedMessage {
     let mut log = NoopLog;
     let now = now_iso();
@@ -811,17 +861,20 @@ pub fn convert_sdk_message_now(msg: &Value, opts: ConvertOptions) -> ConvertedMe
 }
 
 /// `isSessionEndMessage` (`sdkMessageAdapter.ts:283-285`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_session_end_message(msg: &Value) -> bool {
     msg.get("type").and_then(Value::as_str) == Some("result")
 }
 
 /// `isSuccessResult` (`sdkMessageAdapter.ts:290-292`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_success_result(msg: &Value) -> bool {
     msg.get("subtype").and_then(Value::as_str) == Some("success")
 }
 
 /// `getResultText` (`sdkMessageAdapter.ts:297-302`). Legacy returns the typed
 /// `result`; a missing field becomes `None` here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_result_text(msg: &Value) -> Option<String> {
     if is_success_result(msg) {
         msg.get("result")
@@ -838,6 +891,7 @@ pub fn get_result_text(msg: &Value) -> Option<String> {
 
 /// `WebSocketState` (`SessionsWebSocket.ts:38`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum WebSocketState {
     Connecting,
     Connected,
@@ -848,12 +902,14 @@ pub enum WebSocketState {
 /// sources: the socket `error` event (`SessionsWebSocket.ts:147-151`,
 /// `:189-192`) and a JSON parse failure (`:222-228`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SessionSocketErrorKind {
     WebSocket,
     Parse,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionSocketError {
     pub kind: SessionSocketErrorKind,
     pub message: String,
@@ -861,6 +917,7 @@ pub struct SessionSocketError {
 
 /// `SessionsWebSocketCallbacks` (`SessionsWebSocket.ts:57-65`).
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionsWebSocketCallbacks {
     pub on_message: Option<Box<dyn FnMut(Value)>>,
     pub on_close: Option<Box<dyn FnMut()>>,
@@ -870,6 +927,7 @@ pub struct SessionsWebSocketCallbacks {
 }
 
 impl SessionsWebSocketCallbacks {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn emit_message(&mut self, message: Value) {
         if let Some(cb) = self.on_message.as_mut() {
             cb(message);
@@ -900,6 +958,7 @@ impl SessionsWebSocketCallbacks {
 /// Everything [`SessionsWebSocket::new`] needs. The transport pieces are the
 /// injected seams; `base_api_url` is `getOauthConfig().BASE_API_URL`
 /// (`SessionsWebSocket.ts:108`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionsWebSocketConfig {
     pub session_id: String,
     pub org_uuid: String,
@@ -915,6 +974,7 @@ pub struct SessionsWebSocketConfig {
 /// Outcome of `handleClose` (`SessionsWebSocket.ts:234-288`), returned so the
 /// state transition is assertable in addition to the callbacks.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum CloseDisposition {
     /// `this.state === 'closed'` early return (`:237-239`).
     AlreadyClosed,
@@ -930,6 +990,7 @@ pub enum CloseDisposition {
 
 /// Outcome of one inbound frame (`handleMessage`, `SessionsWebSocket.ts:210-229`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum InboundOutcome {
     Delivered,
     /// Parsed JSON but not an object with a string `type` (`:216-221`).
@@ -939,6 +1000,7 @@ pub enum InboundOutcome {
 
 /// Result of one [`SessionsWebSocket::poll_socket`] step.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SessionsPoll {
     /// No frame was ready (or the transport has no read half).
     Idle,
@@ -948,16 +1010,19 @@ pub enum SessionsPoll {
 
 /// `isSessionsMessage` (`SessionsWebSocket.ts:46-55`): any object with a
 /// string `type` is accepted; downstream handlers decide what to do with it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_sessions_message(value: &Value) -> bool {
     value.get("type").is_some_and(|t| t.is_string())
 }
 
 /// `getOauthConfig().BASE_API_URL.replace('https://', 'wss://')`
 /// (`SessionsWebSocket.ts:108`) — JS `replace` substitutes the first match.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn websocket_base_url(api_base_url: &str) -> String {
     api_base_url.replacen("https://", "wss://", 1)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionsWebSocket {
     session_id: String,
     org_uuid: String,
@@ -977,6 +1042,7 @@ pub struct SessionsWebSocket {
 }
 
 impl SessionsWebSocket {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(config: SessionsWebSocketConfig) -> Self {
         Self {
             session_id: config.session_id,
@@ -1325,6 +1391,7 @@ pub enum RemotePermissionResponse {
 }
 
 impl RemotePermissionResponse {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn behavior(&self) -> &'static str {
         match self {
             RemotePermissionResponse::Allow { .. } => "allow",
@@ -1337,6 +1404,7 @@ impl RemotePermissionResponse {
 /// closure lives on [`RemoteSessionManagerDeps`] so the WS and the manager can
 /// share one source.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RemoteSessionConfig {
     pub session_id: String,
     pub org_uuid: String,
@@ -1345,6 +1413,7 @@ pub struct RemoteSessionConfig {
 }
 
 /// `createRemoteSessionConfig` (`RemoteSessionManager.ts:329-343`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_remote_session_config(
     session_id: impl Into<String>,
     org_uuid: impl Into<String>,
@@ -1361,6 +1430,7 @@ pub fn create_remote_session_config(
 
 /// `RemoteSessionCallbacks` (`RemoteSessionManager.ts:64-85`).
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RemoteSessionCallbacks {
     pub on_message: Option<Box<dyn FnMut(Value)>>,
     pub on_permission_request: Option<Box<dyn FnMut(Value, &str)>>,
@@ -1373,12 +1443,14 @@ pub struct RemoteSessionCallbacks {
 
 /// `RemoteMessageContent` (`utils/teleport/api.ts:349-351`).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum RemoteMessageContent {
     Text(String),
     Blocks(Vec<Value>),
 }
 
 impl RemoteMessageContent {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_value(&self) -> Value {
         match self {
             RemoteMessageContent::Text(text) => json!(text),
@@ -1388,6 +1460,7 @@ impl RemoteMessageContent {
 }
 
 /// `sendEventToRemoteSession` (`utils/teleport/api.ts:361`), async in legacy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait RemoteEventSender {
     fn send_event(
         &mut self,
@@ -1400,6 +1473,7 @@ pub trait RemoteEventSender {
 /// The WS transport factory. Legacy's `connect()` did
 /// `new SessionsWebSocket(...)` then `void this.websocket.connect()`; the
 /// factory owns both halves so the manager stays transport-free.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionsWebSocketFactoryConfig {
     pub session_id: String,
     pub org_uuid: String,
@@ -1408,10 +1482,12 @@ pub struct SessionsWebSocketFactoryConfig {
     pub log: Box<dyn RemoteLog>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait SessionsWebSocketFactory {
     fn create(&mut self, config: SessionsWebSocketFactoryConfig) -> SessionsWebSocket;
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RemoteSessionManagerDeps {
     pub token_source: SharedTokenSource,
     pub ws_factory: Box<dyn SessionsWebSocketFactory>,
@@ -1420,6 +1496,7 @@ pub struct RemoteSessionManagerDeps {
 }
 
 /// `RemoteSessionManager` (`RemoteSessionManager.ts:95-324`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RemoteSessionManager {
     config: RemoteSessionConfig,
     callbacks: Rc<RefCell<RemoteSessionCallbacks>>,
@@ -1433,6 +1510,7 @@ pub struct RemoteSessionManager {
 }
 
 impl RemoteSessionManager {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
         config: RemoteSessionConfig,
         callbacks: RemoteSessionCallbacks,
@@ -1741,6 +1819,7 @@ impl RemoteSessionManager {
 /// `createSyntheticAssistantMessage` (`remotePermissionBridge.ts:12-46`).
 /// `uuid`/`now_iso` are injected because legacy calls `randomUUID()` and
 /// `new Date().toISOString()` inline.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_synthetic_assistant_message(
     request: &Value,
     request_id: &str,
@@ -1780,17 +1859,20 @@ pub fn create_synthetic_assistant_message(
 }
 
 /// Convenience wrapper using the real clock and RNG.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_synthetic_assistant_message_now(request: &Value, request_id: &str) -> Value {
     create_synthetic_assistant_message(request, request_id, &now_iso(), &random_uuid_v4())
 }
 
 /// `createToolStub` (`remotePermissionBridge.ts:53-78`). Only the fields with
 /// behaviour are modelled; the rest are booleans/empty returns.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ToolStub {
     pub name: String,
 }
 
 impl ToolStub {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(name: impl Into<String>) -> Self {
         Self { name: name.into() }
     }

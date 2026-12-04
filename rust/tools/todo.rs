@@ -1,4 +1,4 @@
-
+﻿
 //! TodoWrite: the session task checklist.
 //!
 //! Behaviour mirrors `src/tools/TodoWriteTool/TodoWriteTool.ts`: the whole list
@@ -80,6 +80,7 @@ impl TodoItem {
         })
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn to_json(&self) -> Value {
         json!({
             "content": self.content,
@@ -100,6 +101,7 @@ pub struct TodoWriteOutcome {
 }
 
 impl TodoWriteOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         json!({
             "oldTodos": self.old_todos.iter().map(TodoItem::to_json).collect::<Vec<_>>(),
@@ -128,6 +130,7 @@ impl TodoStore {
         self.items = items;
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_verification_nudge(&mut self, enabled: bool) {
         self.verification_nudge_enabled = enabled;
     }

@@ -1,4 +1,4 @@
-
+﻿
 //! `teleport` subsystem -- offline-testable core, ported from
 //! `src/utils/teleport/` (api.ts, environments.ts, environmentSelection.ts,
 //! gitBundle.ts; 851 legacy lines, zero prior Rust owner).
@@ -92,10 +92,12 @@ pub const MAX_TELEPORT_RETRIES: usize = TELEPORT_RETRY_DELAYS.len();
 
 /// `gitBundle.ts:26` -- `DEFAULT_BUNDLE_MAX_BYTES` (GrowthBook
 /// `tengu_ccr_bundle_max_bytes` overrides it at the call site).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_BUNDLE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 
 /// `src/utils/settings/constants.ts` -- order matters, later sources override
 /// earlier ones. `environmentSelection.ts` iterates this in reverse.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SETTING_SOURCES: [&str; 5] = [
     "userSettings",
     "projectSettings",
@@ -109,18 +111,25 @@ pub const SETTING_SOURCES: [&str; 5] = [
 pub const WEB_SESSION_AUTH_ERROR: &str = "Claude Code web sessions require authentication with a Claude.ai account. API key authentication is not sufficient. Please run /login to authenticate, or check your authentication status with /status.";
 pub const ORG_UUID_ERROR: &str = "Unable to get organization UUID";
 /// `environments.ts:82`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const NO_ACCESS_TOKEN_ERROR: &str = "No access token available";
 
 /// `gitBundle.ts:104` -- the last-resort too-large text (verbatim, no
 /// trailing period).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const REPO_TOO_LARGE_ERROR: &str =
     "Repo is too large to bundle. Please setup GitHub on https://claude.ai/code";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const NOT_A_GIT_REPO_ERROR: &str = "Not in a git repository";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const EMPTY_REPO_ERROR: &str = "Repository has no commits yet";
 /// `gitBundle.ts:248` -- fixed relative path so the CCR receiver can find it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SEED_BUNDLE_RELATIVE_PATH: &str = "_source_seed.bundle";
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SEED_STASH_REF: &str = "refs/seed/stash";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SEED_ROOT_REF: &str = "refs/seed/root";
 
 // ---------------------------------------------------------------------------
@@ -189,6 +198,7 @@ pub fn environments_url(base_api_url: &str) -> String {
 }
 
 /// `environments.ts:88`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_cloud_environment_url(base_api_url: &str) -> String {
     format!("{base_api_url}/v1/environment_providers/cloud/create")
 }
@@ -204,6 +214,7 @@ pub fn session_url(base_api_url: &str, session_id: &str) -> String {
 }
 
 /// `api.ts:369`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn session_events_url(base_api_url: &str, session_id: &str) -> String {
     format!("{base_api_url}/v1/sessions/{session_id}/events")
 }
@@ -212,6 +223,7 @@ pub fn session_events_url(base_api_url: &str, session_id: &str) -> String {
 /// `createDefaultCloudEnvironment`, byte-exact (key order included). Built by
 /// hand rather than via `serde_json` because `Value` key order is not
 /// insertion order by default.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_cloud_environment_body(name: &str) -> String {
     format!(
         concat!(
@@ -230,6 +242,7 @@ pub fn create_cloud_environment_body(name: &str) -> String {
 /// `\b \t \n \f \r`, other U+0000-U+001F as lowercase `\u00xx`; non-ASCII
 /// passes through unescaped. Lone surrogates cannot exist in `&str`, so the
 /// only divergence is unreachable.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn json_stringify_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -267,6 +280,7 @@ pub enum TransportErrorKind {
     /// Response with status < 500 (won't be retried).
     ClientStatus(u16),
     /// Not an axios error at all.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     NotAxiosError,
 }
 
@@ -396,6 +410,7 @@ fn classify_reqwest_error(error: reqwest::Error) -> (TransportErrorKind, String)
 pub enum TeleportHttpMethod {
     Get,
     Post,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Patch,
 }
 
@@ -530,6 +545,7 @@ impl TeleportClient {
     }
 
     /// One GET, retained for the pre-existing fetch entries.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn get(
         &self,
         url: &str,
@@ -763,6 +779,7 @@ pub struct EnvironmentListResponse {
 /// `err.message` for a thrown/network error.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EnvironmentsFetchOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Ok(Vec<EnvironmentResource>),
     Status { status: u16, status_text: String },
     Transport { message: String },
@@ -1009,6 +1026,7 @@ pub fn fetch_code_sessions_result(
 /// means 4xx responses reach this code and 5xx reject as axios errors.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionFetchOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Ok(Box<SessionResource>),
     Status {
         status: u16,
@@ -1053,6 +1071,7 @@ pub fn fetch_session_result(
 
 /// `environmentSelection.ts:8-12`.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvironmentSelectionInfo {
     pub available_environments: Vec<EnvironmentResource>,
     pub selected_environment: Option<EnvironmentResource>,
@@ -1063,6 +1082,7 @@ pub struct EnvironmentSelectionInfo {
 /// `getSettings_DEPRECATED()?.remote?.defaultEnvironmentId`; `source_default_id`
 /// returns that same field for one named source (`None` when the source has
 /// no value). Pure so the priority walk is testable without settings IO.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_environment_selection_info<F>(
     environments: Vec<EnvironmentResource>,
     merged_default_environment_id: Option<&str>,
@@ -1230,6 +1250,7 @@ pub fn parse_github_repository(input: &str) -> Option<String> {
 
 /// `gitBundle.ts:28`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum BundleScope {
     All,
     Head,
@@ -1237,6 +1258,7 @@ pub enum BundleScope {
 }
 
 impl BundleScope {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             BundleScope::All => "all",
@@ -1248,6 +1270,7 @@ impl BundleScope {
 
 /// `gitBundle.ts:40`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum BundleFailReason {
     GitError,
     TooLarge,
@@ -1255,6 +1278,7 @@ pub enum BundleFailReason {
 }
 
 impl BundleFailReason {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             BundleFailReason::GitError => "git_error",
@@ -1266,6 +1290,7 @@ impl BundleFailReason {
 
 /// `gitBundle.ts:30-38` -- the discriminated union, `failReason` optional.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum BundleUploadResult {
     Success {
         file_id: String,
@@ -1294,6 +1319,7 @@ pub trait GitRunner {
     /// `preserveOutputOnError: true`. Never throws; spawn failure surfaces as
     /// a non-zero `code` with `stderr` carrying the OS error.
     fn run(&self, args: &[&str], cwd: &Path) -> CommandOutput;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn file_size(&self, path: &Path) -> io::Result<u64>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     /// `generateTempFilePath('ccr-seed', '.bundle')`.
@@ -1302,6 +1328,7 @@ pub trait GitRunner {
 
 /// The `uploadFile(bundlePath, '_source_seed.bundle', config)` hand-off.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UploadOutcome {
     pub success: bool,
     pub file_id: String,
@@ -1309,6 +1336,7 @@ pub struct UploadOutcome {
     pub error: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait BundleUploader {
     fn upload(&mut self, path: &Path, relative_path: &str) -> UploadOutcome;
 }
@@ -1319,6 +1347,7 @@ pub trait BundleUploader {
 /// constructs `FilesApiConfig` from the session JWT; the caller passes the
 /// same fields here, so the transport, retry schedule, size cap and multipart
 /// shape are the Files API module's, not a second implementation.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FilesApiBundleUploader {
     pub config: crate::files_api::FilesApiConfig,
 }
@@ -1347,6 +1376,7 @@ impl BundleUploader for FilesApiBundleUploader {
 /// forwards this to the analytics module; optional fields are absent for the
 /// outcomes that do not set them in legacy.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BundleEvent {
     pub outcome: &'static str,
     pub max_bytes: Option<u64>,
@@ -1356,6 +1386,7 @@ pub struct BundleEvent {
 }
 
 impl BundleEvent {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn empty_repo() -> Self {
         BundleEvent {
             outcome: "empty_repo",
@@ -1397,6 +1428,7 @@ impl BundleEvent {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum BundleCreateResult {
     // The created size is only used for the cap checks inside the fallback
     // chain; legacy's caller ignores it too (it reports `upload.size`).
@@ -1524,6 +1556,7 @@ fn random_uuid_v4() -> String {
 /// (`tengu_ccr_bundle_max_bytes`); `None` means the 100MB default.
 /// `on_event` receives the analytics payloads; `on_debug` receives the
 /// `logForDebugging` lines. Emission order matches the legacy call order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_and_upload_git_bundle<R: GitRunner, U: BundleUploader>(
     runner: &R,
     uploader: &mut U,
@@ -1608,6 +1641,7 @@ pub fn create_and_upload_git_bundle<R: GitRunner, U: BundleUploader>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn run_bundle_body<R: GitRunner, U: BundleUploader>(
     runner: &R,
     uploader: &mut U,
@@ -1659,6 +1693,7 @@ fn run_bundle_body<R: GitRunner, U: BundleUploader>(
 /// squashed-root, each bounded by `max_bytes` (`<=` passes). `has_stash`
 /// becomes the extra `refs/seed/stash` ref on the `--all`/`HEAD` bundles and
 /// picks the stash tree for the squashed tier.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn bundle_with_fallback<R: GitRunner>(
     runner: &R,
     git_root: &Path,
@@ -1832,6 +1867,7 @@ pub const TELEPORT_GIT_NOT_CLEAN_ERROR: &str = "Git working directory is not cle
 /// `teleport.tsx:56` -- the suggestion system message when checkout succeeded.
 pub const TELEPORT_RESUMED_SYSTEM_MESSAGE: &str = "Session resumed";
 /// `teleport.tsx:611` -- `/status` hint appended to a 404.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TELEPORT_STATUS_HINT: &str = "Run /status in Claude Code to check your account.";
 /// `teleport.tsx:68` -- the meta user notice. `{cwd}` is the updated working
 /// directory (`getOriginalCwd()` in legacy).
@@ -1982,6 +2018,7 @@ pub enum RepoValidationStatus {
     Mismatch,
     NotInRepo,
     NoRepoRequired,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Error,
 }
 
@@ -2708,6 +2745,7 @@ pub fn teleport_from_sessions_api<H: TeleportTransport + ?Sized>(
 
 /// `pollRemoteSessionEvents` (`teleport.tsx:633-715`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PollRemoteSessionResponse {
     pub new_events: Vec<Value>,
     pub last_event_id: Option<String>,
@@ -2715,6 +2753,7 @@ pub struct PollRemoteSessionResponse {
     pub session_status: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn poll_remote_session_events<H: TeleportTransport + ?Sized>(
     transport: &H,
     base_api_url: &str,
@@ -2830,6 +2869,7 @@ pub fn poll_remote_session_events<H: TeleportTransport + ?Sized>(
 /// `archiveRemoteSession` (`teleport.tsx:1200-1225`). Fire-and-forget: a
 /// missing credential or org UUID is a quiet no-op, 200/409 is success, and a
 /// transport failure is reported through `on_error` without propagating.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn archive_remote_session<H: TeleportTransport + ?Sized>(
     transport: &H,
     base_api_url: &str,
@@ -2873,6 +2913,7 @@ pub struct TeleportResumeContext<'a> {
     pub access_token: Option<&'a str>,
     pub org_uuid: Option<&'a str>,
     pub policy_allowed: bool,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub after_last_compact: bool,
     /// `detectCurrentRepositoryWithHost()`; the caller owns the git runner.
     pub current_repository: Option<ParsedRepository>,
@@ -3003,6 +3044,7 @@ pub fn prepare_teleport_resume<H: TeleportTransport + ?Sized>(
 
 /// `teleportResumeCodeSession` (`teleport.tsx:430-503`): gate + fetch +
 /// repository validation, then the transcript fetch.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn teleport_resume_code_session<H: TeleportTransport + ?Sized>(
     transport: &H,
     context: &TeleportResumeContext<'_>,
@@ -3047,6 +3089,7 @@ pub struct TeleportToRemoteOptions {
     pub model: Option<String>,
     pub permission_mode: Option<String>,
     pub ultraplan: bool,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub use_default_environment: bool,
     pub environment_id: Option<String>,
     pub environment_variables: BTreeMap<String, String>,
@@ -3064,6 +3107,7 @@ pub struct TeleportCreateContext {
     pub base_api_url: String,
     pub access_token: Option<String>,
     pub org_uuid: Option<String>,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub session_id: String,
     pub repository: Option<ParsedRepository>,
     pub default_branch: Option<String>,
@@ -3615,6 +3659,7 @@ pub fn slice_utf16_units(s: &str, limit: usize) -> String {
 /// module formats. ECMA-262 picks the larger integer on ties (half away from
 /// zero for positives); `f64::round` matches, and the digits are rendered
 /// from integers so no binary-float re-rounding can creep in.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_to_fixed(value: f64, digits: usize) -> String {
     if !value.is_finite() {
         return value.to_string();

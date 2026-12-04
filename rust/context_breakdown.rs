@@ -1,4 +1,4 @@
-//! Per-category context breakdown — the category math behind `/context`.
+﻿//! Per-category context breakdown — the category math behind `/context`.
 //!
 //! Port of `src/utils/analyzeContext.ts` (1382 physical lines, 1259 non-blank).
 //! Legacy's `/context` panel builds a `ContextData` whose `categories` array
@@ -87,6 +87,7 @@ pub const MANUAL_COMPACT_BUFFER_TOKENS: i64 = 3_000;
 pub const SYSTEM_PROMPT_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
 
 /// `'Skills'` (`:1084`) — the row fed by `skillFrontmatterTokens`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SKILLS_CATEGORY_NAME: &str = "Skills";
 
 /// `'Free space'` (`:1154`), the one category allowed to own 0 squares.
@@ -127,12 +128,14 @@ pub fn rough_tokens(content: &str) -> i64 {
 
 /// `roughTokenCountEstimation(content, bytesPerToken)` with an explicit ratio
 /// (`tokenEstimation.ts:203`), as [`bytes_per_token_for_file_type`] drives it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn rough_tokens_with_ratio(content: &str, bytes_per_token: i64) -> i64 {
     crate::compact::rough_token_count_estimation(content, bytes_per_token)
 }
 
 /// `bytesPerTokenForFileType` (`tokenEstimation.ts:215`): dense JSON costs ~2
 /// chars/token (`json`/`jsonl`/`jsonc`), everything else 4.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn bytes_per_token_for_file_type(file_extension: &str) -> i64 {
     match file_extension {
         "json" | "jsonl" | "jsonc" => 2,
@@ -265,6 +268,7 @@ pub struct BreakdownMemoryFile {
 }
 
 impl BreakdownMemoryFile {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(path: &str, file_type: &str, content: &str) -> Self {
         Self {
             path: path.to_owned(),
@@ -439,6 +443,7 @@ impl BreakdownBlock {
 pub enum MessageRole {
     Assistant,
     User,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Attachment,
 }
 
@@ -453,6 +458,7 @@ pub struct BreakdownMessage {
 }
 
 impl BreakdownMessage {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn text(role: MessageRole, content: &str) -> Self {
         Self {
             role,
@@ -1384,6 +1390,7 @@ pub fn summarize_skills(skills: &[(String, String, String, String)]) -> (i64, Op
 ///
 /// Deliberately NOT a limit implementation: inventing a cap or a
 /// total-vs-included split here would diverge from the spec being ported.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn command_info_from_skills(skills: &[(String, String, String, String)]) -> (i64, i64) {
     let len = skills.len() as i64;
     (len, len)
@@ -1694,6 +1701,7 @@ pub fn build_categories(totals: &CategoryTotals, user_type_ant: bool) -> Vec<Con
 /// and either buffer row. All four exclusions are load-bearing — without the
 /// buffer one this returns `usage + 33000` and silently disagrees with
 /// `ContextData::total_tokens`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn actual_usage(categories: &[ContextCategory]) -> i64 {
     categories
         .iter()

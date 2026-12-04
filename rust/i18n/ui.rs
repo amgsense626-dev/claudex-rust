@@ -1,4 +1,4 @@
-use crate::i18n::{I18n, Locale, truncate_to_width};
+﻿use crate::i18n::{I18n, Locale, truncate_to_width};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -10,6 +10,7 @@ use ratatui::{
 };
 
 /// Language selection UI component
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LanguageSelector {
     i18n: I18n,
     selected_index: usize,
@@ -18,6 +19,7 @@ pub struct LanguageSelector {
 }
 
 impl LanguageSelector {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(i18n: I18n) -> Self {
         let locales = I18n::available_locales();
         let current = i18n.current_locale();
@@ -189,6 +191,7 @@ impl LanguageSelector {
 }
 
 /// Helper function to create a language menu item for integration
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_language_menu_item(i18n: &I18n) -> String {
     let label = i18n.t("menu.language");
     let current = i18n.current_locale().native_name();
@@ -196,6 +199,7 @@ pub fn create_language_menu_item(i18n: &I18n) -> String {
 }
 
 /// A language row carries focus and selection as text, not colour alone.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn language_row_label(selected: bool, current: bool, native_name: &str) -> String {
     let pointer = if selected { "\u{276f} " } else { "  " };
     let marker = if current { "\u{25cf} " } else { "  " };

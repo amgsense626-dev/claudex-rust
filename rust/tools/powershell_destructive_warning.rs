@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/tools/PowerShellTool/destructiveCommandWarning.ts` (101 lines)
 //! — `getDestructiveCommandWarning(command)`, the informational note shown in
 //! the permission dialog.
@@ -68,6 +68,7 @@ pub struct DestructivePattern {
 
 /// The Remove-Item alternation shared by the four first entries
 /// (`destructiveCommandWarning.ts:23`), spelled with ASCII-only `\b`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const REMOVE_ALTERNATION: &str = r"(?-u:\b)(Remove-Item|rm|del|rd|rmdir|ri)(?-u:\b)";
 
 /// The four Remove-Item patterns share a prefix that must be one literal for

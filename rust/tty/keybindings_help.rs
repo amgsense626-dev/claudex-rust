@@ -1,4 +1,4 @@
-//! Keybindings help panel: searchable, filterable display of all active shortcuts.
+﻿//! Keybindings help panel: searchable, filterable display of all active shortcuts.
 //!
 //! Mounted with `?` or `/keybindings` command. Shows context-grouped bindings,
 //! supports search/filter, and displays which preset is active.
@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 /// Keybinding help panel state.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct KeybindingsHelpPanel {
     /// All bindings currently loaded (defaults + user overrides).
     pub bindings: Vec<Binding>,
@@ -23,6 +24,7 @@ pub struct KeybindingsHelpPanel {
 }
 
 impl KeybindingsHelpPanel {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(bindings: Vec<Binding>, preset_name: Option<String>) -> Self {
         Self {
             bindings,
@@ -275,6 +277,7 @@ fn top_border(inner: usize, title: &str) -> String {
 }
 
 /// Choose the widest filter hint that fits, keeping `q to close` longest.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn filter_text(context: Option<&str>, query: &str, room: usize) -> String {
     let scope = match (context, query.is_empty()) {
         (Some(ctx), true) => format!("Context: {ctx}"),
@@ -381,6 +384,7 @@ fn pad_to(text: &str, room: usize) -> String {
 
 /// Action to take after handling a key in the help panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum HelpPanelAction {
     /// Keep the panel open.
     Continue,

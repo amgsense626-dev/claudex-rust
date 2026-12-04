@@ -1,4 +1,4 @@
-//! Port of `src/bridge/sessionRunner.ts` (550 lines) and
+﻿//! Port of `src/bridge/sessionRunner.ts` (550 lines) and
 //! `src/bridge/createSession.ts` (384 lines).
 //!
 //! This module is intentionally self-contained: it imports only `std` and
@@ -45,6 +45,7 @@ pub enum SessionDoneStatus {
 }
 
 impl SessionDoneStatus {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             SessionDoneStatus::Completed => "completed",
@@ -601,6 +602,7 @@ pub trait ChildProcess: Send + Sync {
     fn take_stderr(&self) -> Option<Box<dyn BufRead + Send>>;
     fn take_stdin(&self) -> Option<Box<dyn Write + Send>>;
     /// `child.kill()` / `child.kill('SIGTERM')`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn terminate(&self);
     /// `child.kill('SIGKILL')`.
     fn force_terminate(&self);
@@ -904,6 +906,7 @@ impl DoneLatch {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn status(&self) -> Option<SessionDoneStatus> {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1001,6 +1004,7 @@ impl SessionMachine {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -1335,6 +1339,7 @@ pub fn build_child_env(
 /// `SessionHandle` (`types.ts:178-190`). `done` is a promise in legacy; here
 /// it is a latch with `done_status`/`wait_for_done`.
 pub trait SessionHandle: Send + Sync {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn session_id(&self) -> String;
     fn done_status(&self) -> Option<SessionDoneStatus>;
     fn wait_for_done(&self, timeout: Duration) -> Option<SessionDoneStatus>;
@@ -1468,6 +1473,7 @@ pub struct RunnerSessionHandle {
     session_id: String,
     done: Arc<DoneLatch>,
     machine: Arc<Mutex<SessionMachine>>,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     child: Option<Arc<dyn ChildProcess>>,
     stdin: Mutex<Option<Box<dyn Write + Send>>>,
     kill_sent: AtomicBool,
@@ -1742,15 +1748,19 @@ impl<P: ProcessSpawn + 'static> SessionSpawner for SessionRunnerSpawner<P> {
 // that throws on failure, matching legacy's deliberate lack of a try/catch.
 
 /// `getOauthConfig().BASE_API_URL` (`src/constants/oauth.ts:85`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_BASE_API_URL: &str = "https://api.anthropic.com";
 /// Beta header used by all four `createSession.ts` requests.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CCR_BYOC_BETA: &str = "ccr-byoc-2025-07-29";
 /// `timeout: 10_000` in `getBridgeSession`/`archiveBridgeSession`/
 /// `updateBridgeSessionTitle`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 10_000;
 
 /// `SessionEvent` (`createSession.ts:20-23`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionEvent {
     #[serde(rename = "type")]
     pub kind: String,
@@ -1759,6 +1769,7 @@ pub struct SessionEvent {
 
 /// `GitSource` (`createSession.ts:7-11`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct GitSource {
     #[serde(rename = "type")]
     pub kind: String,
@@ -1769,6 +1780,7 @@ pub struct GitSource {
 
 /// `GitOutcome` (`createSession.ts:13-16`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct GitOutcome {
     #[serde(rename = "type")]
     pub kind: String,
@@ -1776,6 +1788,7 @@ pub struct GitOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct GitInfo {
     #[serde(rename = "type")]
     pub kind: String,
@@ -1784,6 +1797,7 @@ pub struct GitInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionContext {
     pub sources: Vec<GitSource>,
     pub outcomes: Vec<GitOutcome>,
@@ -1793,6 +1807,7 @@ pub struct SessionContext {
 /// `requestBody` (`createSession.ts:125-136`). Field order is the declaration
 /// order so `serde_json` reproduces legacy's `JSON.stringify` key order.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CreateSessionRequestBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -1805,6 +1820,7 @@ pub struct CreateSessionRequestBody {
 }
 
 /// Arguments of `createBridgeSession` (`createSession.ts:34-54`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CreateBridgeSessionArgs {
     pub environment_id: String,
     pub title: Option<String>,
@@ -1821,6 +1837,7 @@ pub struct CreateBridgeSessionArgs {
 /// Per-call options of `getBridgeSession`/`archiveBridgeSession`/
 /// `updateBridgeSessionTitle`.
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeSessionRequestOpts {
     pub base_url: Option<String>,
     pub get_access_token: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
@@ -1832,6 +1849,7 @@ pub struct BridgeSessionRequestOpts {
 /// received response (4xx/5xx included) and `Err` only for transport failure
 /// or abort, so the port can apply axios's `validateStatus: s => s < 500`.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HttpRequest {
     pub method: String,
     pub url: String,
@@ -1842,6 +1860,7 @@ pub struct HttpRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
@@ -1849,6 +1868,7 @@ pub struct HttpResponse {
 
 /// `errorMessage(err)` (`src/utils/errors.ts:119-121`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HttpError {
     pub message: String,
 }
@@ -1861,6 +1881,7 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait HttpClient: Send + Sync {
     fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError>;
 }
@@ -1871,11 +1892,13 @@ pub trait HttpClient: Send + Sync {
 /// before the request; a reqwest timeout bounds the wait itself (legacy's
 /// axios abort cannot be ported onto a blocking call without a helper
 /// thread, and the timeout is the documented bound).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ReqwestHttpClient {
     client: reqwest::blocking::Client,
 }
 
 impl ReqwestHttpClient {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self {
             client: reqwest::blocking::Client::new(),
@@ -1928,6 +1951,7 @@ impl HttpClient for ReqwestHttpClient {
 
 /// Auth/org/model/branch/git lookups used by `createSession.ts`. All are
 /// closures so the module stays offline and deterministic under test.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeSessionApiDeps {
     pub client: Arc<dyn HttpClient>,
     /// `getClaudeAIOAuthTokens()?.accessToken`.
@@ -1948,6 +1972,7 @@ pub struct BridgeSessionApiDeps {
 
 /// `getBridgeSession`'s response shape (`createSession.ts:192-193`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeSessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_id: Option<String>,
@@ -1959,6 +1984,7 @@ pub struct BridgeSessionInfo {
 
 /// `toCompatSessionId` (`src/bridge/sessionIdCompat.ts:38-42`). The global
 /// `setCseShimGate` is replaced by the explicit `shim_enabled` flag.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_compat_session_id(id: &str, shim_enabled: bool) -> String {
     if !id.starts_with("cse_") {
         return id.to_owned();
@@ -1971,6 +1997,7 @@ pub fn to_compat_session_id(id: &str, shim_enabled: bool) -> String {
 
 /// `toInfraSessionId` (`src/bridge/sessionIdCompat.ts:54-57`). Not used by
 /// `createSession.ts`; ported alongside its sibling for the reconnect path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_infra_session_id(id: &str) -> String {
     if !id.starts_with("session_") {
         return id.to_owned();
@@ -1981,6 +2008,7 @@ pub fn to_infra_session_id(id: &str) -> String {
 // ── Repository parsing (`src/utils/detectRepository.ts:87-176`) ─────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ParsedRepository {
     pub host: String,
     pub owner: String,
@@ -1988,6 +2016,7 @@ pub struct ParsedRepository {
 }
 
 /// `looksLikeRealHostname` (`detectRepository.ts:170-176`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn looks_like_real_hostname(host: &str) -> bool {
     if !host.contains('.') {
         return false;
@@ -2000,6 +2029,7 @@ fn looks_like_real_hostname(host: &str) -> bool {
 
 /// Strip one trailing `.git` the way `(?:\.git)?$` does. The bare string
 /// `.git` is not stripped (the name group needs at least one character).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn strip_git_suffix(name: &str) -> &str {
     if name.len() > 4 {
         if let Some(stem) = name.strip_suffix(".git") {
@@ -2009,6 +2039,7 @@ fn strip_git_suffix(name: &str) -> &str {
     name
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn split_url_parts(rest: &str) -> Option<(&str, &str, &str)> {
     // `[^/:]+(?::\d+)?` host, then `/owner/name`.
     let (host_with_port, remainder) = rest.split_once('/')?;
@@ -2030,6 +2061,7 @@ fn split_url_parts(rest: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// `parseGitRemote` (`detectRepository.ts:87-124`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_git_remote(input: &str) -> Option<ParsedRepository> {
     let trimmed = input.trim();
 
@@ -2084,6 +2116,7 @@ pub fn parse_git_remote(input: &str) -> Option<ParsedRepository> {
 }
 
 /// `parseGitHubRepository` (`detectRepository.ts:132-161`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_github_repository(input: &str, on_debug: &dyn Fn(&str)) -> Option<String> {
     let trimmed = input.trim();
 
@@ -2108,6 +2141,7 @@ pub fn parse_github_repository(input: &str, on_debug: &dyn Fn(&str)) -> Option<S
 
 // ── Shared request helpers ─────────────────────────────────────────────────
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn resolve_call_token(
     get_access_token: Option<&Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     deps: &BridgeSessionApiDeps,
@@ -2121,6 +2155,7 @@ fn resolve_call_token(
     .filter(|token| !token.is_empty())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn oauth_headers(access_token: &str) -> BTreeMap<String, String> {
     // `getOAuthHeaders` (`src/utils/teleport/api.ts:276-282`). A BTreeMap
     // sorts keys; HTTP header order is not observable.
@@ -2131,6 +2166,7 @@ fn oauth_headers(access_token: &str) -> BTreeMap<String, String> {
     headers
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn ccr_headers(access_token: &str, organization_uuid: &str) -> BTreeMap<String, String> {
     let mut headers = oauth_headers(access_token);
     headers.insert("anthropic-beta".to_owned(), CCR_BYOC_BETA.to_owned());
@@ -2141,15 +2177,18 @@ fn ccr_headers(access_token: &str, organization_uuid: &str) -> BTreeMap<String, 
     headers
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn axios_status_message(status: u16) -> String {
     format!("Request failed with status code {status}")
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_json_body(body: &str) -> Option<Value> {
     serde_json::from_str(body).ok()
 }
 
 /// `extractErrorDetail` (`src/bridge/debugUtils.ts:106-121`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn extract_error_detail(data: Option<&Value>) -> Option<String> {
     let object = data?.as_object()?;
     if let Some(Value::String(message)) = object.get("message") {
@@ -2164,6 +2203,7 @@ fn extract_error_detail(data: Option<&Value>) -> Option<String> {
 }
 
 /// `status${detail ? `: ${detail}` : ''}` (`createSession.ts:163`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn status_with_detail(prefix: &str, status: u16, detail: Option<&String>) -> String {
     match detail.filter(|d| !d.is_empty()) {
         Some(detail) => format!("{prefix} {status}: {detail}"),
@@ -2172,6 +2212,7 @@ fn status_with_detail(prefix: &str, status: u16, detail: Option<&String>) -> Str
 }
 
 /// `branch || (await getDefaultBranch()) || undefined` (`createSession.ts:86`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn revision_for(deps: &BridgeSessionApiDeps, branch: &str) -> Option<String> {
     if !branch.is_empty() {
         return Some(branch.to_owned());
@@ -2180,6 +2221,7 @@ fn revision_for(deps: &BridgeSessionApiDeps, branch: &str) -> Option<String> {
 }
 
 /// `` `claude/${branch || 'task'}` `` (`createSession.ts:97`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn branch_label(branch: &str) -> String {
     if branch.is_empty() {
         "claude/task".to_owned()
@@ -2188,6 +2230,7 @@ fn branch_label(branch: &str) -> String {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn git_context(
     deps: &BridgeSessionApiDeps,
     args: &CreateBridgeSessionArgs,
@@ -2244,6 +2287,7 @@ fn git_context(
 // ── `createBridgeSession` (`createSession.ts:34-180`) ──────────────────────
 
 /// Returns the new session ID, or `None` when creation fails (non-fatal).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_bridge_session(
     deps: &BridgeSessionApiDeps,
     args: &CreateBridgeSessionArgs,
@@ -2343,6 +2387,7 @@ pub fn create_bridge_session(
 
 // ── `getBridgeSession` (`createSession.ts:190-244`) ────────────────────────
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_bridge_session(
     session_id: &str,
     deps: &BridgeSessionApiDeps,
@@ -2412,6 +2457,7 @@ pub fn get_bridge_session(
 
 /// Best-effort archival semantics, but a transport/5xx failure is returned as
 /// an error exactly as legacy throws (call sites `.catch()` it).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn archive_bridge_session(
     session_id: &str,
     deps: &BridgeSessionApiDeps,
@@ -2469,6 +2515,7 @@ pub fn archive_bridge_session(
 
 /// Best-effort title sync; every failure is swallowed into debug output,
 /// exactly like legacy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn update_bridge_session_title(
     session_id: &str,
     title: &str,
@@ -2539,6 +2586,7 @@ pub fn update_bridge_session_title(
 }
 
 #[derive(Serialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct TitleBody<'a> {
     title: &'a str,
 }

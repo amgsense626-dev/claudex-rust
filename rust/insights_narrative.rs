@@ -1,4 +1,4 @@
-//! The narrative-section half of `/insights`.
+﻿//! The narrative-section half of `/insights`.
 //!
 //! Legacy spends one model call per report section and runs the seven
 //! independent prompts concurrently (`INSIGHT_SECTIONS`,
@@ -532,6 +532,7 @@ fn ask(call: super::ModelCall<'_>, prompt: &str, context: &str) -> Option<String
 /// that is not a JSON object — prose, `{}`, broken JSON — is returned
 /// unchanged, which is what keeps a section the model answered in plain text
 /// from disappearing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn readable_text(name: &str, reply: &str) -> String {
     parse_reply(name, reply).0
 }

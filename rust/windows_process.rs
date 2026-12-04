@@ -1,4 +1,4 @@
-//! Non-invasive Windows process queries. FILETIME identities remain compatible
+﻿//! Non-invasive Windows process queries. FILETIME identities remain compatible
 //! with earlier Get-Process StartTime.ToFileTimeUtc registry values.
 //! Signatures verified against Microsoft Learn and windows-sys 0.61.2.
 use std::{ffi::c_void, io};
@@ -222,6 +222,7 @@ impl Drop for JobHandle {
 
 /// Quote one argument with the MSVCRT / `CommandLineToArgvW` rules, so a
 /// `CreateProcessW` command line round-trips through normal `argv` parsing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn quote_argument(argument: &str) -> String {
     if argument.is_empty() {
         return "\"\"".to_owned();
@@ -252,6 +253,7 @@ pub(crate) fn quote_argument(argument: &str) -> String {
     quoted
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn build_command_line(arguments: &[&str]) -> String {
     arguments
         .iter()

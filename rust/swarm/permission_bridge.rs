@@ -1,4 +1,4 @@
-
+﻿
 //! Swarm permission coordination: `src/utils/swarm/permissionSync.ts` (833),
 //! `leaderPermissionBridge.ts` (44) and `reconnection.ts` (105).
 //!
@@ -43,6 +43,7 @@ use std::{
 };
 
 /// `LOCK_OPTIONS` budget, as in [`super::state`] (10 retries, 5-100 ms).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const PERMISSION_LOCK_BUDGET: Duration = Duration::from_millis(1_000);
 
 // ---------------------------------------------------------------------------
@@ -51,12 +52,14 @@ const PERMISSION_LOCK_BUDGET: Duration = Duration::from_millis(1_000);
 
 /// Who resolved a request (`permissionSync.ts:74`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ResolvedBy {
     Worker,
     Leader,
 }
 
 impl ResolvedBy {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Worker => "worker",
@@ -75,6 +78,7 @@ impl ResolvedBy {
 
 /// `SwarmPermissionRequestSchema` (`permissionSync.ts:49-86`).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SwarmPermissionRequest {
     pub id: String,
     /// Worker's `CLAUDE_CODE_AGENT_ID`.
@@ -105,6 +109,7 @@ impl SwarmPermissionRequest {
     /// `status` overwritten in place and the resolution fields appended, because
     /// `resolvePermission` spreads `...request` first
     /// (`permissionSync.ts:409-417`) and `JSON.stringify` drops `undefined`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Json {
         let mut object = Object::new()
             .set("id", self.id.as_str())
@@ -203,6 +208,7 @@ impl SwarmPermissionRequest {
 
 /// `PermissionResolution` (`permissionSync.ts:95-106`).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PermissionResolution {
     pub decision: ResolutionDecision,
     pub resolved_by: ResolvedBy,
@@ -213,6 +219,7 @@ pub struct PermissionResolution {
 
 /// `resolution.decision` (`permissionSync.ts:97`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ResolutionDecision {
     Approved,
     Rejected,
@@ -222,6 +229,7 @@ pub enum ResolutionDecision {
 /// shape `pollForResponse` converts a resolved request into. Note `denied`, not
 /// `rejected`: the enum differs from the request's on purpose.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PermissionResponse {
     pub request_id: String,
     pub decision: String,
@@ -241,26 +249,31 @@ pub struct PermissionResponse {
 // ---------------------------------------------------------------------------
 
 /// `getPermissionDir` (`permissionSync.ts:112-114`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_permission_dir(store: &SwarmStore, team_name: &str) -> PathBuf {
     store.team_dir(team_name).join("permissions")
 }
 
 /// `getPendingDir` (`permissionSync.ts:119-121`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_pending_dir(store: &SwarmStore, team_name: &str) -> PathBuf {
     get_permission_dir(store, team_name).join("pending")
 }
 
 /// `getResolvedDir` (`permissionSync.ts:126-128`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_resolved_dir(store: &SwarmStore, team_name: &str) -> PathBuf {
     get_permission_dir(store, team_name).join("resolved")
 }
 
 /// `getPendingRequestPath` / `getResolvedRequestPath` (`permissionSync.ts:146-155`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn request_path(dir: PathBuf, request_id: &str) -> PathBuf {
     dir.join(format!("{request_id}.json"))
 }
 
 /// `ensurePermissionDirsAsync` (`permissionSync.ts:133-141`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn ensure_permission_dirs(store: &SwarmStore, team_name: &str) -> Result<()> {
     for dir in [
         get_permission_dir(store, team_name),
@@ -277,6 +290,7 @@ fn ensure_permission_dirs(store: &SwarmStore, team_name: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// `Math.random().toString(36).substring(2, 9)` — seven base-36 digits.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn random_base36(len: usize) -> String {
     const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let mut bytes = vec![0u8; len];
@@ -294,11 +308,13 @@ fn random_base36(len: usize) -> String {
 
 /// `generateRequestId` (`permissionSync.ts:160-162`):
 /// `perm-${Date.now()}-${7 base36 chars}`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn generate_request_id() -> String {
     format!("perm-{}-{}", now_millis(), random_base36(7))
 }
 
 /// `generateSandboxRequestId` (`permissionSync.ts:792-794`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn generate_sandbox_request_id() -> String {
     format!("sandbox-{}-{}", now_millis(), random_base36(7))
 }
@@ -312,6 +328,7 @@ pub fn generate_sandbox_request_id() -> String {
 /// `getAgentId()` / `getAgentName()` / `getTeammateColor()` do — those readers
 /// live in [`super::teammate`].
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PermissionRequestParams {
     pub tool_name: String,
     pub tool_use_id: String,
@@ -346,6 +363,7 @@ impl Default for PermissionRequestParams {
 /// The three throws of `createPermissionRequest` (`permissionSync.ts:183-191`),
 /// verbatim.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CreateRequestError(pub String);
 
 impl std::fmt::Display for CreateRequestError {
@@ -358,6 +376,7 @@ impl std::error::Error for CreateRequestError {}
 
 /// `createPermissionRequest`. `Err` carries legacy's `Error` message text,
 /// in legacy's check order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_permission_request(
     params: PermissionRequestParams,
 ) -> Result<SwarmPermissionRequest, CreateRequestError> {
@@ -400,6 +419,7 @@ pub fn create_permission_request(
     })
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct PermissionLock {
     path: PathBuf,
     /// The exclusive-creation target. `proper-lockfile`'s `lock(file)` puts its
@@ -420,6 +440,7 @@ impl PermissionLock {
     /// after having just written it can never succeed: the file always exists,
     /// so every acquire burns the whole 1 s budget and fails "stale lock", which
     /// means no worker could ever submit a permission request.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn acquire(path: PathBuf) -> Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -458,12 +479,14 @@ impl Drop for PermissionLock {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn lock_file_in(dir: PathBuf) -> PathBuf {
     dir.join(".lock")
 }
 
 /// `writePermissionRequest` (`permissionSync.ts:215-250`) — and its alias
 /// `submitPermissionRequest` (`:641`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_permission_request(
     store: &SwarmStore,
     request: &SwarmPermissionRequest,
@@ -479,6 +502,7 @@ pub fn write_permission_request(
 /// `readPendingPermissions` (`permissionSync.ts:256-312`): every parsable
 /// `.json` except `.lock`, oldest `createdAt` first. A missing directory is an
 /// empty list, not an error.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_pending_permissions(
     store: &SwarmStore,
     team_name: &str,
@@ -486,6 +510,7 @@ pub fn read_pending_permissions(
     read_request_dir(&get_pending_dir(store, team_name))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn read_request_dir(dir: &PathBuf) -> Vec<SwarmPermissionRequest> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -508,6 +533,7 @@ fn read_request_dir(dir: &PathBuf) -> Vec<SwarmPermissionRequest> {
 }
 
 /// `readResolvedPermission` (`permissionSync.ts:320-352`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_resolved_permission(
     store: &SwarmStore,
     request_id: &str,
@@ -522,6 +548,7 @@ pub fn read_resolved_permission(
 /// write the merged object to `resolved/`, unlink the pending file. `false` when
 /// the request is missing or malformed — both are logged-and-swallowed in
 /// legacy, so the caller cannot tell those apart either.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_permission(
     store: &SwarmStore,
     request_id: &str,
@@ -574,6 +601,7 @@ pub fn resolve_permission(
 /// `now_ms` is a parameter rather than `Date.now()` so the default-one-hour
 /// window is testable without sleeping; the default is the legacy
 /// `maxAgeMs = 3600000`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cleanup_old_resolutions(
     store: &SwarmStore,
     team_name: &str,
@@ -617,6 +645,7 @@ pub fn cleanup_old_resolutions(
 
 /// `pollForResponse` (`permissionSync.ts:544-564`). `_agentName` is unused in
 /// legacy and stays unmodelled.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn poll_for_response(
     store: &SwarmStore,
     request_id: &str,
@@ -640,6 +669,7 @@ pub fn poll_for_response(
 /// `deleteResolvedPermission` (`permissionSync.ts:607-635`) and the alias
 /// `removeWorkerResponse` (`:570-576`) — legacy keeps them separate, both
 /// delete the same file.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn delete_resolved_permission(store: &SwarmStore, request_id: &str, team_name: &str) -> bool {
     let path = request_path(get_resolved_dir(store, team_name), request_id);
     match fs::remove_file(&path) {
@@ -653,6 +683,7 @@ pub fn delete_resolved_permission(store: &SwarmStore, request_id: &str, team_nam
 
 /// `removeWorkerResponse` — an alias in legacy (`permissionSync.ts:570-576`),
 /// kept so call sites read like the source.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remove_worker_response(store: &SwarmStore, request_id: &str, team_name: &str) {
     delete_resolved_permission(store, request_id, team_name);
 }
@@ -663,6 +694,7 @@ pub fn remove_worker_response(store: &SwarmStore, request_id: &str, team_name: &
 
 /// `isTeamLeader(teamName)` (`permissionSync.ts:581-591`): a team, and either no
 /// agent id or the literal `team-lead`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_team_leader(identity: &super::teammate::TeammateContext) -> bool {
     if identity.team_name.is_empty() {
         return false;
@@ -672,6 +704,7 @@ pub fn is_team_leader(identity: &super::teammate::TeammateContext) -> bool {
 
 /// `isSwarmWorker()` (`permissionSync.ts:596-601`): team + agent id, and not the
 /// leader.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_swarm_worker(identity: &super::teammate::TeammateContext) -> bool {
     !identity.team_name.is_empty() && !identity.agent_id.is_empty() && !is_team_leader(identity)
 }
@@ -683,6 +716,7 @@ pub fn is_swarm_worker(identity: &super::teammate::TeammateContext) -> bool {
 /// `createPermissionRequestMessage` (`teammateMailbox.ts:488-507`). Field order
 /// is the literal's: `type, request_id, agent_id, tool_name, tool_use_id,
 /// description, input, permission_suggestions`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_permission_request_message(
     request_id: &str,
     agent_id: &str,
@@ -711,6 +745,7 @@ pub fn create_permission_request_message(
 /// variant takes `params.error || 'Permission denied'`, so an empty feedback
 /// becomes that default; the `success` variant always writes a `response` object
 /// whose members drop when undefined.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_permission_response_message(
     request_id: &str,
     approved: bool,
@@ -746,6 +781,7 @@ pub fn create_permission_response_message(
 /// *unvalidated* for these four (`teammateMailbox.ts:541-570`): it accepts any
 /// object whose `type` matches, so this returns the parsed [`Json`] and callers
 /// pull the fields they need.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_typed_message(message_text: &str, expected_type: &str) -> Option<Json> {
     let json = Json::parse(message_text).ok()?;
     if !matches!(json, Json::Object(_)) {
@@ -755,26 +791,31 @@ pub fn parse_typed_message(message_text: &str, expected_type: &str) -> Option<Js
 }
 
 /// `isPermissionRequest` (`teammateMailbox.ts:541-553`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_permission_request(message_text: &str) -> Option<Json> {
     parse_typed_message(message_text, "permission_request")
 }
 
 /// `isPermissionResponse` (`teammateMailbox.ts:558-570`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_permission_response(message_text: &str) -> Option<Json> {
     parse_typed_message(message_text, "permission_response")
 }
 
 /// `isIdleNotification` (`teammateMailbox.ts:435-447`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_idle_notification(message_text: &str) -> Option<Json> {
     parse_typed_message(message_text, "idle_notification")
 }
 
 /// `isSandboxPermissionRequest` (`teammateMailbox.ts:650-662`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_sandbox_permission_request(message_text: &str) -> Option<Json> {
     parse_typed_message(message_text, "sandbox_permission_request")
 }
 
 /// `isSandboxPermissionResponse` (`teammateMailbox.ts:667-679`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_sandbox_permission_response(message_text: &str) -> Option<Json> {
     parse_typed_message(message_text, "sandbox_permission_response")
 }
@@ -783,6 +824,7 @@ pub fn is_sandbox_permission_response(message_text: &str) -> Option<Json> {
 /// either a tool permission response or a sandbox (network host) response. The
 /// `!!` in legacy makes both parsers' truthiness collapse to one bool; the
 /// payload is not used by this caller.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_permission_related_response(message_text: &str) -> bool {
     is_permission_response(message_text).is_some()
         || is_sandbox_permission_response(message_text).is_some()
@@ -791,6 +833,7 @@ pub fn is_permission_related_response(message_text: &str) -> bool {
 /// `getLeaderName` (`permissionSync.ts:651-667`): the member whose `agentId` is
 /// `leadAgentId`, else the literal `team-lead`. `None` only when the team file is
 /// unreadable.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_leader_name(store: &SwarmStore, team_name: &str) -> Option<String> {
     let team_file = store.read_team_file(team_name)?;
     Some(team_file.leader_name())
@@ -799,6 +842,7 @@ pub fn get_leader_name(store: &SwarmStore, team_name: &str) -> Option<String> {
 /// `sendPermissionRequestViaMailbox` (`permissionSync.ts:676-722`). `false` when
 /// the leader cannot be resolved or the mailbox write fails; `true` after the
 /// message lands in the leader's inbox.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn send_permission_request_via_mailbox(
     store: &SwarmStore,
     request: &SwarmPermissionRequest,
@@ -830,6 +874,7 @@ pub fn send_permission_request_via_mailbox(
 
 /// `jsonStringify(message)` with no indentation — every mailbox payload is the
 /// compact form (`permissionSync.ts:704`), while the *envelope* is pretty.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn to_pretty_string_for_message(message: &Json) -> String {
     message.to_string_indent(0)
 }
@@ -837,6 +882,7 @@ fn to_pretty_string_for_message(message: &Json) -> String {
 /// `sendPermissionResponseViaMailbox` (`permissionSync.ts:734-783`). The sender
 /// is `getAgentName() || 'team-lead'`, and unlike the request path the envelope
 /// carries no color.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn send_permission_response_via_mailbox(
     store: &SwarmStore,
     worker_name: &str,
@@ -875,6 +921,7 @@ pub fn send_permission_response_via_mailbox(
 /// `createSandboxPermissionRequestMessage`
 /// (`teammateMailbox.ts:612-628`): note `hostPattern: { host }` and `createdAt`
 /// as a number, while the response uses a string `timestamp`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_sandbox_permission_request_message(
     request_id: &str,
     worker_id: &str,
@@ -894,6 +941,7 @@ pub fn create_sandbox_permission_request_message(
 }
 
 /// `createSandboxPermissionResponseMessage` (`teammateMailbox.ts:633-645`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_sandbox_permission_response_message(
     request_id: &str,
     host: &str,
@@ -911,6 +959,7 @@ pub fn create_sandbox_permission_response_message(
 /// `sendSandboxPermissionRequestViaMailbox` (`permissionSync.ts:805-869`). All
 /// four preconditions must hold — team, leader, worker id and worker name — and
 /// each failure returns false rather than throwing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn send_sandbox_permission_request_via_mailbox(
     store: &SwarmStore,
     identity: &super::teammate::TeammateContext,
@@ -948,6 +997,7 @@ pub fn send_sandbox_permission_request_via_mailbox(
 }
 
 /// `sendSandboxPermissionResponseViaMailbox` (`permissionSync.ts:882-928`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn send_sandbox_permission_response_via_mailbox(
     store: &SwarmStore,
     worker_name: &str,
@@ -986,6 +1036,7 @@ pub fn send_sandbox_permission_response_via_mailbox(
 /// recorder is a `Vec` the caller owns; production logs it, tests assert on it
 /// instead of sleeping on the 500 ms mailbox poll.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PermissionTraffic {
     /// Worker -> leader (`sendPermissionRequestViaMailbox`, `:676-722`).
     RequestSent {
@@ -1015,6 +1066,7 @@ pub enum PermissionTraffic {
 /// How the mailbox fallback of `createInProcessCanUseTool`
 /// (`inProcessRunner.ts:337-449`) resolves.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PermissionWaitOutcome {
     Approved {
         updated_input: Option<Json>,
@@ -1031,6 +1083,7 @@ pub enum PermissionWaitOutcome {
 /// addition: a deadline, so a lost response cannot leave a teammate polling
 /// forever.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PermissionWaitOptions {
     pub poll_interval: Duration,
     pub timeout: Duration,
@@ -1047,6 +1100,7 @@ impl Default for PermissionWaitOptions {
 
 /// `params.teamName || getTeamName()` and the other three identity fallbacks
 /// (`permissionSync.ts:178-181`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn fill_identity_defaults(
     params: PermissionRequestParams,
     identity: &super::teammate::TeammateContext,
@@ -1072,6 +1126,7 @@ fn fill_identity_defaults(
 /// `Err` is `createPermissionRequest`'s three throws (`permissionSync.ts:183-191`);
 /// a request that cannot be delivered is reported as [`PermissionWaitOutcome::TimedOut`]
 /// without burning the deadline, because no response can arrive.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn request_permission_round_trip(
     store: &SwarmStore,
     identity: &super::teammate::TeammateContext,
@@ -1112,6 +1167,7 @@ pub fn request_permission_round_trip(
 /// The worker's poll loop (`inProcessRunner.ts:385-448`): an unread
 /// `permission_response` with the matching `request_id` is marked read and
 /// turned into a decision.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn await_permission_response(
     store: &SwarmStore,
     identity: &super::teammate::TeammateContext,
@@ -1190,6 +1246,7 @@ pub fn await_permission_response(
 /// `leader_name`'s inbox is marked read, resolved with `resolution`, and the
 /// matching response is sent to the requesting worker. Returns the request id
 /// it handled, or `None` when the inbox holds no request.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn respond_to_next_permission_request(
     store: &SwarmStore,
     leader_name: &str,
@@ -1248,6 +1305,7 @@ pub fn respond_to_next_permission_request(
 /// field carries is documented at the construction site in
 /// [`super::teammate::create_in_process_can_use_tool`].
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ToolUseConfirmItem {
     pub tool_use_id: String,
     pub tool_name: String,
@@ -1262,28 +1320,34 @@ pub struct ToolUseConfirmItem {
 }
 
 /// A queue updater — `(prev: ToolUseConfirm[]) => ToolUseConfirm[]`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type ConfirmQueueUpdater =
     Arc<dyn Fn(Vec<ToolUseConfirmItem>) -> Vec<ToolUseConfirmItem> + Send + Sync>;
 
 /// The `setToolUseConfirmQueue` the REPL registers.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type SetToolUseConfirmQueue = Arc<dyn Fn(ConfirmQueueUpdater) + Send + Sync>;
 
 /// The `setToolPermissionContext` the REPL registers, with `preserveMode`
 /// (`leaderPermissionBridge.ts:20-23`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type SetToolPermissionContext = Arc<dyn Fn(Json, bool) + Send + Sync>;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn bridge() -> &'static Mutex<BridgeState> {
     static BRIDGE: OnceLock<Mutex<BridgeState>> = OnceLock::new();
     BRIDGE.get_or_init(|| Mutex::new(BridgeState::default()))
 }
 
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct BridgeState {
     confirm_queue: Option<SetToolUseConfirmQueue>,
     permission_context: Option<SetToolPermissionContext>,
 }
 
 /// `registerLeaderToolUseConfirmQueue` (`leaderPermissionBridge.ts:28-32`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn register_leader_tool_use_confirm_queue(setter: SetToolUseConfirmQueue) {
     bridge().lock().expect("poisoned bridge").confirm_queue = Some(setter);
 }
@@ -1291,6 +1355,7 @@ pub fn register_leader_tool_use_confirm_queue(setter: SetToolUseConfirmQueue) {
 /// `getLeaderToolUseConfirmQueue` (`:34-36`). `None` means the mailbox fallback
 /// must be used — the exact branch `createInProcessCanUseTool` tests at
 /// `inProcessRunner.ts:195-198`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_leader_tool_use_confirm_queue() -> Option<SetToolUseConfirmQueue> {
     bridge()
         .lock()
@@ -1300,16 +1365,19 @@ pub fn get_leader_tool_use_confirm_queue() -> Option<SetToolUseConfirmQueue> {
 }
 
 /// `unregisterLeaderToolUseConfirmQueue` (`:38-40`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn unregister_leader_tool_use_confirm_queue() {
     bridge().lock().expect("poisoned bridge").confirm_queue = None;
 }
 
 /// `registerLeaderSetToolPermissionContext` (`:42-46`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn register_leader_set_tool_permission_context(setter: SetToolPermissionContext) {
     bridge().lock().expect("poisoned bridge").permission_context = Some(setter);
 }
 
 /// `getLeaderSetToolPermissionContext` (`:48-50`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_leader_set_tool_permission_context() -> Option<SetToolPermissionContext> {
     bridge()
         .lock()
@@ -1319,11 +1387,13 @@ pub fn get_leader_set_tool_permission_context() -> Option<SetToolPermissionConte
 }
 
 /// `unregisterLeaderSetToolPermissionContext` (`:52-54`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn unregister_leader_set_tool_permission_context() {
     bridge().lock().expect("poisoned bridge").permission_context = None;
 }
 
 /// Both at once — a convenience for the REPL teardown path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn unregister_leader_bridge() {
     unregister_leader_tool_use_confirm_queue();
     unregister_leader_set_tool_permission_context();
@@ -1364,6 +1434,7 @@ pub(crate) fn bridge_guard() -> std::sync::MutexGuard<'static, ()> {
 /// `AppState['teamContext']` as `reconnection.ts` returns it. `teammates: {}` is
 /// the literal, and `isLeader` is `!agentId`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct InitialTeamContext {
     pub team_name: String,
     pub team_file_path: String,
@@ -1376,6 +1447,7 @@ pub struct InitialTeamContext {
 /// `computeInitialTeamContext` (`reconnection.ts:23-66`): `None` when there is no
 /// teammate context (both name and id required), and also when the team file
 /// cannot be read — legacy logs an error naming the team and returns undefined.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn compute_initial_team_context(
     store: &SwarmStore,
     context: Option<&super::teammate::DynamicTeamContext>,
@@ -1398,6 +1470,7 @@ pub fn compute_initial_team_context(
 /// The outcome of `initializeTeammateContextFromSession` (`reconnection.ts:75-119`).
 /// Legacy returns void and mutates AppState; the caller applies this to its own
 /// state, so the two early-return paths are distinguishable here as `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn teammate_context_from_session(
     store: &SwarmStore,
     team_name: &str,

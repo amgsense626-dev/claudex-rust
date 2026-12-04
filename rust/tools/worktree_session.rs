@@ -1,4 +1,4 @@
-
+﻿
 //! `EnterWorktree` / `ExitWorktree`: mid-session git worktree isolation.
 //!
 //! Ported from `src/tools/EnterWorktreeTool/EnterWorktreeTool.ts`,
@@ -343,6 +343,7 @@ pub struct WorktreeSession {
 
 impl WorktreeSession {
     /// The fields `outputSchema` exposes plus what cleanup needs.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         json!({
             "worktreePath": self.worktree_path,

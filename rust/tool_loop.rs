@@ -1,4 +1,4 @@
-
+﻿
 //! Provider-neutral tool dispatch: permission decisions, scheduling and result
 //! normalization.
 //!
@@ -68,6 +68,7 @@ pub enum DispatchStatus {
 }
 
 impl DispatchStatus {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Completed => "completed",
@@ -101,11 +102,13 @@ pub struct DispatchResult {
 }
 
 impl DispatchResult {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_success(&self) -> bool {
         self.status == DispatchStatus::Completed
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_anthropic_calls(blocks: &[Value]) -> Result<Vec<ToolCall>> {
     let mut ids = HashSet::new();
     let mut calls = Vec::new();
@@ -525,6 +528,7 @@ pub fn dispatch_call_via_sdk_permission(
 }
 
 /// Compatibility helper for callers that own only the local tool set.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn dispatch_calls(
     calls: &[ToolCall],
     tools: &mut LocalTools,

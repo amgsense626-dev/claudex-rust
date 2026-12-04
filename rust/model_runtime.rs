@@ -1,4 +1,4 @@
-
+﻿
 //! Model-picker host effects. UI rows contain metadata; credentials stay here.
 
 use std::{collections::BTreeMap, env, fs, path::Path};
@@ -801,6 +801,7 @@ impl ModelRuntime {
 /// (the SDK `initialize` callback lives on the socket loop). A caller that HAS
 /// the parsed options should use [`sdk_model_infos_with_options`], which keeps
 /// `--settings`, `--setting-sources` and `--bare`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sdk_model_infos(client: &ApiClient) -> Result<Vec<crate::structured_io::SdkModelInfo>> {
     use clap::{CommandFactory, FromArgMatches};
     let matches = Options::command().try_get_matches_from(["claudex"])?;
@@ -809,6 +810,7 @@ pub fn sdk_model_infos(client: &ApiClient) -> Result<Vec<crate::structured_io::S
 }
 
 /// [`sdk_model_infos`] over the session's own parsed [`Options`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sdk_model_infos_with_options(
     client: &ApiClient,
     options: &Options,
@@ -1225,6 +1227,7 @@ fn model_pricing(model: &str) -> String {
 
 /// ` · {pricing}` on first party, empty on a third-party provider
 /// (`is3P ? '' : \` · ${formatModelPricing(...)}\``).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn price_suffix(model: &str, third_party: bool) -> String {
     if third_party {
         String::new()
@@ -1236,6 +1239,7 @@ fn price_suffix(model: &str, third_party: bool) -> String {
 /// `getOpus46PricingSuffix(fastMode)` (`model.ts:382-387`):
 /// ` · (⚡) $30/$150 per Mtok` when fast mode is on (the fast tier), else
 /// ` · $5/$25 per Mtok`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn quality_pricing_suffix(defaults: &ModelDefaults, fast_mode: bool) -> String {
     let environment = crate::api::CostEnvironment::from_env();
     let costs = if fast_mode {
@@ -1510,6 +1514,7 @@ impl ModelEnvironment {
     /// bare `if (process.env.X)` / `const x = process.env.X; if (x)`, never as a
     /// `x !== undefined` check, so an exported-but-empty variable must read as
     /// absent here too. `get` alone cannot express that.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn present(&self, name: &str) -> bool {
         self.get(name).is_some_and(|value| !value.is_empty())
     }
@@ -1636,6 +1641,7 @@ impl AccountTier {
     /// `isOpus1mMergeEnabled()` directly; every one of them is a pure function
     /// of the facts in this struct, so the port takes the struct rather than
     /// reaching for the same global state.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn eligibility(&self) -> EligibilityFacts {
         EligibilityFacts {
             first_party: self.first_party,
@@ -1955,6 +1961,7 @@ pub(crate) enum ModelProvider {
     FirstParty,
     Bedrock,
     Vertex,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Foundry,
 }
 
@@ -2152,6 +2159,7 @@ fn fallback_suggestion(model: &str, provider: ModelProvider, settings: &Value) -
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ModelProbeError {
     /// `NotFoundError` (HTTP 404) — legacy offers a 3P fallback (`:100-107`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     NotFound,
     Authentication,
     Connection,
@@ -2327,6 +2335,7 @@ fn internal_user() -> bool {
     env::var("USER_TYPE").as_deref() == Ok("ant")
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn capability_override(
     model: &str,
     capability: &str,

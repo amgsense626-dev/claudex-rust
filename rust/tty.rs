@@ -1,4 +1,4 @@
-
+﻿
 //! Line-oriented interactive terminal built on crossterm.
 //!
 //! The prompt loop paints through `ui::render`: each frame builds a ratatui
@@ -194,6 +194,7 @@ pub use identity::{
 use identity::{footer_logged_in, provider_model_from_config, provider_name_from_config};
 pub use input_mode::{InputMode, input_mode, input_value, trailing_backslashes};
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run(
     mut handle: impl FnMut(Action) -> Result<()>,
     session_id: Option<&str>,
@@ -220,6 +221,7 @@ pub fn run(
 /// mode in force when the request changed it (`CycleMode`, `/plan`, `/bypass`); the
 /// answer drives the footer's mode indicator. `permission_mode` seeds the
 /// indicator with the mode the CLI selected at startup.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_with_plugins(
     mut handle: impl FnMut(InteractiveRequest) -> Result<Option<permissions::PermissionMode>>,
     permission_mode: permissions::PermissionMode,
@@ -423,6 +425,7 @@ pub fn run_with_plugins_and_models(
 /// Injectable line protocol for local tests and simple terminal frontends.
 /// A trailing unescaped backslash continues on the next line. `//` escapes a
 /// leading slash command. A handler error is printed and does not end the REPL.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn run_with_io(
     input: impl BufRead,
     output: &mut impl Write,
@@ -442,6 +445,7 @@ fn run_with_io(
     )
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn run_with_io_and_suggestions(
     input: impl BufRead,
     output: &mut impl Write,
@@ -698,6 +702,7 @@ pub const DOUBLE_PRESS_TIMEOUT_MS: u64 = 800;
 pub const TOOL_PROGRESS_THROTTLE_MS: u64 = 30_000;
 /// Upper bound on throttle bookkeeping entries, matching the legacy LRU cap.
 pub const MAX_TOOL_PROGRESS_ENTRIES: usize = 100;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INPUT_LINE_BUDGET: usize = 8;
 
 /// Input rows visible at once, scaled to height without allocating empty rows.
@@ -754,6 +759,7 @@ pub fn input_body_columns_for(width: u16, chrome: bool) -> usize {
 pub const DEFAULT_INPUT_COLUMNS: usize = 71;
 
 /// Default body width for the TUI prompt at 80 columns (`80 - 4`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_TUI_INPUT_COLUMNS: usize = 76;
 
 /// One visual row of the prompt after wrapping. `logical_row` is the row
@@ -850,6 +856,7 @@ impl MultiLineInput {
         self.vertical_goal = None;
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn columns(&self) -> usize {
         self.columns
     }
@@ -1531,6 +1538,7 @@ impl HistoryStore {
         self.entries.len()
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -1642,6 +1650,7 @@ pub struct HistoryNavigator {
 }
 
 impl HistoryNavigator {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn index(&self) -> usize {
         self.index
     }
@@ -1783,6 +1792,7 @@ pub struct ToolProgressState {
 }
 
 impl ToolProgressState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn begin(
         &mut self,
         tool_use_id: impl Into<String>,
@@ -2560,6 +2570,7 @@ impl SuggestionKind {
     /// hands one back with a trailing `/` in its path — legacy's displayText
     /// does the same so Tab continues the path — and the `/` is then part of
     /// the name the row prints.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn icon(self) -> &'static str {
         match self {
             Self::File => "+ ",
@@ -2570,6 +2581,7 @@ impl SuggestionKind {
 
 impl Suggestion {
     /// A slash-command row (`DiscoveredCommand`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn command(name: impl Into<String>, description: impl Into<String>) -> Self {
         let name = name.into();
         Self {
@@ -2900,6 +2912,7 @@ fn legacy_row_source(entry: &log_selector::LogSessionEntry) -> Option<PathBuf> {
 }
 
 impl SessionPickerState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(entries: Vec<log_selector::LogSessionEntry>, data_dir: PathBuf, now_ms: u64) -> Self {
         Self::with_context(entries, data_dir, now_ms, None, None, false, Vec::new())
     }
@@ -3461,6 +3474,7 @@ impl RewindRestoreOption {
 }
 
 impl RewindPickerState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(session_id: String, messages: &[crate::api::Message]) -> Self {
         Self::with_file_history(session_id, messages, &[], true)
     }
@@ -3856,6 +3870,7 @@ impl SessionPickerState {
     /// `maxVisibleOptions` from the legacy resume dialog
     /// (`resume_task::max_visible_options`), which already subtracts the
     /// dialog's `LAYOUT_OVERHEAD` and floors at one row.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn max_visible(&self, rows: u16) -> usize {
         resume_task::max_visible_options(self.visible.len(), usize::from(rows), false)
     }
@@ -4132,6 +4147,7 @@ pub struct ConfigEditorState {
 }
 
 impl ConfigEditorState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(rows: Vec<crate::commands::ConfigEditorEntry>) -> Self {
         Self { rows, focus: 0 }
     }
@@ -4273,6 +4289,7 @@ pub const SETTINGS_DIALOG_DISMISSED: &str = "Status dialog dismissed";
 pub const CONFIG_DIALOG_DISMISSED: &str = "Config dialog dismissed";
 /// One visible row of the settings list: `max(5, contentHeight - 10)` with the
 /// 30-row probe terminal (`Config.tsx:118-122`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SETTINGS_VISIBLE_ROWS: usize = 14;
 /// `Config.tsx:1805`: the label column's fixed width.
 pub const SETTINGS_LABEL_COLUMN: usize = 44;
@@ -4371,6 +4388,7 @@ impl HelpTab {
         tabs[(index + delta).rem_euclid(tabs.len() as isize) as usize]
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn title(self) -> &'static str {
         match self {
             Self::General => "general",
@@ -4399,6 +4417,7 @@ impl HelpDialogState {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn tab(&self) -> HelpTab {
         self.tab
     }
@@ -4617,6 +4636,7 @@ impl SettingsRow {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn is_boolean(&self) -> bool {
         self.options.is_empty() && (self.value == "true" || self.value == "false")
     }
@@ -5082,6 +5102,7 @@ impl SettingsDialogState {
         self
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn usage_state(&self) -> &usage::LoadState {
         self.usage.load_state()
     }
@@ -6383,6 +6404,7 @@ impl PermissionsEditorState {
     const BEHAVIORS: [permissions::PermissionRuleBehavior; 3] =
         permissions::PermissionRuleBehavior::ALL;
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(rules: Vec<crate::commands::PermissionEditorRule>) -> Self {
         Self {
             rules,
@@ -6595,6 +6617,7 @@ pub struct HooksMenuState {
 }
 
 impl HooksMenuState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(entries: Vec<crate::commands::HookMenuEntry>) -> Self {
         Self {
             entries,
@@ -7868,6 +7891,7 @@ pub struct McpMenuState {
 }
 
 impl McpMenuState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(rows: Vec<McpMenuRow>) -> Self {
         Self {
             rows,
@@ -8591,6 +8615,7 @@ pub enum InteractiveRequest {
     SelectModel(ModelPickerSelection),
     LoadProviderManager,
     ProviderManager(provider_manager::ProviderManagerAction),
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     ModelTier(model_picker::ModelTier),
     AddDir {
         path: String,
@@ -8916,6 +8941,7 @@ impl ApprovalRequest {
     /// The answer a given option commits, without a dialog. The host uses this
     /// for the line frontend, where the human types a word rather than moving a
     /// highlight.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn answer_for_kind(&self, kind: ApprovalOptionKind) -> ApprovalAnswer {
         match kind {
             ApprovalOptionKind::AcceptOnce => ApprovalAnswer::Accepted { persist: None },
@@ -9235,6 +9261,7 @@ pub fn cost_threshold_billing_access(home: &Path) -> bool {
 
 /// Whether this session has already acknowledged the $5 line — the
 /// `hasAcknowledgedCostThreshold` read (`REPL.tsx:1538`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cost_threshold_acknowledged(home: &Path) -> bool {
     cost_threshold_dialog::load_acknowledged_from_home(home)
 }
@@ -9270,6 +9297,7 @@ impl ApprovalAnswer {
     /// already trimmed, matching legacy's `feedback?.trim()`
     /// (`FilePermissionDialog.tsx:157`) and its `trimmed || undefined`
     /// (`:180`, `:186`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn feedback(&self) -> Option<&str> {
         match self {
             Self::Accepted { .. } => None,
@@ -9412,6 +9440,7 @@ mod approval_dialog {
         }
 
         /// The drained destructive warnings this dialog renders, if any.
+        #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
         pub fn destructive_warnings(&self) -> &[String] {
             &self.destructive_warnings
         }
@@ -9953,6 +9982,7 @@ mod approval_dialog {
     ///
     /// `width` is passed in for the same reason — a test must be able to pin the
     /// geometry without a console.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn drive<W: Write, I: Iterator<Item = Event>>(
         out: &mut W,
         dialog: &mut ApprovalDialog,
@@ -11087,6 +11117,7 @@ impl TranscriptEntry {
     }
 
     /// Attach timestamp (epoch milliseconds) for transcript display.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_timestamp(mut self, timestamp: i64) -> Self {
         self.timestamp = Some(timestamp);
         self
@@ -12117,6 +12148,7 @@ pub struct InputSnapshot {
 }
 
 impl InputSnapshot {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn text_only(text: &str) -> Self {
         Self {
             text: text.to_owned(),
@@ -12149,6 +12181,7 @@ impl Default for InputBuffer {
 }
 
 impl InputBuffer {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(max_size: usize) -> Self {
         Self {
             entries: Vec::new(),
@@ -12498,6 +12531,7 @@ impl InteractiveState {
     /// calls this ([`image_paste::Win32Clipboard`] is installed by
     /// [`Self::with_history`]); it exists so a test can drive the paste handler
     /// without touching the operator's clipboard.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_clipboard_reader(&mut self, clipboard: impl ClipboardReader + 'static) {
         self.clipboard = Box::new(clipboard);
     }
@@ -16834,6 +16868,7 @@ pub enum SuggestionQuery {
 impl SuggestionQuery {
     /// The raw text the user typed after the trigger, for tests and for
     /// logging. `Command` returns the name prefix, `File` the path fragment.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn text(&self) -> &str {
         match self {
             Self::Command(prefix) | Self::File(prefix) => prefix,
@@ -17389,6 +17424,7 @@ impl<W: Write> InlineRenderer<W> {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn draw(&mut self, rendered: &ui::Rendered) -> io::Result<()> {
         // The ladder decides the palette depth for THIS terminal, so a terminal chalk
         // would have handed level 1 or 2 never receives a truecolor sequence from the
@@ -17788,6 +17824,7 @@ impl<W: Write> prompt_editor::EditorTerminal for PromptEditorTerminal<'_, W> {
 }
 
 /// Shared by the real key-event loop and the hermetic subprocess replay.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn edit_prompt_in_terminal(
     state: &mut InteractiveState,
     editor: Option<&prompt_editor::Editor>,
@@ -18045,6 +18082,7 @@ fn is_fullscreen_active_with(
 
 /// Live read of [`is_fullscreen_active_with`], mirroring legacy's per-call
 /// `process.env` reads.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_fullscreen_active(interactive: bool) -> bool {
     let no_flicker = std::env::var("CLAUDE_CODE_NO_FLICKER").ok();
     let user_type = std::env::var("USER_TYPE").ok();
@@ -18853,6 +18891,7 @@ pub fn note_agent_tokens(agent_tool_use_id: &str, tokens: u64) {
 /// Legacy's `backgroundedMidExecution`: an agent launched in the foreground
 /// that moved to the background once its output status said so
 /// (`AgentTool/UI.tsx:705-711`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn note_agent_backgrounded(agent_tool_use_id: &str) {
     let Ok(mut agents) = agent_progress_store().lock() else {
         return;
@@ -19224,6 +19263,7 @@ pub fn clear_transcript() {
 }
 
 /// The sink's current revision, or 0 when the lock is unusable.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn sink_revision() -> u64 {
     transcript_sink()
         .lock()
@@ -19361,6 +19401,7 @@ pub(crate) const STREAM_BAND_ROWS: usize = 6;
 /// Rows the band holds back for the busy footer while a [`TurnFrame`] is live.
 ///
 /// The draft and streamed prose have priority when space is tight.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) const BAND_FOOTER_RESERVE: usize = 1;
 
 /// The live preview retains the newest 8 KiB; paging freezes at most one additional copy.
@@ -19681,6 +19722,7 @@ impl LiveBand {
 
     /// Screen rows the band's answer text currently holds, before the footer and
     /// the draft.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn answer_rows(&self) -> usize {
         self.styled_rows().len()
     }
@@ -21776,6 +21818,7 @@ fn run_onboarding(config_home: &std::path::Path, provider_only: bool) -> Result<
     Ok(())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_provider_onboarding(config_home: &std::path::Path) -> Result<()> {
     run_onboarding(config_home, true)
 }
@@ -23580,6 +23623,7 @@ fn mount_theme_editor(state: &mut InteractiveState) -> bool {
     true
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn mount_permissions_editor(state: &mut InteractiveState) -> bool {
     match crate::commands::permission_editor_rules() {
         Ok(rules) => {
@@ -23593,6 +23637,7 @@ fn mount_permissions_editor(state: &mut InteractiveState) -> bool {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn mount_hooks_menu(state: &mut InteractiveState) -> bool {
     let Ok(project) = std::env::current_dir() else {
         return false;
@@ -23793,6 +23838,7 @@ fn print_tui_system_message(message: &str) {
     let _ = stdout.flush();
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn load_mcp_menu(
     state: &mut InteractiveState,
     handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,

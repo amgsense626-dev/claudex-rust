@@ -1,4 +1,4 @@
-//! Local authentication for the Rust-native Claudex CLI.
+﻿//! Local authentication for the Rust-native Claudex CLI.
 //!
 //! Three credential paths live here. The verb-surface port made the COMMAND LINE
 //! match legacy's, and legacy has no flag for two of the Rust-only entry points,
@@ -106,6 +106,7 @@ const DEFAULT_API_BASE_URL: &str = "https://api.anthropic.com";
 /// Legacy `OAUTH_BETA_HEADER` (`src/constants/oauth.ts:36`), sent as
 /// `anthropic-beta` by the API-key profile fetcher
 /// (`src/services/oauth/getOauthProfile.ts:18`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 
 /// Legacy `user:profile` scope
@@ -1128,6 +1129,7 @@ pub(crate) fn configured_api_base_url() -> Result<String> {
 
 /// Legacy `parseScopes` (`src/services/oauth/client.ts:42-44`):
 /// `scopeString?.split(' ').filter(Boolean) ?? []`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_scopes(scope_string: Option<&str>) -> Vec<String> {
     scope_string
         .unwrap_or_default()
@@ -1144,6 +1146,7 @@ fn has_profile_scope(scopes: &[String]) -> bool {
 
 /// `getOrganizationUUID`'s credential-local leg
 /// (`src/services/oauth/client.ts:426-432`): the `oauthAccount` record.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn organization_uuid_from(stored: &StoredOAuth) -> Option<String> {
     stored
         .account
@@ -4014,6 +4017,7 @@ fn normalize_api_key_for_config(api_key: &str) -> String {
 /// `aws sts get-session-token` / `assume-role` returns.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AwsCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
@@ -4040,6 +4044,7 @@ impl std::fmt::Debug for AwsCredentials {
 /// `AwsStsOutput` (`aws.ts:13`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AwsStsOutput {
     pub credentials: AwsCredentials,
 }
@@ -4052,6 +4057,7 @@ pub(crate) fn is_aws_credentials_provider_error(error_name: &str) -> bool {
 
 /// `isValidAwsStsOutput` (`aws.ts:26`): `Credentials` must be an object with
 /// three non-empty strings. `Expiration` is not checked, exactly as legacy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn is_valid_aws_sts_output(value: &serde_json::Value) -> bool {
     let Some(credentials) = value
         .as_object()
@@ -4072,6 +4078,7 @@ pub(crate) fn is_valid_aws_sts_output(value: &serde_json::Value) -> bool {
 
 /// `AwsAuthStatus` (`src/utils/awsAuthStatusManager.ts:12`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AwsAuthStatus {
     pub is_authenticating: bool,
     pub output: Vec<String>,
@@ -4084,11 +4091,13 @@ pub struct AwsAuthStatus {
 /// the UI both read. Legacy adds a change signal; this CLI has no in-process
 /// subscriber surface, so callers poll [`Self::get_status`] instead.
 #[derive(Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AwsAuthStatusManager {
     status: AwsAuthStatus,
 }
 
 impl AwsAuthStatusManager {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -4795,6 +4804,7 @@ pub trait ApiKeyHelperGate {
 
 /// No policy of its own — the placeholder that lets the executor exist before
 /// a gate is wired. NOT a statement that execution is safe.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AllowAllHelperExecution;
 
 impl ApiKeyHelperGate for AllowAllHelperExecution {
@@ -4833,6 +4843,7 @@ fn helper_cache() -> std::sync::MutexGuard<'static, Option<ApiKeyHelperCache>> {
 /// Legacy calls this on a settings change (`onChangeAppState.ts:158`) and after
 /// a 401 clears the key (`withRetry.ts:774`); neither has a Rust call site yet,
 /// which is recorded as a wiring request rather than guessed at here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_api_key_helper_cache() {
     API_KEY_HELPER_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *helper_cache() = None;
@@ -4848,6 +4859,7 @@ pub fn api_key_helper_cached_value() -> Option<String> {
 
 /// Whether a cached key is present, for callers (and tests) that must not read
 /// the key itself.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn api_key_helper_cache_is_populated() -> bool {
     helper_cache().is_some()
 }

@@ -1,4 +1,4 @@
-//! Port of `src/utils/attribution.ts`.
+﻿//! Port of `src/utils/attribution.ts`.
 //!
 //! Legacy's user-visible commit/PR attribution text is produced here — the
 //! `🤖 Generated with [Claude Code](…)` line and the
@@ -60,6 +60,7 @@ pub struct AttributionTexts {
 pub enum RepoClass {
     Internal,
     /// A remote exists but is not on the `INTERNAL_MODEL_REPOS` allowlist.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     External,
     /// No remote URL at all — not a git repo, or none configured.
     None,

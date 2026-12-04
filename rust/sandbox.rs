@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/sandbox/sandbox-adapter.ts` (890 non-empty legacy lines)
 //! and `src/utils/sandbox/sandbox-ui-utils.ts` (11) -- the offline-testable
 //! core of the `sandbox` subsystem.
@@ -99,6 +99,7 @@ impl Platform {
 
 /// `SETTING_SOURCES` from `src/utils/settings/constants.ts`, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SettingSource {
     User,
     Project,
@@ -107,6 +108,7 @@ pub enum SettingSource {
     Policy,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SETTING_SOURCES: [SettingSource; 5] = [
     SettingSource::User,
     SettingSource::Project,
@@ -116,6 +118,7 @@ pub const SETTING_SOURCES: [SettingSource; 5] = [
 ];
 
 impl SettingSource {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             SettingSource::User => "userSettings",
@@ -139,8 +142,11 @@ impl SettingSource {
 
 /// Tool-name constants the adapter imports.
 pub const BASH_TOOL_NAME: &str = "Bash";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FILE_EDIT_TOOL_NAME: &str = "Edit";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FILE_READ_TOOL_NAME: &str = "Read";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const WEB_FETCH_TOOL_NAME: &str = "WebFetch";
 
 // ============================================================================
@@ -169,6 +175,7 @@ pub fn is_js_whitespace(c: char) -> bool {
 
 /// The four JS line terminators (what `.` in a regex without `/s` refuses to
 /// match, and what `/m` treats as line boundaries).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_js_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
@@ -885,6 +892,7 @@ pub fn posix_path_to_windows_path(posix_path: &str) -> String {
 /// (`'Path contains null bytes'`). NFC normalization is skipped (module docs).
 /// `base_dir` corresponds to `baseDir` (the adapter always passes one);
 /// `cwd` is `process.cwd()`, used only if `base_dir` itself is relative.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn expand_path(
     path: &str,
     base_dir: &str,
@@ -941,6 +949,7 @@ impl SettingsView {
 
     /// Parses a settings JSON document. Invalid JSON yields an empty view
     /// (the peer's settings loader guarantees parsed JSON before this point).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_json_str(text: &str) -> Self {
         Self::new(serde_json::from_str(text).unwrap_or(Value::Null))
     }
@@ -1026,11 +1035,13 @@ impl SettingsView {
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PermissionRuleValue {
     pub tool_name: String,
     pub rule_content: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 static RULE_VALUE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([^(]+)\(([^)]+)\)$").expect("rule regex"));
 static RULE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1039,11 +1050,13 @@ static RULE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     // this same treatment).
     Regex::new("^([^\n\r\u{2028}\u{2029}]+):\\*$").expect("prefix regex")
 });
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 static VIOLATION_TAGS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)<sandbox_violations>.*?</sandbox_violations>").expect("tags regex")
 });
 
 /// `permissionRuleValueFromString` (local copy in sandbox-adapter.ts).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn permission_rule_value_from_string(rule_string: &str) -> PermissionRuleValue {
     let Some(caps) = RULE_VALUE_RE.captures(rule_string) else {
         return PermissionRuleValue {
@@ -1081,6 +1094,7 @@ pub fn permission_rule_extract_prefix(permission_rule: &str) -> Option<String> {
 /// `/path` -> settings-source-relative (`${root}/path`); `~/`, `./` and bare
 /// relative paths pass through for sandbox-runtime's normalizer. `cwd` is
 /// `process.cwd()` (only consulted if `settings_root` is relative).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_path_pattern_for_sandbox(
     pattern: &str,
     settings_root: &str,
@@ -1099,6 +1113,7 @@ pub fn resolve_path_pattern_for_sandbox(
 /// `resolveSandboxFilesystemPath` (fix for #30067): `sandbox.filesystem.*`
 /// paths use standard path semantics -- `//path` is the legacy compat escape,
 /// everything else goes through `expandPath` with the settings root as base.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_sandbox_filesystem_path(
     pattern: &str,
     settings_root: &str,
@@ -1113,6 +1128,7 @@ pub fn resolve_sandbox_filesystem_path(
 }
 
 /// `removeSandboxViolationTags` from `sandbox-ui-utils.ts`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remove_sandbox_violation_tags(text: &str) -> String {
     VIOLATION_TAGS_RE.replace_all(text, "").into_owned()
 }
@@ -1122,6 +1138,7 @@ pub fn remove_sandbox_violation_tags(text: &str) -> String {
 // ============================================================================
 
 /// `shouldAllowManagedSandboxDomainsOnly` (reads policySettings).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_allow_managed_sandbox_domains_only(policy_settings: Option<&SettingsView>) -> bool {
     policy_settings
         .map(|s| s.strict_true(&["sandbox", "network", "allowManagedDomainsOnly"]))
@@ -1129,6 +1146,7 @@ pub fn should_allow_managed_sandbox_domains_only(policy_settings: Option<&Settin
 }
 
 /// `shouldAllowManagedReadPathsOnly` (reads policySettings).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_allow_managed_read_paths_only(policy_settings: Option<&SettingsView>) -> bool {
     policy_settings
         .map(|s| s.strict_true(&["sandbox", "filesystem", "allowManagedReadPathsOnly"]))
@@ -1274,6 +1292,7 @@ pub fn get_sandbox_unavailable_reason(
 /// only `Windows`, so the `'wsl'` arm of the same ternary
 /// (`'Error: Sandboxing requires WSL2. WSL1 is not supported.'`) is
 /// unreachable and deliberately not represented.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SANDBOX_UNSUPPORTED_PLATFORM_MESSAGE: &str =
     "Error: Sandboxing is currently only supported on macOS, Linux, and WSL2.";
 
@@ -1290,8 +1309,11 @@ pub const SANDBOX_UNSUPPORTED_PLATFORM_MESSAGE: &str =
 /// (`SANDBOX_ICON_TICK`/`WARNING`/`CIRCLE`, `rust/commands.rs:9689-9691`) --
 /// a rendering decision that belongs to whoever wires this function up, not to
 /// the state machine below. Nothing in this module branches on the glyph.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const SANDBOX_STATUS_TICK: &str = "\u{2714}";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const SANDBOX_STATUS_WARNING: &str = "\u{26A0}";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const SANDBOX_STATUS_CIRCLE: &str = "\u{25EF}";
 
 /// Which state the `/sandbox` status text reports.
@@ -1317,6 +1339,7 @@ const SANDBOX_STATUS_CIRCLE: &str = "\u{25EF}";
 /// fails closed on an unsupported platform and on a failed dependency check,
 /// `sandbox-adapter.ts:598-610`) -- so no third status text is invented for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SandboxStatusState {
     /// Configured, on a supported platform, dependencies present, and a runtime
     /// that can wrap. Legacy's enabled arm.
@@ -1333,6 +1356,7 @@ pub enum SandboxStatusState {
 /// The rendered `/sandbox` status line plus the state it came from, so a caller
 /// can branch on the state without re-parsing the text.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SandboxStatus {
     pub state: SandboxStatusState,
     /// `{icon} {status} (⏎ to configure)` -- `index.ts:36`, verbatim.
@@ -1357,6 +1381,7 @@ pub struct SandboxStatus {
 /// Only `runtime_present` distinguishes this from legacy, and it can only ever
 /// *downgrade* the enabled arm to the disabled one: there is no input that
 /// makes this report `sandbox enabled` while nothing can wrap.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sandbox_status(
     merged: &SettingsView,
     supported_platform: bool,
@@ -1786,6 +1811,7 @@ pub fn add_to_excluded_commands(
 /// `detectWorktreeMainRepoPath` with the `readFile` call injected (probe /
 /// tests); `reader` returns the lossy-UTF-8 file content or `None` on any
 /// IO error (EISDIR, ENOENT, ...).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_worktree_main_repo_path_with_reader(
     cwd: &str,
     host_windows: bool,
@@ -1815,6 +1841,7 @@ pub fn detect_worktree_main_repo_path_with_reader(
 /// in legacy; a capture whose trimmed form is empty is also falsy downstream
 /// and treated as no match here (the only difference would be which branch
 /// returns `None`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn match_gitdir(content: &str) -> Option<&str> {
     let chars = chars_of(content);
     let len = chars.len();
@@ -1857,6 +1884,7 @@ fn match_gitdir(content: &str) -> Option<&str> {
 }
 
 /// `detectWorktreeMainRepoPath` with the real filesystem.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_worktree_main_repo_path(cwd: &str, host_windows: bool) -> Option<String> {
     let reader = |p: &str| {
         std::fs::read(p)
@@ -1868,6 +1896,7 @@ pub fn detect_worktree_main_repo_path(cwd: &str, host_windows: bool) -> Option<S
 
 /// `scrubBareGitRepoFiles` -- deletes planted bare-repo files; ENOENT and
 /// every other error are silently ignored (legacy behaviour).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn scrub_bare_git_repo_files(paths: &[String]) {
     for p in paths {
         let path = Path::new(p);
@@ -1886,6 +1915,7 @@ pub fn scrub_bare_git_repo_files(paths: &[String]) {
 // ============================================================================
 
 /// Environment seam for `convertToSandboxRuntimeConfig` (see module docs).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SandboxEnv<'a> {
     /// `getSettingsForSource(source)` per `SETTING_SOURCES` order.
     pub settings_by_source: &'a [Option<SettingsView>; 5],
@@ -1906,6 +1936,7 @@ pub struct SandboxEnv<'a> {
 }
 
 impl SandboxEnv<'_> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn source(&self, source: SettingSource) -> Option<&SettingsView> {
         self.settings_by_source[source.index()].as_ref()
     }
@@ -1921,6 +1952,7 @@ impl SandboxEnv<'_> {
 
 /// Mutable adapter state replacing the legacy module-level globals.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SandboxState {
     pub worktree_main_repo_path: Option<String>,
     pub bare_git_repo_scrub_paths: Vec<String>,
@@ -1928,6 +1960,7 @@ pub struct SandboxState {
 
 /// `{ command, args?, argv0? }` from `ripgrepCommand()`.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RipgrepConfig {
     pub command: String,
     pub args: Option<Vec<String>>,
@@ -1935,6 +1968,7 @@ pub struct RipgrepConfig {
 }
 
 impl RipgrepConfig {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn to_value(&self) -> Value {
         let mut map = Map::new();
         map.insert("command".into(), Value::String(self.command.clone()));
@@ -1952,6 +1986,7 @@ impl RipgrepConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SandboxNetworkConfig {
     #[serde(rename = "allowedDomains")]
     pub allowed_domains: Vec<String>,
@@ -1973,6 +2008,7 @@ pub struct SandboxNetworkConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SandboxFilesystemConfig {
     #[serde(rename = "denyRead")]
     pub deny_read: Vec<String>,
@@ -1985,6 +2021,7 @@ pub struct SandboxFilesystemConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SandboxRuntimeConfig {
     pub network: SandboxNetworkConfig,
     pub filesystem: SandboxFilesystemConfig,
@@ -2006,6 +2043,7 @@ pub struct SandboxRuntimeConfig {
 /// `convertToSandboxRuntimeConfig(settings)`. `merged` is the merged settings
 /// (`settings` in legacy); per-source settings and every ambient value come
 /// from `env`; the two legacy module globals live in `state`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn convert_to_sandbox_runtime_config(
     merged: &SettingsView,
     env: &SandboxEnv,
@@ -2274,6 +2312,7 @@ pub fn convert_to_sandbox_runtime_config(
 }
 
 /// Convenience: the whole config as a `serde_json::Value` (probe/tests).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sandbox_runtime_config_to_value(config: &SandboxRuntimeConfig) -> Value {
     serde_json::to_value(config).expect("SandboxRuntimeConfig serializes")
 }

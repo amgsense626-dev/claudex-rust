@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/services/api/bootstrap.ts` (129 lines) — the startup bootstrap
 //! cache warm: `GET {BASE_API_URL}/api/claude_cli/bootstrap`, persisting
 //! `clientDataCache` (from `client_data`) and `additionalModelOptionsCache`
@@ -455,6 +455,7 @@ pub fn fetch_bootstrap(inputs: &BootstrapInputs) -> Result<BootstrapResponse, Bo
 /// [`crate::config::SettingsPaths::legacy_global_config_file`]. Resolution
 /// failure (no home directory) falls back to the relative name the config
 /// layer uses for the same case.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn global_config_file() -> PathBuf {
     crate::config::SettingsPaths::resolve()
         .map(|paths| paths.legacy_global_config_file())

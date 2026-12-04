@@ -1,4 +1,4 @@
-//! ModelPicker and CustomSelect state, with no credentials in the UI contract.
+﻿//! ModelPicker and CustomSelect state, with no credentials in the UI contract.
 //!
 //! The render follows legacy's two components: `src/components/ModelPicker.tsx`
 //! (the chrome around the list) and `src/components/CustomSelect/select.tsx`'s
@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use super::theme;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const NO_PREFERENCE: &str = "__NO_PREFERENCE__";
 pub const VISIBLE_OPTIONS: usize = 10;
 
@@ -114,6 +115,7 @@ pub struct ModelPickerOption {
 }
 
 impl ModelPickerOption {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn key(&self) -> String {
         let model = self.model.as_deref().unwrap_or(NO_PREFERENCE);
         match self.provider_id.as_deref().filter(|id| !id.is_empty()) {
@@ -295,6 +297,7 @@ impl ModelPickerState {
         self.follow_focused_default();
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn focus_key(&mut self, key: &str) -> PickerOutcome {
         if self.focused_option().is_some_and(|option| option.key() == key) {
             return PickerOutcome::Ignore;

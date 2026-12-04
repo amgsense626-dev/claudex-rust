@@ -1,4 +1,4 @@
-
+﻿
 //! `Config`: read and write the two persisted configuration files.
 //!
 //! Ported from `src/tools/ConfigTool/ConfigTool.ts` plus
@@ -40,6 +40,7 @@ pub const CONFIG_TOOL_NAME: &str = "Config";
 /// `generatePrompt()` — [`prompt`]. Kept because tests and other modules name
 /// it, and because the definition is pinned against the wire capture rather
 /// than against this constant.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CONFIG_DESCRIPTION: &str = "Get or set Claude Code configuration settings.";
 
 /// The opening line of `generatePrompt()` (`ConfigTool/prompt.ts:50`).
@@ -239,6 +240,7 @@ impl ConfigStore {
     /// `~/.claudex/config-tool.json` unless `CLAUDEX_CONFIG_TOOL_FILE` says
     /// otherwise. A missing home directory is an error at the call site, matching
     /// the rest of the config resolution.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn resolve() -> Result<Self> {
         if let Some(explicit) = std::env::var_os("CLAUDEX_CONFIG_TOOL_FILE") {
             let path = PathBuf::from(explicit);
@@ -383,6 +385,7 @@ pub struct ConfigOutcome {
 }
 
 impl ConfigOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         let mut map = Map::new();
         map.insert("success".into(), json!(self.success));
@@ -577,6 +580,7 @@ pub fn execute(
 /// Legacy exposes one more `Config` behaviour through `checkPermissions`: a GET
 /// is auto-allowed and a SET asks. `isReadOnly(input)` reports that split, which
 /// is what the permission layer keys off.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_read_only(input: &Value) -> bool {
     !input
         .as_object()
@@ -692,6 +696,7 @@ pub fn definition() -> ToolDefinition {
 }
 
 /// Every key, for callers that enumerate settings (`/config` and the prompt).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn supported_keys() -> BTreeSet<String> {
     SUPPORTED_SETTINGS
         .iter()
