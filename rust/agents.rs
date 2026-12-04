@@ -1887,6 +1887,13 @@ fn walk_reported(
     seen_files: &mut HashSet<crate::markdown_config::FileIdentity>,
 ) {
     if depth > MAX_AGENT_DEPTH {
+        failures.push((
+            root.to_path_buf(),
+            format!(
+                "Agent definition directory nesting too deep: depth {} exceeds maximum {} levels",
+                depth, MAX_AGENT_DEPTH
+            ),
+        ));
         return;
     }
     // A manifest may name one `.md` file instead of a directory
