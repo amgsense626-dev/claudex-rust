@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 
 use crate::{
     api::{
-        ApiClient, ProviderKind, max_effort_reaches_the_wire, model_supports_effort_for_provider,
+        ApiClient, max_effort_reaches_the_wire, model_supports_effort_for_provider,
     },
+    provider_types::ProviderKind,
     cli_args::Options,
     config::{self, PolicySources, ProviderCatalog, ProviderCatalogEntry, Settings, SettingsPaths},
     model_tiers::ModelTier,

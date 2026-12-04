@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use super::ApiFormat;
-use crate::api::ProviderKind;
+use crate::provider_types::ProviderKind;
 
 /// Provider sidecars carry ids, provider metadata, and API keys. The shared
 /// private-credential reader enforces this bound before parsing and again after

@@ -3367,7 +3367,7 @@ pub fn sdk_account_information(
     prefer_third_party: bool,
     paths: &crate::config::SettingsPaths,
 ) -> Result<SdkAccountInformation> {
-    use crate::api::ProviderKind;
+    use crate::provider_types::ProviderKind;
 
     let api_provider = match provider {
         ProviderKind::Anthropic => Some("firstParty"),

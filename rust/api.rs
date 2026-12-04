@@ -22,14 +22,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    config::{ApiFormat, Settings},
+    config::Settings,
     tools::{ToolCall, ToolResult},
 };
 
-// Re-exported so config/session can name a provider kind and build a signer
-// without reaching into this private submodule.
+// Re-exported so callers can name a provider kind and build a signer.
+// The canonical definitions live in `provider_types` (api ↔ config cycle break).
+pub use crate::provider_types::{ApiFormat, ProviderKind};
 pub use self::providers::{
-    AuthScheme, ProviderAdapter, ProviderKind, RequestSigner, SigningRequest, StaticTokenSigner,
+    AuthScheme, ProviderAdapter, RequestSigner, SigningRequest, StaticTokenSigner,
     adapter_for,
 };
 
@@ -10649,7 +10650,7 @@ pub fn cached_passes_entry<'a>(config: &'a Value, organization_uuid: &str) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ApiFormat;
+    use crate::provider_types::ApiFormat;
     use std::{
         io::{Read, Write},
         net::TcpListener,

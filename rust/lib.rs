@@ -9,23 +9,28 @@
 //! depending on the binary's `main` function.
 //!
 //! Only **leaf modules** — modules that carry no `crate::` intra-crate
-//! references — are re-exported here.  The primary cluster requested in
-//! the original task (api / session / permissions / tools) cannot be
-//! lifted as-is because of three hard dependency cycles:
+//! references, or only reference modules already listed here — are
+//! re-exported.
+//!
+//! ## Cycle status
+//!
+//! The original three cycles have been partially resolved:
 //!
 //! ```text
-//! api      ←→ config     (api: `use crate::config::{ApiFormat, Settings}`
-//!                          config: `use crate::api::ProviderKind`)
-//! tools    ←→ permissions (tools/mod.rs: `use crate::permissions::{…}`
-//!                          permissions.rs: `use crate::tools::{…}`)
-//! session  ←  api + config + tools + session_jsonl + commit_attribution
-//! ```
+//! api ↔ config   BROKEN — ApiFormat and ProviderKind extracted into
+//!                          `provider_types`; both sides now import from
+//!                          there.  `provider_types` is a true leaf and
+//!                          is exposed in this lib target.
 //!
-//! Breaking these cycles is a follow-up refactor (extract shared types
-//! into a `claudex-types` crate, or introduce a thin facade struct so
-//! the import direction becomes one-way).  This commit records the
-//! boundary that *is* safe to draw today and ships a compilable `[lib]`
-//! target so the crate infrastructure exists for that follow-up.
+//! tools ↔ permissions  OPEN — PlanModeState (permissions→tools) and
+//!                              ToolCall (tools→permissions) are tightly
+//!                              coupled to both modules' logic; extracting
+//!                              them without risk requires a larger refactor.
+//!                              Skipped per task constraints.
+//!
+//! session ← api + config + tools + permissions
+//!                              Still blocked by tools↔permissions.
+//! ```
 //!
 //! # Adding more modules
 //!
@@ -64,3 +69,9 @@ pub mod security;
 
 /// Timestamp formatting and parsing helpers.
 pub mod timestamps;
+
+/// Shared provider and format types (`ApiFormat`, `ProviderKind`).
+///
+/// Extracted from the api ↔ config cycle; both modules now import from here
+/// instead of from each other.
+pub mod provider_types;

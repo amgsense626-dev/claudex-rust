@@ -1,6 +1,6 @@
 use super::{ModelAliasTarget, ModelTier};
 use crate::{
-    api::ProviderKind,
+    provider_types::ProviderKind,
     config::{ProviderCatalog, Settings},
 };
 use anyhow::{Context, Result, bail};

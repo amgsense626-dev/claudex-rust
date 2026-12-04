@@ -4504,7 +4504,7 @@ mod tests {
 
     #[test]
     fn adaptive_thinking_prefers_catalog_and_falls_back_for_unknown_ids() {
-        use crate::api::ProviderKind;
+        use crate::provider_types::ProviderKind;
         let catalog = crate::model_catalog::ModelCatalog::builtin();
         let claude_ids = [
             "claude-opus-4-6",
@@ -4583,7 +4583,7 @@ mod tests {
 
     #[test]
     fn adaptive_thinking_matches_legacy_allowlist() {
-        use crate::api::ProviderKind;
+        use crate::provider_types::ProviderKind;
         assert!(model_supports_adaptive_thinking(
             "claude-sonnet-4-6",
             ProviderKind::Anthropic

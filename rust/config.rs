@@ -8,15 +8,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use crate::api::ProviderKind;
 use crate::cli_args::Options;
 use crate::i18n::Locale;
 
-#[path = "doge_config.rs"]
-mod doge_config;
+// Re-export so callers can use crate::config::{ApiFormat, ProviderKind}.
+// The canonical definitions live in `provider_types` (api ↔ config cycle break).
+pub use crate::provider_types::{ApiFormat, ProviderKind};
 
 /// Resolves the user's home directory for Windows.
 ///
@@ -88,23 +87,6 @@ pub fn normalize_path_nfc(path: &Path) -> PathBuf {
     } else {
         PathBuf::from(normalized)
     }
-}
-
-/// API format for provider requests.
-///
-/// Determines the request/response format and authentication scheme.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ApiFormat {
-    /// Anthropic Messages API (default)
-    #[default]
-    Anthropic,
-    /// OpenAI Chat Completions API
-    Openai,
-    /// OpenAI-compatible with response format extensions
-    #[serde(rename = "openai_responses")]
-    #[value(name = "openai-responses")]
-    OpenaiResponses,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -12378,7 +12360,7 @@ mod tests {
     /// `:170`, Foundry `:208`, Vertex `:238`), each under `isEnvTruthy`.
     #[test]
     fn provider_env_selection_follows_legacy_order_and_truthiness() {
-        use crate::api::ProviderKind;
+        use crate::provider_types::ProviderKind;
         assert_eq!(
             env_provider_selection(Some("1"), None, None).unwrap(),
             Some(ProviderKind::Bedrock)
@@ -12419,7 +12401,7 @@ mod tests {
     /// cannot race the env-mutating tests in `auth.rs`.
     #[test]
     fn compatible_api_provider_global_selects_dialect_and_precedence() {
-        use crate::api::ProviderKind;
+        use crate::provider_types::ProviderKind;
         // Unset, and legacy's default `'anthropic'`, are both "no shim". A
         // stored `Some(Anthropic)` would skip the OAuth-bearer credential
         // fallback, so `None` is the only faithful answer.
@@ -12472,7 +12454,7 @@ mod tests {
     /// dropped an operator's headers on an OpenAI- or Gemini-speaking gateway.
     #[test]
     fn custom_headers_merge_on_every_wire_family() {
-        use crate::api::ProviderKind;
+        use crate::provider_types::ProviderKind;
         for wire in [
             ProviderKind::Anthropic,
             ProviderKind::OpenAiChat,

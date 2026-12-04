@@ -6260,7 +6260,7 @@ mod tests {
 
     #[test]
     fn native_jsonl_mirror_preserves_tools_pixels_and_private_reasoning_on_resume() {
-        use crate::config::ApiFormat;
+        use crate::provider_types::ApiFormat;
 
         let dir = crate::test_support::tempdir();
         let message = |role: &str, content| RichMessage {
