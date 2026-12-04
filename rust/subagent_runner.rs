@@ -1995,8 +1995,12 @@ impl SubagentRunnerImpl {
                         !result.is_error,
                         result.is_error.then(|| result.content.clone()),
                     )?;
+                    // Capture this tool's timeout state before dropping the guard.
+                    // If we used the shared flag directly, a previous tool's timeout
+                    // could falsely abort this tool (audit entry 3).
+                    let this_tool_timed_out = timeout.expired();
                     drop(timeout);
-                    if cancellation.flag.load(Ordering::Acquire) && !cancelled() {
+                    if this_tool_timed_out && !cancelled() {
                         return Err(timed_out_run().context(format!(
                             "tool execution timed out after {:?}",
                             tool_timeout
