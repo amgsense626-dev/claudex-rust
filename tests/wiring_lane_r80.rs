@@ -47,6 +47,8 @@
 //! CONTROL (passes both before and after, so the discriminator cannot be
 //! mistaken for it).
 
+mod support;
+
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -266,9 +268,11 @@ fn an_env_reference_in_a_loaded_config_reaches_the_child_expanded() {
     // The variable must be set for the RUNNING CHILD, so it is set on the process
     // that spawns it (this test harness) rather than on the CLI alone — the CLI
     // expands from its own environment, and `Command::output` inherits it.
+    // Hold the process-wide test lock to prevent other tests from observing this
+    // temporary mutation or having their own mutations race with this one.
+    let _lock = support::lock_test_env();
     let previous = std::env::var_os("WIRING_LANE_TOKEN");
-    // SAFETY: single-threaded setup at this test's start; the value is restored
-    // on every exit path below, and no other test in this file touches this name.
+    // SAFETY: TEST_ENV_LOCK is held exclusively for the scope of _lock.
     unsafe { std::env::set_var("WIRING_LANE_TOKEN", "s3cr3t-value") };
     let listing = list_config(&config, &dir.path().join("config"));
     // SAFETY: as above.
