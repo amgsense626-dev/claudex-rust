@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Policy limits service — the `src/services/policyLimits/` port.
 //!

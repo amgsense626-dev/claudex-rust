@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! `RemoteTrigger` — legacy `src/tools/RemoteTriggerTool/` (3 files, 181 lines).
 //!

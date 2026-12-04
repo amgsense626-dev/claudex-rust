@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Team-file state: `src/utils/swarm/teamHelpers.ts` (619 lines).
 //!

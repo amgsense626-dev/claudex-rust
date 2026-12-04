@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Model-picker host effects. UI rows contain metadata; credentials stay here.
 

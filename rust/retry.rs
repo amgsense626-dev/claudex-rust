@@ -244,7 +244,6 @@
 //! `count_tokens` and its direct tests; the two must agree on classification.
 //! Both engines read [`crate::api::ProviderErrorKind`] rather than matching
 //! provider message text.
-#![allow(dead_code)] // duplicated by the live loop in api.rs; see the module note above
 
 use std::collections::BTreeMap;
 

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Workspace-trust enforcement seam: **is this workspace trusted, and may this
 //! trust-sensitive action run?**

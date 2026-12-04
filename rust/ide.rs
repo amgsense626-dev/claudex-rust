@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Offline-testable core of `src/utils/ide.ts` (the whole file short of live
 //! transports), plus the two helpers it imports from

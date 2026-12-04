@@ -209,7 +209,6 @@
 //! * `report_delivery`/`report_state`/`report_metadata` are enqueue-only and
 //!   must never block the caller.
 //! * `close` stops timers and uploaders and is idempotent.
-#![allow(dead_code)] // No production caller yet: declared so the crate type-checks it; see the LANE-NOTE.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;

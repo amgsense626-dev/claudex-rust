@@ -9,7 +9,6 @@
 //! Regeneration: run the probe (`.tmp-readonly-probe/probe.ts` and
 //! `probe_bare.ts`) under bun with the `preload.ts` MACRO stand-in, then the
 //! generator `.tmp-readonly-probe/gen.ts`.
-#![allow(dead_code)]
 
 /// `getPlatform() === 'windows'` in the captured environment.
 pub(crate) const PLATFORM_WINDOWS: bool = true;

@@ -8,7 +8,6 @@
 //!
 //! Regeneration: run `.tmp-bash-security-probe/probe.ts` under bun with the
 //! `preload.ts` MACRO stand-in, then `.tmp-bash-security-probe/gen.ts`.
-#![allow(dead_code)]
 
 /// One captured `bashCommandIsSafe_DEPRECATED` run.
 pub(crate) struct BashSecurityCase {

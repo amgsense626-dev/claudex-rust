@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! AskUserQuestion: present multiple-choice questions and collect answers.
 //!

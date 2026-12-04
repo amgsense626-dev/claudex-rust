@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{path::PathBuf, str::FromStr};
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};

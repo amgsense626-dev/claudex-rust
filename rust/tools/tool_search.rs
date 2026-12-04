@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! ToolSearch: fetch full schemas for deferred tools so they can be called.
 //!

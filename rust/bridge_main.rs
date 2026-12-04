@@ -34,7 +34,6 @@
 //! Wiring is deliberately left to the orchestrator: this file is not declared
 //! in `rust/main.rs` yet (see the lane note for the exact `mod` line and call
 //! site). `#![allow(dead_code)]` disappears with that wiring.
-#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

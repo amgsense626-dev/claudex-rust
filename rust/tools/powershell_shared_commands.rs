@@ -52,7 +52,6 @@
 //! same name (`readonly_validation.rs:3081`, private). Same two entries, same
 //! legacy source lines `:1541-1542`.
 
-#![allow(dead_code)] // wired by the PowerShell permission lane; exercised by tests.
 
 use super::readonly_validation::CommandConfig;
 use super::readonly_validation::DangerousCallback;

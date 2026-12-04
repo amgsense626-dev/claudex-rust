@@ -22,7 +22,6 @@
 //! salt itself leaks into the result. This port uses the fixed,
 //! collision-checked [`PLACEHOLDER_SALT`] instead — the one documented
 //! deviation, since random bytes cannot be byte-compared.
-#![allow(dead_code)] // the ported surface is wired up by later migration waves.
 
 use crate::permissions::PermissionMode;
 use serde::{Deserialize, Serialize};

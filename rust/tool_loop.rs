@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Provider-neutral tool dispatch: permission decisions, scheduling and result
 //! normalization.

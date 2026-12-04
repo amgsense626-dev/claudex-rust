@@ -9,7 +9,6 @@
 //!
 //! Corpus: `.tmp-ps-security-probe` captured `COMMON_SWITCHES`,
 //! `COMMON_VALUE_PARAMS` and the derived `COMMON_PARAMETERS` set verbatim.
-#![allow(dead_code)] // wired by the PowerShell validation lanes; exercised by tests.
 
 /// `COMMON_SWITCHES` (`commonParameters.ts:12`) — order-preserving.
 pub const COMMON_SWITCHES: &[&str] = &["-verbose", "-debug"];

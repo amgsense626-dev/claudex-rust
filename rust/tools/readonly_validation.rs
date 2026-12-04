@@ -13,7 +13,6 @@
 //! injected through [`ReadOnlyDeps`] so the ported logic stays a pure function
 //! of its inputs. The differential corpus in the tests was captured from the
 //! legacy tree running under bun 1.4.0.
-#![allow(dead_code)] // the ported surface is wired up by later migration waves.
 
 use super::bash_semantics::{
     BashInput, PermissionBehavior, PermissionResult, ShellToken, extract_heredocs,

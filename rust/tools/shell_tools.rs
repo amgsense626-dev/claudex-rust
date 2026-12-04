@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Shell execution tools (Bash, PowerShell) and the bounded process runner they
 //! share with the search tools.

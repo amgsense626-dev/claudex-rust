@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! In-process teammate runtime and task state: the *registration and lifecycle*
 //! half of `src/utils/swarm/spawnInProcess.ts` (294), plus the mailbox/format

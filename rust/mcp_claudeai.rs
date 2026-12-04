@@ -85,7 +85,6 @@
 //! 401-retry decisions are pure functions of explicit inputs, and only
 //! [`connect_live_claude_ai_proxy`] reads the environment and the credential
 //! store.
-#![allow(dead_code)] // Parked by name: the `McpServerEntry` arm that would connect a connector, plus the two markers and the cache-clear; see module docs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

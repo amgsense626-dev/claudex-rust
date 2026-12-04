@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! The chunked file readers of `src/utils/fsOperations.ts` (633-770): reads
 //! bounded by bytes instead of lines, so a caller can touch the head or tail of

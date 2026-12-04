@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! `Sleep` tool executor (`src/tools/SleepTool/prompt.ts`).
 //!

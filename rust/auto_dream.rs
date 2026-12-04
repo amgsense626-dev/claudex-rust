@@ -29,7 +29,6 @@
 //! then session gate, then lock. The enabled gate runs ahead of all of them at
 //! `autoDream.ts:128`.
 
-#![allow(dead_code)] // deliberate: no caller is wired (see module docs).
 
 use serde_json::Value;
 

@@ -23,7 +23,6 @@
 //!
 //! The differential corpus lives in [`super::bash_security_corpus`], captured
 //! from the legacy tree running under bun 1.4.0.
-#![allow(dead_code)] // wired up by the permission layer; exercised by this module's tests.
 
 use super::bash_semantics::{
     BashInput, PermissionBehavior, PermissionDecisionReason, PermissionResult, ShellToken,

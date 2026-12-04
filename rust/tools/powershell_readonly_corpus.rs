@@ -43,7 +43,6 @@
 //! raw AST for the same text; the *derived* verdicts are host-independent because
 //! they are legacy TypeScript over the raw JSON. Cases where 5.1 and 7 are known
 //! to differ are marked in the row comment. See handoff lane12 note.
-#![allow(dead_code)]
 
 /// `getPlatform() === 'windows'` in the captured environment (verified: windows).
 pub(crate) const PLATFORM_WINDOWS: bool = true;

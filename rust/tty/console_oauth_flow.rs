@@ -91,7 +91,6 @@
 //! screen including the paste fallback block (`:455-467`) and the copy hint,
 //! the forced-method banner (`:77`, `:739`), `about_to_retry` (`:795`),
 //! `success` (`:806`, `:469-482`) and `error` (`:827-835`).
-#![allow(dead_code)]
 
 /// The paste prompt (`ConsoleOAuthFlow.tsx:67`).
 pub const PASTE_HERE_MSG: &str = "Paste code here if prompted > ";

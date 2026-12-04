@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! The attachment/digest layer: `src/utils/attachments.ts` (3,643 lines) plus the
 //! helpers it delegates to (`readFileInRange.ts`, `fileStateCache.ts`,

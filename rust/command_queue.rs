@@ -38,7 +38,6 @@
 //!   from block-array values off `Date.now()`; the caller supplies that base,
 //!   so the state machine itself stays clock-free.
 
-#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

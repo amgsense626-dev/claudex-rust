@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Built-in and project-local slash command discovery. Markdown commands and
 //! skills render prompts; neither executes Markdown or shell substitutions.

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Port of `src/services/teamMemorySync/secretScanner.ts` — the client-side
 //! gitleaks-derived scanner that keeps credentials out of team memory

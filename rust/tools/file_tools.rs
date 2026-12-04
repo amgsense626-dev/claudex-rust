@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Read, Edit and Write: the UTF-8 file tools.
 use super::shell_tools::run_bounded;

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Token-target parsing — the math behind the prompt input's `+500k` budget
 //! shorthand and the continuation nudge.

@@ -70,7 +70,6 @@
 //!   traversal, backslashes, absolute paths, `..` escapes and symlink escapes
 //!   are all refused. A refused key is skipped; it never aborts the batch.
 
-#![allow(dead_code)] // no production caller yet — the `mod` line is the wiring ask.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};

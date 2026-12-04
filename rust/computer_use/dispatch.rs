@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Port of the `packages/@ant/computer-use-mcp/src/toolCalls.ts` dispatch table
 //! (`dispatchAction`, `:3394-3475`) — the handler half of the in-process CU

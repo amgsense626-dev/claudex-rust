@@ -60,7 +60,6 @@
 //! which no JSON parse can produce), and `Date`/`Map`/`Set` custom
 //! `toJSON` shapes (the provider has already sent strings/objects).
 
-#![allow(dead_code)] // several pure helpers stay test-only pins after the wiring.
 
 use crate::{
     api::{

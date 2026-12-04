@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Output-style selection. The caller supplies effective settings and active
 //! plugin paths; this loader never changes either store.

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Repair tool_use / tool_result pairing before a request goes to the provider.
 //!

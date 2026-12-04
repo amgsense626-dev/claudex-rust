@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! `tungsten`: internal terminal-session bridge (unavailable backend).
 //!

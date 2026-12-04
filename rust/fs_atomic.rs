@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! One atomic writer for the crate's persistent documents.
 //!

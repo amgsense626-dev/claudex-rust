@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Port of `packages/@ant/computer-use-mcp/src/tools.ts` — the
 //! `buildComputerUseTools` surface that produces the MCP `tools/list` array for

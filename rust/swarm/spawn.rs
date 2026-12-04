@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Multi-agent teammate spawning: `src/tools/shared/spawnMultiAgent.ts` (982).
 //!

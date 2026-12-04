@@ -66,7 +66,6 @@
 //!   [`SessionsWebSocket::handle_socket_error`] + `handle_close(1006)`, the
 //!   same two callbacks legacy receives from the runtime's `error`/`close`
 //!   events.
-#![allow(dead_code)] // Ported with tests; no production caller yet (see header).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

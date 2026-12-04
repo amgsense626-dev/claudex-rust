@@ -30,7 +30,6 @@
 //! * `deriveSecurityFlags` (`parser.ts:1728`) reads `parsed.variables`
 //!   unconditionally — a parse-failed result still carries `variables: []`, so
 //!   the flags are computable for every result.
-#![allow(dead_code)] // wired by the PowerShell permission lane; exercised by this module's tests.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};

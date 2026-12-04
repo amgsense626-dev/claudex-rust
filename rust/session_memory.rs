@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Session Memory — port of `src/services/SessionMemory/` (prompts.ts, the
 //! decision core of sessionMemory.ts, sessionMemoryUtils.ts) plus the pure

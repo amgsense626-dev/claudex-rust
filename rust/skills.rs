@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Skill discovery, bundled skills, and safe prompt loading.
 //!

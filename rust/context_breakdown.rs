@@ -54,7 +54,6 @@
 // The module is called by `main.rs`'s `/context` handler and by
 // `commands.rs`'s `context` subcommand; the allowances keep the ported detail
 // surfaces that the renderer does not print from warning.
-#![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
 

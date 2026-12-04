@@ -36,7 +36,6 @@
 //! 2. Add `pub mod <name>;` here.
 //! 3. Run `cargo check` — both targets must stay green.
 
-#![allow(dead_code)]
 
 #[cfg(not(target_os = "windows"))]
 compile_error!("Claudex is Windows-only; macOS/Linux builds are unsupported.");

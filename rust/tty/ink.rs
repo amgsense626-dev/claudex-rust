@@ -20,7 +20,6 @@
 //! production caller converts the existing viewport buffer into styled runs, so
 //! the layout half stays where it is until the component tree is ported.
 
-#![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
 

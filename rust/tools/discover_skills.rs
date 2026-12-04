@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! `discover_skills`: on-demand skill search for the model.
 //!

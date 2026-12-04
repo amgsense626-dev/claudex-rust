@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Plugin discovery, marketplace resolution, installation state and activation.
 //!

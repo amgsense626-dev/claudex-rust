@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Comprehensive logging management system for claudex terminal.
 //!

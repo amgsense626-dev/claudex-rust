@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Port of `src/tools/PowerShellTool/destructiveCommandWarning.ts` (101 lines)
 //! — `getDestructiveCommandWarning(command)`, the informational note shown in

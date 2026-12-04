@@ -48,7 +48,6 @@
 //! [`PsParsed`] (the pwsh-spawning `PARSE_SCRIPT_BODY` half of
 //! [`super::powershell_ast`]), and `powershellPermissions.ts`, which composes
 //! this result with the allowlist gate.
-#![allow(dead_code)] // wired by the PowerShell permission lane; exercised by this module's tests.
 
 use super::powershell_ast::{
     CommandElementType, PipelineElementType, PsCommandElement, PsParsed,

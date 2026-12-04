@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! GitHub OAuth 2.0 Device Flow (RFC 8628) implementation.
 //!

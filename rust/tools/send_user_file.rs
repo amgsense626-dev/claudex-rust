@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! `send_user_file`: file-delivery communication channel (sibling of `Brief`).
 //!
