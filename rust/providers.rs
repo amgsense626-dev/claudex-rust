@@ -1,4 +1,4 @@
-﻿//! Provider-specific JSON encoding and normalization. The HTTP layer never interprets rich frames.
+//! Provider-specific JSON encoding and normalization. The HTTP layer never interprets rich frames.
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -1331,10 +1331,12 @@ pub(super) fn effective_thinking_budget(
     };
     if kind == ProviderKind::Gemini {
         return match validated_effort(options)? {
-            Some(level) => Ok(
-                gemini_thinking_budget(model, level, gemini_max_tokens(model, max_tokens))?
-                    .map(u64::from),
-            ),
+            Some(level) => {
+                Ok(
+                    gemini_thinking_budget(model, level, gemini_max_tokens(model, max_tokens))?
+                        .map(u64::from),
+                )
+            }
             None => Ok(None),
         };
     }
@@ -3016,8 +3018,11 @@ fn gemini_usage(usage: Option<&Value>) -> Option<Value> {
     };
     let input = reported_sum(prompt, tools);
     let output = reported_sum(candidates, thoughts);
-    let total = count("totalTokenCount")
-        .or_else(|| input.zip(output).map(|(input, output)| input.saturating_add(output)));
+    let total = count("totalTokenCount").or_else(|| {
+        input
+            .zip(output)
+            .map(|(input, output)| input.saturating_add(output))
+    });
     let mut normalized = json!({});
     for (key, value) in [
         ("input_tokens", input),
@@ -3038,13 +3043,21 @@ fn gemini_usage(usage: Option<&Value>) -> Option<Value> {
 /// names for different deployments, so their own model listing takes precedence.
 pub(super) fn official_openai_output_limit(model: &str) -> Option<u32> {
     // OpenAI snapshot ids append an ISO date to the unversioned model id.
-    let family = model.len().checked_sub(11).and_then(|start| {
-        let suffix = model.get(start..)?.as_bytes();
-        suffix.iter().enumerate().all(|(i, byte)| match i {
-            0 | 5 | 8 => *byte == b'-',
-            _ => byte.is_ascii_digit(),
-        }).then(|| &model[..start])
-    }).unwrap_or(model);
+    let family = model
+        .len()
+        .checked_sub(11)
+        .and_then(|start| {
+            let suffix = model.get(start..)?.as_bytes();
+            suffix
+                .iter()
+                .enumerate()
+                .all(|(i, byte)| match i {
+                    0 | 5 | 8 => *byte == b'-',
+                    _ => byte.is_ascii_digit(),
+                })
+                .then(|| &model[..start])
+        })
+        .unwrap_or(model);
     match model {
         "gpt-4o-2024-05-13" => Some(4096),
         _ => match family {
@@ -3081,11 +3094,15 @@ pub(super) fn chat_stream_finish<'a>(
     seen: &mut Option<String>,
     choice: &'a Value,
 ) -> Result<Option<&'a str>> {
-    let reason = choice["finish_reason"].as_str().filter(|s| !s.trim().is_empty());
+    let reason = choice["finish_reason"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty());
     if let Some(previous) = seen.as_deref() {
         if let Some(delta) = choice["delta"].as_object() {
             for (field, value) in delta {
-                if field == "role" || value.is_null() || value.as_str() == Some("")
+                if field == "role"
+                    || value.is_null()
+                    || value.as_str() == Some("")
                     || value.as_array().is_some_and(Vec::is_empty)
                 {
                     continue;
@@ -4776,7 +4793,13 @@ mod tests {
             is_meta: Some(true),
         };
         let body = adapter_for(ProviderKind::OpenAiChat)
-            .rich_body("fixture", 8192, &[assistant, user], &RichOptions::default(), false)
+            .rich_body(
+                "fixture",
+                8192,
+                &[assistant, user],
+                &RichOptions::default(),
+                false,
+            )
             .unwrap();
         let wire = body["messages"].as_array().unwrap();
         assert_eq!(wire.len(), 4);
@@ -4829,7 +4852,13 @@ mod tests {
             is_meta: Some(true),
         };
         let body = adapter_for(ProviderKind::OpenAiResponses)
-            .rich_body("fixture", 8192, &[assistant, user], &RichOptions::default(), false)
+            .rich_body(
+                "fixture",
+                8192,
+                &[assistant, user],
+                &RichOptions::default(),
+                false,
+            )
             .unwrap();
         let wire = body["input"].as_array().unwrap();
         assert_eq!(wire[0]["type"], "function_call");
@@ -8028,14 +8057,22 @@ mod tests {
         let mut events = Vec::new();
         for (i, item) in terminal["output"].as_array().unwrap().iter().enumerate() {
             let frame = json!({"type":"response.output_item.added","output_index":i,"item":item});
-            stream.accept(frame.to_string().as_str(), &mut |e| events.push(e)).unwrap();
+            stream
+                .accept(frame.to_string().as_str(), &mut |e| events.push(e))
+                .unwrap();
         }
         let frame = json!({"type":"response.incomplete","response":terminal});
-        stream.accept(frame.to_string().as_str(), &mut |e| events.push(e)).unwrap();
+        stream
+            .accept(frame.to_string().as_str(), &mut |e| events.push(e))
+            .unwrap();
         let turn = stream.finish().unwrap();
         assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
         assert!(turn.tool_calls.is_empty() && turn.content.is_empty());
-        assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_))));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RichEvent::ToolUse(_)))
+        );
     }
 
     #[test]
@@ -8141,25 +8178,40 @@ mod tests {
                 json!({"type":"response.function_call_arguments.delta", "output_index":0,
                     "delta": r#"{"file_path":"index.html","content":"#}),
             ] {
-                stream.accept(frame.to_string().as_str(), &mut |_| {}).unwrap();
+                stream
+                    .accept(frame.to_string().as_str(), &mut |_| {})
+                    .unwrap();
             }
             let snapshot = match completion {
                 "arguments" => json!({"type":"response.function_call_arguments.done",
                     "output_index":0, "arguments":item["arguments"]}),
-                "item" => json!({"type":"response.output_item.done", "output_index":0, "item":item}),
-                _ => json!({"type":"response.completed", "response":{"status":"completed", "output":[item]}}),
+                "item" => {
+                    json!({"type":"response.output_item.done", "output_index":0, "item":item})
+                }
+                _ => {
+                    json!({"type":"response.completed", "response":{"status":"completed", "output":[item]}})
+                }
             };
-            stream.accept(snapshot.to_string().as_str(), &mut |_| {}).unwrap();
+            stream
+                .accept(snapshot.to_string().as_str(), &mut |_| {})
+                .unwrap();
             if completion != "response" {
-                stream.accept(snapshot.to_string().as_str(), &mut |_| {}).unwrap();
-                stream.accept(
-                    r#"{"type":"response.completed","response":{"status":"completed"}}"#,
-                    &mut |_| {},
-                ).unwrap();
+                stream
+                    .accept(snapshot.to_string().as_str(), &mut |_| {})
+                    .unwrap();
+                stream
+                    .accept(
+                        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+                        &mut |_| {},
+                    )
+                    .unwrap();
             }
             let turn = stream.finish().unwrap();
             assert_eq!(turn.tool_calls.len(), 1, "{completion}");
-            assert_eq!(turn.tool_calls[0].input, json!({"file_path":"index.html", "content":"ok"}));
+            assert_eq!(
+                turn.tool_calls[0].input,
+                json!({"file_path":"index.html", "content":"ok"})
+            );
             assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
         }
     }
@@ -8173,7 +8225,9 @@ mod tests {
             json!({"type":"response.output_item.done", "output_index":0, "item":item}),
             json!({"type":"response.completed", "response":{"status":"completed", "output":[item]}}),
         ] {
-            stream.accept(frame.to_string().as_str(), &mut |_| {}).unwrap();
+            stream
+                .accept(frame.to_string().as_str(), &mut |_| {})
+                .unwrap();
         }
         let turn = stream.finish().unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -8187,7 +8241,9 @@ mod tests {
             let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
             let terminal = json!({"type":"response.completed", "response":{"status":"completed",
                 "output":[{"type":"function_call", "call_id":"write-page", "name":"Write", "arguments":arguments}]}});
-            stream.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
+            stream
+                .accept(terminal.to_string().as_str(), &mut |_| {})
+                .unwrap();
             assert!(stream.finish().is_err(), "{arguments:?}");
         }
         for (id, name) in [("other-id", "Write"), ("write-page", "Edit")] {
@@ -8198,7 +8254,11 @@ mod tests {
             ).unwrap();
             let terminal = json!({"type":"response.completed", "response":{"status":"completed",
                 "output":[{"type":"function_call", "call_id":id, "name":name, "arguments":"{}"}]}});
-            assert!(stream.accept(terminal.to_string().as_str(), &mut |_| {}).is_err());
+            assert!(
+                stream
+                    .accept(terminal.to_string().as_str(), &mut |_| {})
+                    .is_err()
+            );
         }
     }
 
@@ -8212,10 +8272,17 @@ mod tests {
             ).unwrap();
             let terminal = json!({"type":"response.incomplete", "response":{"status":"incomplete",
                 "incomplete_details":{"reason":reason}}});
-            stream.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
+            stream
+                .accept(terminal.to_string().as_str(), &mut |_| {})
+                .unwrap();
             let turn = stream.finish().unwrap();
             assert!(turn.tool_calls.is_empty(), "{reason}");
-            assert!(!turn.content.iter().any(|block| matches!(block, ContentBlock::ToolUse(_))));
+            assert!(
+                !turn
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolUse(_)))
+            );
             assert_ne!(turn.status, TurnStatus::Completed);
         }
     }
@@ -8247,7 +8314,11 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_))));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RichEvent::ToolUse(_)))
+        );
     }
 
     #[test]
@@ -8770,12 +8841,24 @@ mod tests {
         };
         let full = response(json!({"promptTokenCount":2,"toolUsePromptTokenCount":3,
             "candidatesTokenCount":4,"thoughtsTokenCount":51}));
-        assert_eq!(full, json!({"input_tokens":5,"output_tokens":55,"total_tokens":60,
-            "output_tokens_details":{"reasoning_tokens":51}}));
-        assert_eq!(response(json!({"thoughtsTokenCount":0})), json!({"output_tokens":0,
-            "output_tokens_details":{"reasoning_tokens":0}}));
-        assert_eq!(response(json!({"totalTokenCount":6})), json!({"total_tokens":6}));
-        assert_eq!(response(json!({"candidatesTokenCount":4})), json!({"output_tokens":4}));
+        assert_eq!(
+            full,
+            json!({"input_tokens":5,"output_tokens":55,"total_tokens":60,
+            "output_tokens_details":{"reasoning_tokens":51}})
+        );
+        assert_eq!(
+            response(json!({"thoughtsTokenCount":0})),
+            json!({"output_tokens":0,
+            "output_tokens_details":{"reasoning_tokens":0}})
+        );
+        assert_eq!(
+            response(json!({"totalTokenCount":6})),
+            json!({"total_tokens":6})
+        );
+        assert_eq!(
+            response(json!({"candidatesTokenCount":4})),
+            json!({"output_tokens":4})
+        );
     }
 
     #[test]

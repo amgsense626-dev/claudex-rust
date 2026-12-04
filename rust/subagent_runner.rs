@@ -1,4 +1,4 @@
-﻿//! Production [`SubagentRunner`] for the Agent tool: drives a real
+//! Production [`SubagentRunner`] for the Agent tool: drives a real
 //! model-call -> tool_use -> execute -> tool_result -> model-call loop.
 //!
 //! Legacy spec: `src/tools/AgentTool/runAgent.ts` (the loop) plus
@@ -1514,7 +1514,11 @@ impl SubagentRunnerImpl {
             let mut request_messages =
                 crate::tool_discovery::request_history(&messages, search_enabled);
             continuation.append_to_request(&mut request_messages);
-            final_answer.prepare(&mut request_messages, &mut options, total_tool_use_count > 0);
+            final_answer.prepare(
+                &mut request_messages,
+                &mut options,
+                total_tool_use_count > 0,
+            );
             // `query.ts:381-392` for the child: apply the per-message budget to
             // the REQUEST copy. Never to `messages` (and therefore never to the
             // transcript), because legacy keeps the original bytes on disk and
