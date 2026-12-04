@@ -1,7 +1,6 @@
 use std::{
-    collections::VecDeque,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use ratatui::text::Line;
@@ -10,15 +9,14 @@ use serde_json::Value;
 use super::{band_width, theme::Theme, truncate_to_width};
 use crate::api::{EffortReport, ProviderKind};
 
-const RATE_WINDOW: Duration = Duration::from_secs(10);
-
 #[derive(Debug, Default)]
 struct Usage {
     used: Option<u64>,
     input: Option<u64>,
     output: Option<u64>,
-    observed_input: bool,
-    arrivals: VecDeque<(Instant, u64)>,
+    request_started: Option<Instant>,
+    observed_output: bool,
+    final_rate: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -56,49 +54,54 @@ impl RequestUsage {
         });
     }
 
-    pub(super) fn begin_request(&self) {
+    pub(super) fn begin_request(&self, now: Instant) {
         let mut usage = self.0.lock().unwrap_or_else(|p| p.into_inner());
         usage.input = None;
         usage.output = None;
+        usage.request_started = Some(now);
+        usage.observed_output = false;
+        usage.final_rate = None;
     }
 
-    pub(super) fn observe(&self, report: &Value, wire: ProviderKind, now: Instant) {
+    pub(super) fn observe(&self, report: &Value, wire: ProviderKind, _now: Instant) {
         let (input, output) = counts(report, wire);
         let mut usage = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(input) = input {
-            let previous = usage.input.unwrap_or(0);
-            let delta = input.saturating_sub(previous);
-            usage.input = Some(previous.max(input));
-            usage.observed_input = true;
-            if delta > 0 {
-                usage.arrivals.push_back((now, delta));
-            }
+            usage.input = Some(usage.input.unwrap_or(0).max(input));
         }
-        usage.output = output.or(usage.output);
+        if let Some(output) = output {
+            usage.output = Some(usage.output.unwrap_or(0).max(output));
+            usage.observed_output = true;
+        }
         if let Some(input) = usage.input {
             usage.used = Some(input.saturating_add(usage.output.unwrap_or(0)));
         }
     }
 
     fn snapshot(&self, now: Instant) -> (Option<u64>, Option<f64>) {
-        let mut usage = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        while usage
-            .arrivals
-            .front()
-            .is_some_and(|(time, _)| now.saturating_duration_since(*time) >= RATE_WINDOW)
-        {
-            usage.arrivals.pop_front();
+        let usage = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let rate = if let Some(rate) = usage.final_rate {
+            Some(rate)
+        } else if usage.observed_output {
+            match (usage.request_started, usage.output) {
+                (Some(started), Some(output)) => {
+                    let elapsed = now.saturating_duration_since(started);
+                    (elapsed.as_secs_f64() >= 0.1).then_some(output as f64 / elapsed.as_secs_f64())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        (usage.used, rate)
+    }
+
+    pub(super) fn finish(&self, now: Instant) {
+        let (_, rate) = self.snapshot(now);
+        if let Some(rate) = rate {
+            let mut usage = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            usage.final_rate = Some(rate);
         }
-        let total = usage
-            .arrivals
-            .iter()
-            .fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
-        (
-            usage.used,
-            usage
-                .observed_input
-                .then_some(total as f64 / RATE_WINDOW.as_secs_f64()),
-        )
     }
 }
 
@@ -108,31 +111,65 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn ten_second_input_rate_deduplicates_updates_and_expires_during_idle() {
+    fn output_rate_uses_generation_time_not_prompt_size() {
         let usage = RequestUsage::default();
         let wire = ProviderKind::Anthropic;
         let start = Instant::now();
         assert_eq!(usage.snapshot(start), (None, None));
         usage.restore(Some(&json!({"input_tokens":30,"output_tokens":6})), wire);
         assert_eq!(usage.snapshot(start), (Some(36), None));
-        usage.begin_request();
+        usage.begin_request(start);
         usage.observe(
-            &json!({"input_tokens":7,"cache_read_input_tokens":30}),
+            &json!({
+                "input_tokens":1_000_000,
+                "cache_read_input_tokens":30,
+                "output_tokens":20
+            }),
             wire,
             start,
         );
-        let second = start + Duration::from_secs(1);
+        let first_second = start + std::time::Duration::from_secs(1);
         usage.observe(
-            &json!({"input_tokens":7,"cache_read_input_tokens":30,"output_tokens":6}),
+            &json!({
+                "input_tokens":1_000_000,
+                "cache_read_input_tokens":30,
+                "output_tokens":20
+            }),
+            wire,
+            first_second,
+        );
+        assert_eq!(usage.snapshot(first_second), (Some(1_000_050), Some(20.0)));
+
+        let second = start + std::time::Duration::from_secs(2);
+        usage.observe(
+            &json!({
+                "input_tokens":1_000_000,
+                "cache_read_input_tokens":30,
+                "output_tokens":40
+            }),
             wire,
             second,
         );
-        assert_eq!(usage.snapshot(second), (Some(43), Some(3.7)));
-        usage.begin_request();
-        usage.observe(&json!({"prompt_tokens":30,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":10}}), ProviderKind::OpenAiChat, second);
-        assert_eq!(usage.snapshot(second), (Some(33), Some(6.7)));
-        assert_eq!(usage.snapshot(start + RATE_WINDOW), (Some(33), Some(3.0)));
-        assert_eq!(usage.snapshot(second + RATE_WINDOW), (Some(33), Some(0.0)));
+        assert_eq!(usage.snapshot(second), (Some(1_000_070), Some(20.0)));
+
+        usage.begin_request(second);
+        usage.observe(
+            &json!({
+                "prompt_tokens":30,
+                "completion_tokens":12,
+                "prompt_tokens_details":{"cached_tokens":10}
+            }),
+            ProviderKind::OpenAiChat,
+            second,
+        );
+        assert_eq!(usage.snapshot(second), (Some(42), None));
+        let third = second + std::time::Duration::from_secs(3);
+        assert_eq!(usage.snapshot(third), (Some(42), Some(4.0)));
+        usage.finish(third);
+        assert_eq!(
+            usage.snapshot(second + std::time::Duration::from_secs(13)),
+            (Some(42), Some(4.0))
+        );
     }
 
     #[test]
@@ -141,9 +178,11 @@ mod tests {
         let theme = Theme::from_name("dark");
         let footer = RequestFooter::new("部署[128k]", ProviderKind::OpenAiResponses);
         let effort = EffortReport::Requested("max".into());
+        footer.usage.begin_request(now);
         footer.observe(&json!({"input_tokens":7,"output_tokens":6}), now);
+        let observed = now + std::time::Duration::from_secs(2);
         for (width, budget) in [(125, 1), (48, 3), (30, 4)] {
-            let rows = footer.rows(&effort, now, width, budget, &theme);
+            let rows = footer.rows(&effort, observed, width, budget, &theme);
             let text = rows
                 .iter()
                 .map(ToString::to_string)
@@ -153,7 +192,7 @@ mod tests {
             for expected in [
                 "Model 部署[128k]",
                 "Context 13/128000",
-                "Input (10s) 0.7 tok/s",
+                "Output avg 3.0 tok/s",
                 "Effort max requested",
             ] {
                 assert!(
@@ -203,7 +242,7 @@ impl RequestFooter {
         if self.model != model || self.wire != wire {
             let mut next = Self::new(model, wire);
             next.usage = self.usage.clone();
-            next.usage.begin_request();
+            next.usage.begin_request(Instant::now());
             next.usage.restore(None, wire);
             *self = next;
         }
@@ -241,7 +280,7 @@ impl RequestFooter {
         let fields = [
             format!("Model {model}"),
             format!("Context {used}/{}", self.capacity),
-            format!("Input (10s) {rate} tok/s"),
+            format!("Output avg {rate} tok/s"),
             format!("Effort {label}"),
         ];
         let mut rows = Vec::<String>::new();
@@ -269,7 +308,7 @@ impl RequestFooter {
                 rows = vec![
                     truncate_to_width(&format!("{model} · {compact}"), room),
                     truncate_to_width(
-                        &format!("{used}/{} · {rate} tok/s (10s)", self.capacity),
+                        &format!("{used}/{} · {rate} tok/s avg", self.capacity),
                         room,
                     ),
                 ];

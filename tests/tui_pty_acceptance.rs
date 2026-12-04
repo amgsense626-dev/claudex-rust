@@ -302,6 +302,23 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
                         | "USER_TYPE"
                         | "CLAUDE_CODE_USE_BEDROCK"
                         | "CLAUDE_CODE_USE_VERTEX"
+                        // Token/effort knobs are inherited from the host
+                        // shell that runs the suite (a developer's Claude
+                        // Code session sets these). Letting them through
+                        // silently changes `max_tokens`, the thinking budget
+                        // and the requested effort, so a fixture that pins
+                        // "8192" or "2048" sees the host's values instead.
+                        // A fixture that wants one supplies it in `extra`.
+                        | "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
+                        | "CLAUDE_CODE_MAX_CONTEXT_TOKENS"
+                        | "MAX_THINKING_TOKENS"
+                        | "CLAUDE_CODE_EFFORT_LEVEL"
+                        | "CLAUDE_EFFORT"
+                        | "CLAUDE_CODE_DISABLE_THINKING"
+                        | "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING"
+                        | "CLAUDE_CODE_EXTRA_BODY"
+                        | "CLAUDE_CODE_MODEL_CATALOG"
+                        | "CLAUDE_CODE_SUBAGENT_MODEL"
                 )
         })
         .collect();
@@ -444,11 +461,27 @@ fn version_arrives_through_the_console() {
         "`--version` must print through the console; captured 0 bytes"
     );
     let text = screen_text(&bytes);
+    let version = package_version();
     assert!(
-        text.contains("0.1.0-legacy"),
-        "the version line must arrive; captured={}",
+        text.contains(&version) && text.contains("(Claudex Legacy)"),
+        "the version line must arrive (expected {version}); captured={}",
         sample(&bytes)
     );
+}
+
+/// `package.json`'s `legacyVersion ?? version` — the same value
+/// `bootstrap::legacy_version` embeds. Reading it here (rather than pinning a
+/// literal) keeps the fixture honest across a version bump.
+fn package_version() -> String {
+    let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/package.json"))
+        .expect("package.json must be readable");
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).expect("package.json must parse");
+    value["legacyVersion"]
+        .as_str()
+        .or_else(|| value["version"].as_str())
+        .expect("package.json needs legacyVersion or version")
+        .to_owned()
 }
 
 /// `claudex --help` through the pseudo-console: exit code AND bytes.

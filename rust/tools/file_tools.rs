@@ -1874,7 +1874,15 @@ pub(crate) fn execute_capturing_blocks(
             // a single `positive_usize` for both silently made legal `offset:0`
             // an error.
             let offset = Workspace::non_negative_usize(input, "offset")?;
-            let limit = Workspace::positive_usize(input, "limit")?;
+            // `limit` must stay positive, but legacy's `semanticNumber` coerces
+            // a numeric string the same way it does for `offset`. Reading it
+            // with the number-only `positive_usize` rejected a perfectly valid
+            // `limit: "200"` that the model can emit. Parse as a
+            // non-negative integer, then require it to be positive.
+            let limit = Workspace::non_negative_usize(input, "limit")?;
+            if limit == Some(0) {
+                bail!("limit must be a positive integer");
+            }
             // `validateInput` parses and bounds `pages` on every Read, before
             // the extension is considered (`FileReadTool.ts:418-440`).
             let pages = Workspace::optional_str(input, "pages")?
@@ -2022,20 +2030,36 @@ pub(crate) fn execute_capturing_blocks(
             // gates the WHOLE FILE and throws `FileTooLargeError`; the model
             // sees that sentence, not the generic `read_utf8` ceiling. A caller
             // that supplies a `limit` passes `undefined` for `maxBytes`
-            // (`FileReadTool.ts:1022-1027`), so the explicit-range read keeps
-            // the old ceiling path below.
-            if limit.is_none()
-                && let Ok(metadata) = fs::metadata(&path)
-                && metadata.is_file()
-                && metadata.len() > FILE_LIMIT_BYTES
-            {
-                let error = crate::attachments::FileTooLargeError {
-                    size_in_bytes: metadata.len() as f64,
-                    max_size_bytes: FILE_LIMIT_BYTES as f64,
-                };
-                bail!("{error}");
-            }
-            let content = Workspace::read_utf8(&path, FILE_LIMIT_BYTES, "Read")?;
+            // (`FileReadTool.ts:1022-1027`), so the explicit-range read must
+            // NOT be gated on the whole-file byte cap.
+            //
+            // The previous implementation checked the cap only when `limit`
+            // was absent, then unconditionally called
+            // `Workspace::read_utf8(&path, FILE_LIMIT_BYTES, ..)`, whose own
+            // `metadata.len() > limit_bytes` guard re-applied the same ceiling.
+            // A 1.1 MiB file read with `offset`+`limit` therefore failed with
+            // "Read requires a file of at most 1 MiB" — the very sentence whose
+            // remedy (supply offset/limit) could not work. Ranged reads now
+            // bypass the ceiling; the unlimited read keeps the explicit
+            // `FileTooLargeError`.
+            let oversized = fs::metadata(&path)
+                .ok()
+                .filter(|metadata| metadata.is_file() && metadata.len() > FILE_LIMIT_BYTES);
+            let content = match (limit, oversized) {
+                (None, Some(metadata)) => {
+                    let error = crate::attachments::FileTooLargeError {
+                        size_in_bytes: metadata.len() as f64,
+                        max_size_bytes: FILE_LIMIT_BYTES as f64,
+                    };
+                    bail!("{error}");
+                }
+                // A ranged read of an oversized file: lift the ceiling so the
+                // caller's window is served. The window itself is bounded by
+                // `limit` (`read_lines` slices the decoded text), so this can
+                // not stream an unbounded file into the transcript.
+                (Some(_), Some(_)) => Workspace::read_utf8(&path, u64::MAX, "Read")?,
+                _ => Workspace::read_utf8(&path, FILE_LIMIT_BYTES, "Read")?,
+            };
             let mut output = read_lines(&content, offset, limit);
             validate_content_tokens(&output, &extension)?;
             if cancelled() {
@@ -2110,13 +2134,24 @@ pub(crate) fn execute_capturing_blocks(
                     // Write tool's own staleness sentence.
                     Some(raw) => {
                         require_fresh_read(workspace, &path, Some(raw), "Write")?;
+                        // Re-apply the file's existing line-ending convention.
+                        // `Write` used to store the model's `content` verbatim,
+                        // so writing LF text to a CRLF file converted the whole
+                        // file to LF — an unrequested whitespace churn across
+                        // every line. `Edit` already re-applies `existing.endings`
+                        // (`:1747`), and `fs_operations::write_text_content`
+                        // documents re-expansion as the write path's job. A file
+                        // that was CRLF stays CRLF; the result is what a human
+                        // editor's save would produce.
+                        let endings = detect_line_endings(raw);
+                        let content = apply_line_endings(&content, endings);
                         (
                             content,
                             format!("The file {file_path} has been updated successfully."),
                         )
                     }
-                    // A full replacement: legacy writes `content` verbatim and
-                    // never rewrites its line endings (`FileWriteTool.ts:300-305`).
+                    // A brand-new file has no convention to preserve, so the
+                    // model's `content` is written as given.
                     None => (
                         content,
                         format!("File created successfully at: {file_path}"),
@@ -2393,6 +2428,59 @@ mod tests {
             error.to_string(),
             "File content (1MB) exceeds maximum allowed size (1MB). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file."
         );
+    }
+
+    #[test]
+    fn a_ranged_read_serves_a_file_over_the_whole_file_cap() {
+        // The whole-file sentence tells the model to "Use offset and limit
+        // parameters". That remedy must actually work: a >1 MiB file read with
+        // `offset`+`limit` used to fail with the very same `read_utf8` ceiling,
+        // because the ranged branch still called `read_utf8(FILE_LIMIT_BYTES)`.
+        let root = tempfile::tempdir().unwrap();
+        // Six bytes per line (`000000\n`) pads the file past 1 MiB while
+        // keeping the line index equal to the line number.
+        let mut body = String::new();
+        for line in 0..(FILE_LIMIT_BYTES as usize / 6 + 10) {
+            body.push_str(&format!("{line:06}\n"));
+        }
+        assert!(body.len() as u64 > FILE_LIMIT_BYTES);
+        fs::write(root.path().join("huge.log"), &body).unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        let output = execute(
+            &mut workspace,
+            "Read",
+            &json!({"file_path":"huge.log","offset":3,"limit":2}),
+        )
+        .expect("a ranged read of an oversized file must succeed");
+        // A trailing file-read-mitigation reminder may follow; only the
+        // served window is this test's concern.
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines[0], "3\t000002", "{output}");
+        assert_eq!(lines[1], "4\t000003", "{output}");
+        assert!(!output.contains("000001\n"), "the window starts at line 3");
+    }
+
+    #[test]
+    fn a_numeric_string_limit_is_coerced_like_offset() {
+        // legacy's `semanticNumber` coerces a numeric string for both fields;
+        // `positive_usize` (number-only) rejected `limit: "2"`.
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        let output = execute(
+            &mut workspace,
+            "Read",
+            &json!({"file_path":"a.txt","limit":"2"}),
+        )
+        .expect("a numeric-string limit parses");
+        assert!(output.starts_with("1\tone\n2\ttwo"), "{output}");
+        let zero = execute(
+            &mut workspace,
+            "Read",
+            &json!({"file_path":"a.txt","limit":"0"}),
+        )
+        .expect_err("limit 0 stays invalid");
+        assert_eq!(zero.to_string(), "limit must be a positive integer");
     }
 
     #[test]

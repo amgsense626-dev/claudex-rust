@@ -1119,9 +1119,20 @@ impl<'a> SettingsResolver<'a> {
                 &resolved,
                 &catalog,
             );
+            // An interactive session must reach the TUI even when no model is
+            // configured for the selected compatible provider: the user fixes
+            // it in-app with `/model` or `/provider`. Only a non-interactive
+            // (print/headless) run treats a missing model as fatal.
             resolved.model =
                 crate::model_tiers::AgentModelRoutes::from_settings(&snapshot, &resolved)
-                    .without_parent(None, None, &resolved)?;
+                    .without_parent(None, None, &resolved)
+                    .or_else(|error| {
+                        if allow_missing_credentials {
+                            Ok(String::new())
+                        } else {
+                            Err(error)
+                        }
+                    })?;
         }
         Ok(resolved)
     }
@@ -3641,14 +3652,33 @@ impl SettingsPaths {
     }
 
     /// The user memory files to read, lowest precedence first.
+    ///
+    /// Upstream `~/.claude/CLAUDE.md` is the lowest-precedence source so a
+    /// migrating user's global instructions still reach the model; the legacy
+    /// fork home and the canonical `~/.claudex/CLAUDE.md` override it. Deduped
+    /// so a `CLAUDE_CONFIG_DIR` that *is* `~/.claude` does not read it twice.
     pub fn user_memory_files(&self) -> Vec<PathBuf> {
         let canonical = self.memory_path(MemoryType::User);
         let legacy = self.legacy_home.join("CLAUDE.md");
-        if legacy == canonical {
-            vec![canonical]
-        } else {
-            vec![legacy, canonical]
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Some(upstream) = self.upstream_user_home() {
+            files.push(upstream.join("CLAUDE.md"));
         }
+        files.push(legacy);
+        files.push(canonical);
+        // Preserve order while dropping duplicates, so a `CLAUDE_CONFIG_DIR`
+        // that *is* `~/.claude` does not read the same file twice.
+        let mut seen = std::collections::HashSet::new();
+        files
+            .into_iter()
+            .filter(|path| seen.insert(path.clone()))
+            .collect()
+    }
+
+    /// `~/.claude/rules`, read-only, lowest precedence (see
+    /// [`Self::upstream_user_home`]).
+    pub fn upstream_user_rules_dir(&self) -> Option<PathBuf> {
+        self.upstream_user_home().map(|home| home.join("rules"))
     }
 
     /// `getManagedClaudeRulesDir`
@@ -3659,6 +3689,15 @@ impl SettingsPaths {
     /// `getUserClaudeRulesDir`
     pub fn user_claude_rules_dir(&self) -> PathBuf {
         self.claudex_home.join("rules")
+    }
+
+    /// Upstream Claude Code's global user home (`~/.claude`). A user who
+    /// migrates from `claude` keeps their global `CLAUDE.md` and `rules/` here;
+    /// `claudex` reads (never writes) them so their instructions are not
+    /// silently dropped. Derived from `home_dir()` rather than the legacy home,
+    /// which is `~/.doge` by default and must not shadow it.
+    pub fn upstream_user_home(&self) -> Option<PathBuf> {
+        home_dir().map(|home| normalize_path_nfc(&home.join(".claude")))
     }
 
     /// `getConfigBackupDir` — backups stay inside the Rust home.

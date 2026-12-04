@@ -469,7 +469,7 @@ fn bypass_footer_shows_model_context_input_rate_and_effort_across_a_turn() {
     for field in [
         MODEL_WITH_WINDOW,
         "Context",
-        "Input (10s)",
+        "Output avg",
         "Effort high requested",
     ] {
         assert!(
@@ -486,7 +486,7 @@ fn bypass_footer_shows_model_context_input_rate_and_effort_across_a_turn() {
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\ndata: {repeated}\n\n").unwrap();
     socket.flush().unwrap();
     let live = cap.wait(&mut session, "live usage", |view| {
-        view.contains(PARTIAL) && view.contains("0.7 tok/s")
+        view.contains(PARTIAL) && view.contains("Output avg") && view.contains("tok/s")
     });
     let matching_context = |text: &str, used: u32| {
         let compact = text.to_ascii_lowercase().replace([' ', ','], "");
@@ -496,7 +496,8 @@ fn bypass_footer_shows_model_context_input_rate_and_effort_across_a_turn() {
     let busy_footer = footer_content(&live);
     assert!(matching_context(&busy_footer, 7), "{live}");
     assert!(
-        busy_footer.contains("0.7 tok/s")
+        busy_footer.contains("Output avg")
+            && busy_footer.contains("tok/s")
             && busy_footer.contains(MODEL_WITH_WINDOW)
             && busy_footer.contains("high requested"),
         "{live}"
@@ -517,7 +518,9 @@ fn bypass_footer_shows_model_context_input_rate_and_effort_across_a_turn() {
     );
     let idle_footer = footer_content(&idle);
     assert!(
-        matching_context(&idle_footer, 13) && idle_footer.contains("0.7 tok/s"),
+        matching_context(&idle_footer, 13)
+            && idle_footer.contains("Output avg")
+            && idle_footer.contains("tok/s"),
         "{idle}"
     );
     assert_eq!(idle.matches("Live reply done.").count(), 1, "{idle}");

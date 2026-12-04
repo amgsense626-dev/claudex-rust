@@ -1971,13 +1971,23 @@ impl SubagentRunnerImpl {
                     }
                 } else {
                     let tool_timeout = effective_tool_timeout(monitor);
-                    let timeout = ToolTimeout::new(tool_timeout, Arc::clone(&cancellation.flag));
+                    // The timeout monitor flips a PRIVATE flag on expiry; it does
+                    // NOT flip the run's shared cancellation flag. It used to,
+                    // and then chose to return `Err(timed_out_run())` anyway, so
+                    // one slow tool destroyed an entire subagent run and every
+                    // finding it had already gathered. Legacy instead feeds the
+                    // timeout back to the model as a tool_result and lets the
+                    // turn continue. The guard still needs a flag to interrupt
+                    // the blocking executor, so it polls its own.
+                    let tool_abort = Arc::new(AtomicBool::new(false));
+                    let timeout = ToolTimeout::new(tool_timeout, Arc::clone(&tool_abort));
                     let mut result = dispatch_one(&actual, decision, |call| {
                         child_mcp
                             .execute(call, &cancellation.flag)
                             .unwrap_or_else(|| {
                                 host.execute_with_cancel(call, &|| {
                                     cancellation.flag.load(Ordering::Acquire)
+                                        || tool_abort.load(Ordering::Acquire)
                                         || cancel.check().is_err()
                                 })
                             })
@@ -1995,16 +2005,12 @@ impl SubagentRunnerImpl {
                         !result.is_error,
                         result.is_error.then(|| result.content.clone()),
                     )?;
-                    // Capture this tool's timeout state before dropping the guard.
-                    // If we used the shared flag directly, a previous tool's timeout
-                    // could falsely abort this tool (audit entry 3).
-                    let this_tool_timed_out = timeout.expired();
+                    // Recoverable timeout: the failure result above is already
+                    // in `results` and is fed back to the model, which can pick
+                    // a faster path. Only a real cancellation ends the run.
                     drop(timeout);
-                    if this_tool_timed_out && !cancelled() {
-                        return Err(timed_out_run().context(format!(
-                            "tool execution timed out after {:?}",
-                            tool_timeout
-                        )));
+                    if cancelled() {
+                        return Err(cancelled_run());
                     }
                     // `PostToolUse` / `PostToolUseFailure` (`toolExecution.ts`):
                     // the same event pair the parent's executor fires for its own

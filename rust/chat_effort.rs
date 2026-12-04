@@ -552,7 +552,12 @@ pub(super) fn operator_controls(
         ],
         ProviderKind::OpenAiResponses => &["reasoning"],
         ProviderKind::Gemini => &["generationConfig"],
-        _ => &["thinking"],
+        // Anthropic/Bedrock/Vertex spell the requested level as
+        // `output_config.effort`. An operator body that sets it overrides the
+        // effort the flip/footer would otherwise show, so it counts as a
+        // custom body control too — otherwise `/effort status` reported a
+        // budget that the extra body's effort had already replaced.
+        _ => &["thinking", "output_config"],
     };
     fields.contains_key("model") || keys.iter().any(|k| fields.contains_key(*k))
 }

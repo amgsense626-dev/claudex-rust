@@ -19400,11 +19400,15 @@ impl BandKind {
     }
 }
 
-/// Rows of assistant text the band may hold at once, when the terminal has
-/// them.
+/// Rows the live band may occupy at once, when the terminal has them.
 ///
-/// The live block uses at most this many rows and always leaves a row for handoff.
-pub(crate) const STREAM_BAND_ROWS: usize = 6;
+/// The live block uses at most this many rows and always leaves a row for
+/// handoff. It was six, which on an ordinary 24-row terminal left the streamed
+/// answer exactly one row after the busy status and the two-row telemetry
+/// footer claimed theirs — the reply ticked over line by line instead of
+/// reading as several lines. Twelve gives a tall terminal a readable answer
+/// while a short one still clamps to `height - 1`.
+pub(crate) const STREAM_BAND_ROWS: usize = 12;
 
 /// Rows the band holds back for the busy footer while a [`TurnFrame`] is live.
 ///
@@ -19986,18 +19990,23 @@ impl LiveBand {
         match event {
             TurnEvent::ProviderRequestStarted => {
                 self.finish_thinking(out)?;
+                let now = Instant::now();
                 if let Some(chrome) = self.turn_chrome.as_mut() {
-                    chrome.next_request();
+                    chrome.next_request(now);
                 }
                 self.review = None;
                 self.text.clear();
                 self.wrapped_rows.take();
                 self.kind = BandKind::Assistant;
-                self.refresh_footer(Instant::now());
+                self.refresh_footer(now);
                 self.repaint(out)
             }
             TurnEvent::TurnFinished => {
                 self.finish_thinking(out)?;
+                let now = Instant::now();
+                if let Some(chrome) = self.turn_chrome.as_ref() {
+                    chrome.footer.usage.finish(now);
+                }
                 self.review = None;
                 self.draft_multiline = false;
                 self.text.clear();

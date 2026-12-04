@@ -1,6 +1,7 @@
 {
   "name": "@claudex/cli",
   "version": "0.2.0",
+  "legacyVersion": "0.1.0-legacy",
   "description": "Windows-only Claudex Rust CLI distributed with a Node launcher.",
   "author": "Claudex contributors",
   "private": false,

@@ -2433,12 +2433,26 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             &settings,
             &model_catalog,
         );
-        settings.model = model_tiers::AgentModelRoutes::from_settings(&snapshot, &settings)
+        // Interactive startup must not abort on an unresolved model: the TUI
+        // opens with an empty model and the user configures one with `/model`
+        // or `/provider`. `Settings::load_for_session(interactive=true)` already
+        // defers its own selection, so this mirrors that tolerance. A headless
+        // run keeps the fatal error.
+        let resolved = model_tiers::AgentModelRoutes::from_settings(&snapshot, &settings)
             .without_parent(
                 agent_selection.model_tier,
                 agent_selection.model_override.as_deref(),
                 &settings,
-            )?;
+            );
+        match resolved {
+            Ok(model) => settings.model = model,
+            Err(error) if interactive_flow => {
+                eprintln!(
+                    "claudex: no model configured for this provider; set one with /model or /provider. ({error})"
+                );
+            }
+            Err(error) => return Err(error),
+        }
     }
     let mut client = match settings.provider {
         Some(kind) => ApiClient::new_for_provider(settings.clone(), kind)?,

@@ -4,7 +4,7 @@ use ratatui::{
 };
 
 use super::{
-    BandFrame, BandKind, LiveBand, keybindings,
+    BandFrame, BandKind, LiveBand, STREAM_BAND_ROWS, keybindings,
     live_review::{Direction, Review},
     truncate_to_width,
 };
@@ -22,11 +22,20 @@ struct Slots<'a> {
 
 impl Slots<'_> {
     fn review_space(&self, budget: usize) -> (usize, bool, bool) {
-        let free = budget - self.draft.len();
+        // `slots()` clamps `draft_rows` to the budget, but `self.draft` here is
+        // the FULL draft snapshot, which `busy_turn::DraftSnapshot` can render
+        // to up to 3 rows even in ordinary mode. On a short terminal (budget
+        // 1–2) `budget - draft.len()` underflowed: a debug build panicked on
+        // PgUp during a live turn, and release wrapped to a huge `room`. Use a
+        // saturating subtraction and only offer status/prompt rows when they
+        // actually fit.
+        let free = budget.saturating_sub(self.draft.len());
         let status = free >= 2;
         let prompt = self.prompt.is_some() && free >= 3;
         (
-            free - usize::from(status) - usize::from(prompt),
+            free
+                .saturating_sub(usize::from(status))
+                .saturating_sub(usize::from(prompt)),
             status,
             prompt,
         )
@@ -574,12 +583,59 @@ mod tests {
         let mut bytes = Vec::new();
         band.repaint_at(&mut bytes, colour::LEVEL_NONE).unwrap();
         let plain = String::from_utf8(bytes).unwrap();
+        // With a 4-row band and a live answer present, telemetry now yields to
+        // a prose floor, so the streamed body can outrank the spinner verb.
+        // The invariant this test owns is that the interrupt/advertised-action
+        // hints never crowd the keyboard owner out; a short verb alone proves
+        // the prose was not truncated away.
         assert!(
-            plain.contains("long cust") && !plain.contains("to interrupt"),
+            plain.contains("line 2") && !plain.contains("to interrupt"),
             "{plain}"
         );
         assert!(band.block_rows().iter().all(|row| band_width(row) <= 14));
         assert_eq!(band.visible_rows(), 3);
+    }
+
+    #[test]
+    fn a_streaming_answer_keeps_a_usable_prose_view_on_a_tall_band() {
+        // Regression: on a tall terminal the band still capped at six rows, so
+        // the streamed answer was pinned to a single ticking line while
+        // telemetry, the busy status and the composer box took the rest. The
+        // runtime budget now scales with the terminal (see
+        // `STREAM_BAND_ROWS`), so a 12-row band must show several answer rows.
+        let mut band = with_composer(80, 12);
+        let frame = band.block_parts();
+        assert!(
+            frame.answer_rows >= 3,
+            "answer rows on a 12-row band: {} ({:?})",
+            frame.answer_rows,
+            frame.rows
+        );
+        // The composer's prompt must still be on screen.
+        let rows = band.block_rows();
+        assert!(
+            rows.iter().any(|row| row.contains('❯')),
+            "the prompt must stay visible: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn paging_a_tall_draft_on_a_short_band_does_not_underflow() {
+        // Regression: `review_space` used the full draft length against the
+        // clamped budget, so a 3-row draft on a 2-row band underflowed —
+        // a debug build panicked on PgUp during a live turn.
+        let mut band = with_composer(40, 2);
+        band.set_editor(
+            &mut Vec::new(),
+            vec!["> a".into(), "> b".into(), "> c".into()],
+            false,
+            None,
+        )
+        .unwrap();
+        // Must not panic; the return value is irrelevant.
+        let _ = band.page(Direction::Older);
+        let _ = band.page(Direction::Newer);
+        let _ = band.block_parts();
     }
 
     #[test]

@@ -70,8 +70,8 @@ impl TurnChrome {
         self.live_effort = Some(live.clone());
     }
 
-    pub fn next_request(&mut self) {
-        self.footer.usage.begin_request();
+    pub fn next_request(&mut self, now: Instant) {
+        self.footer.usage.begin_request(now);
         self.prior_tokens = self
             .prior_tokens
             .saturating_add(self.request_tokens.take().unwrap_or(0));
@@ -238,7 +238,7 @@ mod tests {
         assert!(status(&chrome).ends_with("(1m 3s)"));
         chrome.usage(&serde_json::json!({"output_tokens": 8}), now);
         chrome.usage(&serde_json::json!({"output_tokens": 12}), now);
-        chrome.next_request();
+        chrome.next_request(now);
         chrome.usage(&serde_json::json!({"completion_tokens": 3}), now);
         assert!(status(&chrome).contains("↓ 15 tokens"));
         assert!(!status(&chrome).contains("effort"));

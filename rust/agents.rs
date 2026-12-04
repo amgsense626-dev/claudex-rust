@@ -6136,6 +6136,18 @@ fn load_memory_files_inner(
                 policy,
                 &mut visited_rules,
             );
+            // Upstream `~/.claude/rules`, read-only and lowest precedence, so a
+            // migrating user's global rule files also reach the model.
+            if let Some(rules) = paths.upstream_user_rules_dir() {
+                push_rules_dir_with_policy(
+                    rules,
+                    MemoryType::User,
+                    &mut processed,
+                    &mut files,
+                    policy,
+                    &mut visited_rules,
+                );
+            }
         }
 
         // Walk ancestors from the shallowest to the deepest, so files closer to the
