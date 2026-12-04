@@ -4980,11 +4980,12 @@ impl SessionStore {
                         session.name.as_deref(),
                         session.metadata.tag.as_deref(),
                         session.metadata.cwd.as_deref(),
+                        session.metadata.git_branch.as_deref(),
                     ];
                     if !fields
                         .into_iter()
                         .flatten()
-                        .any(|field| field.to_ascii_lowercase().contains(&query))
+                        .any(|field| fuzzy_matches(field, &query))
                     {
                         continue;
                     }
@@ -6843,10 +6844,96 @@ fn index_entry_matches(entry: &SessionIndexEntry, query: &str) -> bool {
         entry.name.as_deref(),
         entry.tag.as_deref(),
         entry.cwd.as_deref(),
+        entry.git_branch.as_deref(),
     ]
     .into_iter()
     .flatten()
-    .any(|field| field.to_ascii_lowercase().contains(query))
+    .any(|field| fuzzy_matches(field, query))
+}
+
+/// Case-insensitive fuzzy matching shared by `search`'s index prefilter and
+/// its post-load confirmation pass.
+///
+/// A query matches when it appears as a substring of the field, or when the
+/// query's characters appear in order with gaps allowed ("slog" matches
+/// "session-log"). Substring matching runs first so exact hits stay cheap;
+/// the subsequence fallback tolerates skipped characters and abbreviations,
+/// which is what makes `claudex session search` useful when the user only
+/// remembers part of a session name.
+fn fuzzy_matches(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.to_ascii_lowercase();
+    let needle = needle.to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.contains(&needle) {
+        return true;
+    }
+    let mut remaining = haystack.chars();
+    needle
+        .chars()
+        .all(|needle_char| remaining.any(|haystack_char| haystack_char == needle_char))
+}
+
+/// Near-miss sessions for an unmatched `--resume <id>`, closest first.
+///
+/// `--resume` failing on a typo used to answer only "found no matching
+/// session", which left the user to guess the id. This compares the query
+/// against each session's id and title by edit distance and formats the
+/// closest candidates (title plus id) as "did you mean" hints. A candidate
+/// counts only when it is within a small, length-dependent threshold, so an
+/// unrelated query still gets the plain not-found message.
+pub fn suggest_sessions(summaries: &[SessionSummary], query: &str, limit: usize) -> Vec<String> {
+    let query = query.trim().to_ascii_lowercase();
+    if query.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let threshold = (query.chars().count() / 4).clamp(1, 3);
+    let mut scored: Vec<(usize, &SessionSummary)> = summaries
+        .iter()
+        .filter_map(|summary| {
+            let id_distance = levenshtein(&query, &summary.id.to_ascii_lowercase());
+            let distance = summary
+                .name
+                .as_deref()
+                .map(|name| levenshtein(&query, &name.to_ascii_lowercase()))
+                .map_or(id_distance, |name_distance| {
+                    name_distance.min(id_distance)
+                });
+            (distance <= threshold).then_some((distance, summary))
+        })
+        .collect();
+    scored.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| right.1.updated_at.cmp(&left.1.updated_at))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, summary)| match summary.name.as_deref() {
+            Some(name) => format!("{name} ({})", summary.id),
+            None => summary.id.clone(),
+        })
+        .collect()
+}
+
+/// Levenshtein edit distance over chars, case assumed already normalized.
+fn levenshtein(left: &str, right: &str) -> usize {
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0usize; right.len() + 1];
+    for (row, left_char) in left.chars().enumerate() {
+        current[0] = row + 1;
+        for (column, right_char) in right.iter().enumerate() {
+            let substitution = previous[column] + usize::from(left_char != *right_char);
+            current[column + 1] = substitution
+                .min(previous[column + 1] + 1)
+                .min(current[column] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
 }
 
 /// The `gitBranch` a legacy `LogOption` records for this session: the
@@ -8991,6 +9078,57 @@ mod tests {
         );
         assert_eq!(store.search("bugfix").unwrap()[0].id, "older-login");
         assert_eq!(store.search("C:/work").unwrap()[0].id, "older-login");
+    }
+
+    #[test]
+    fn search_falls_back_to_subsequence_and_matches_git_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("Session Log Cleanup".into()));
+        session.id = "fuzzy-target".into();
+        session.metadata.git_branch = Some("feature/parser".into());
+        store.save(&session).unwrap();
+
+        // Exact substring still wins.
+        assert_eq!(store.search("cleanup").unwrap()[0].id, "fuzzy-target");
+        // Skipped characters: "ssnlg" is a subsequence of "Session Log".
+        let ids = store
+            .search("ssnlg")
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["fuzzy-target"]);
+        // The recorded git branch is searchable too.
+        assert_eq!(store.search("feature/parser").unwrap()[0].id, "fuzzy-target");
+    }
+
+    #[test]
+    fn suggest_sessions_surfaces_near_misses_and_ignores_unrelated_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut login = store.create(Some("Fix Login".into()));
+        login.id = "older-login".into();
+        login.updated_at = 10;
+        store.save(&login).unwrap();
+        let mut docs = store.create(Some("Docs".into()));
+        docs.id = "newer-docs".into();
+        docs.updated_at = 20;
+        store.save(&docs).unwrap();
+
+        let summaries = store.list().unwrap();
+        // One character transposed in the id.
+        assert_eq!(
+            suggest_sessions(&summaries, "older-logn", 3),
+            ["Fix Login (older-login)"]
+        );
+        // Titles are compared too, case-insensitively.
+        assert_eq!(
+            suggest_sessions(&summaries, "fix logn", 3),
+            ["Fix Login (older-login)"]
+        );
+        assert!(suggest_sessions(&summaries, "zzzzzzzz", 3).is_empty());
+        assert!(suggest_sessions(&summaries, "  ", 3).is_empty());
     }
 
     #[test]

@@ -7056,7 +7056,9 @@ fn session_command(args: &GenericArgs) -> Result<()> {
                                 "id": session.id,
                                 "name": session.name,
                                 "tag": session.metadata.tag,
+                                "created_at": session.created_at,
                                 "updated_at": session.updated_at,
+                                "message_count": session.messages.len(),
                                 "working_directory": session.metadata.cwd,
                             })
                         })
@@ -7171,8 +7173,38 @@ fn session_list_command(args: &[String], store: &crate::session::SessionStore) -
         .skip(offset)
         .take(limit.unwrap_or(usize::MAX))
         .collect::<Vec<_>>();
-    println!("{}", crate::json::to_string_pretty_js(&sessions, 2)?);
+    let rows = session_summary_rows(sessions)?;
+    println!("{}", crate::json::to_string_pretty_js(&rows, 2)?);
     Ok(())
+}
+
+/// JSON rows for `session list`: every serialized [`crate::session::SessionSummary`]
+/// field the summary already carries (`created_at`/`updated_at` epoch
+/// milliseconds, `message_count`, …) plus human-readable `created_at_human` /
+/// `updated_at_human` strings beside them. The raw keys stay unchanged so
+/// existing consumers are not broken.
+fn session_summary_rows(
+    sessions: Vec<crate::session::SessionSummary>,
+) -> Result<Vec<serde_json::Value>> {
+    let mut rows = Vec::with_capacity(sessions.len());
+    for summary in sessions {
+        let mut value = serde_json::to_value(&summary)
+            .with_context(|| format!("could not serialize session {}", summary.id))?;
+        if let Some(object) = value.as_object_mut() {
+            // Session timestamps are epoch milliseconds (`session::timestamp`);
+            // `format_timestamp` takes epoch seconds.
+            object.insert(
+                "created_at_human".to_owned(),
+                serde_json::Value::String(format_timestamp(summary.created_at / 1_000)),
+            );
+            object.insert(
+                "updated_at_human".to_owned(),
+                serde_json::Value::String(format_timestamp(summary.updated_at / 1_000)),
+            );
+        }
+        rows.push(value);
+    }
+    Ok(rows)
 }
 
 fn session_messages_command(args: &[String], store: &crate::session::SessionStore) -> Result<()> {
@@ -26760,6 +26792,30 @@ mod tests {
         subscriber, write_config,
     };
     use super::*;
+
+    #[test]
+    fn session_summary_rows_keep_raw_fields_and_add_human_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("List Me".into()));
+        session.id = "list-me".into();
+        session.created_at = 1_700_000_000;
+        session.updated_at = 1_700_000_100;
+        store.save(&session).unwrap();
+
+        let rows = session_summary_rows(store.list().unwrap()).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == "list-me")
+            .expect("the saved session must be listed");
+        assert_eq!(row["name"], "List Me");
+        assert_eq!(row["created_at"], 1_700_000_000u64);
+        assert_eq!(row["updated_at"], 1_700_000_100u64);
+        assert!(row.get("message_count").is_some());
+        assert!(row.get("working_directory").is_some());
+        assert!(row["created_at_human"].is_string());
+        assert!(row["updated_at_human"].is_string());
+    }
 
     #[test]
     fn catalog_advisor_name_arm_matches_the_legacy_substring_rule() {

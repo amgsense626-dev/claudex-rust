@@ -260,15 +260,15 @@ mod tests {
         // A short row cannot fit `main ±3` after the path, but the branch
         // alone fits: the count is sacrificed, the branch survives.
         let badge = "feature/branch-xyz ±3";
-        let full = rows_with("1", "m", "alpha/beta", None, Some(badge), 60)[2];
+        let full = rows_with("1", "m", "alpha/beta", None, Some(badge), 60)[2].clone();
         assert!(full.contains("feature/branch-xyz ±3"), "{full}");
-        let squeezed = rows_with("1", "m", "alpha/beta", None, Some(badge), 24)[2];
+        let squeezed = rows_with("1", "m", "alpha/beta", None, Some(badge), 24)[2].clone();
         assert!(
             squeezed.contains("feature/branch-xyz") && !squeezed.contains("±3"),
             "{squeezed}"
         );
         // Truly narrow: nothing fits, the row keeps only the path.
-        let tiny = rows_with("1", "m", "alpha/beta", None, Some(badge), 12)[2];
+        let tiny = rows_with("1", "m", "alpha/beta", None, Some(badge), 12)[2].clone();
         assert!(!tiny.contains("feature"), "{tiny}");
     }
 
