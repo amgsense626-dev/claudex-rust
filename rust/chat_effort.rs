@@ -293,22 +293,38 @@ pub(super) fn standard_max_level(
     model: &str,
 ) -> Option<&'static str> {
     if host != Some("api.openai.com")
-        || !matches!(kind, ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses)
+        || !matches!(
+            kind,
+            ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
+        )
     {
         return None;
     }
     match model {
-        "gpt-5.2" | "gpt-5.2-2025-12-11"
-        | "gpt-5.4" | "gpt-5.4-2026-03-05"
-        | "gpt-5.4-mini" | "gpt-5.4-mini-2026-03-17"
-        | "gpt-5.4-nano" | "gpt-5.4-nano-2026-03-17"
-        | "gpt-5.5" | "gpt-5.5-2026-04-23" => Some("xhigh"),
-        "gpt-5.2-pro" | "gpt-5.2-pro-2025-12-11" | "gpt-5.2-codex"
-        | "gpt-5.3-codex" | "gpt-5.4-pro" | "gpt-5.4-pro-2026-03-05"
-        | "gpt-5.5-pro" | "gpt-5.5-pro-2026-04-23"
-            if kind == ProviderKind::OpenAiResponses => Some("xhigh"),
-        "gpt-5.6" | "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra"
-        | "gpt-6-astra" | "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra" => Some("max"),
+        "gpt-5.2"
+        | "gpt-5.2-2025-12-11"
+        | "gpt-5.4"
+        | "gpt-5.4-2026-03-05"
+        | "gpt-5.4-mini"
+        | "gpt-5.4-mini-2026-03-17"
+        | "gpt-5.4-nano"
+        | "gpt-5.4-nano-2026-03-17"
+        | "gpt-5.5"
+        | "gpt-5.5-2026-04-23" => Some("xhigh"),
+        "gpt-5.2-pro"
+        | "gpt-5.2-pro-2025-12-11"
+        | "gpt-5.2-codex"
+        | "gpt-5.3-codex"
+        | "gpt-5.4-pro"
+        | "gpt-5.4-pro-2026-03-05"
+        | "gpt-5.5-pro"
+        | "gpt-5.5-pro-2026-04-23"
+            if kind == ProviderKind::OpenAiResponses =>
+        {
+            Some("xhigh")
+        }
+        "gpt-5.6" | "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra" | "gpt-6-astra"
+        | "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra" => Some("max"),
         _ => None,
     }
 }
@@ -323,7 +339,9 @@ fn standard_level<'a>(
         return Ok(Some("none"));
     }
     match options.reasoning_effort.as_deref() {
-        Some("max") => Ok(Some(standard_max_level(kind, host, model).unwrap_or("high"))),
+        Some("max") => Ok(Some(
+            standard_max_level(kind, host, model).unwrap_or("high"),
+        )),
         Some(level) if level.parse::<i64>().is_ok() => Ok(Some("high")),
         Some(level @ ("low" | "medium" | "high")) => Ok(Some(level)),
         None => Ok(None),
@@ -360,14 +378,25 @@ pub(super) fn apply_standard(
             }
         }
         ProviderKind::OpenAiResponses => {
-            if let Some(level) = level.filter(|_| supports_effort) {
-                let mut reasoning = json!({"effort":level});
-                if level != "none" {
-                    reasoning["summary"] = json!("auto");
+            match level.filter(|_| supports_effort) {
+                // Disabled thinking emits NO `reasoning` object, exactly like
+                // legacy's converter:
+                // `enabled && effort !== 'none' ? {effort, summary} : undefined`
+                // (`convertAnthropicRequestToOpenAIResponses`, pinned by the
+                // `converterRows` assertions in `tests/effort_wire_oracle.ts`).
+                // `none` is not a universal member of `reasoning.effort`
+                // (o3/o4-mini/gpt-5 reject it) and the request is already
+                // "no reasoning" when the object is absent, so an explicit
+                // `{"effort":"none"}` was a needless 400 for those models.
+                Some("none") | None => {
+                    fields.remove("reasoning");
                 }
-                fields.insert("reasoning".into(), reasoning);
-            } else {
-                fields.remove("reasoning");
+                Some(level) => {
+                    fields.insert(
+                        "reasoning".into(),
+                        json!({"effort": level, "summary": "auto"}),
+                    );
+                }
             }
         }
         // Every other wire encoded its effort earlier (`thinking_parameters` /
@@ -417,7 +446,13 @@ pub(super) fn limit_generated_budget(
             // No valid budget fits below this cap. Degrade to adaptive/off
             // rather than failing the round: drop the budget-bearing field and
             // let the provider default apply (Chat keeps `enable_thinking`).
+            // The degradation is surfaced rather than silent so the operator
+            // can raise `max_tokens` instead of wondering where thinking went.
             None => {
+                eprintln!(
+                    "[claudex] thinking budget dropped: max_tokens cap ({}) is too low to hold a budget of at least {minimum} tokens; degrading to the provider default. Raise max_tokens to keep explicit thinking.",
+                    wire["max_tokens"].as_u64().unwrap_or(0)
+                );
                 let fields = wire
                     .as_object_mut()
                     .context("expected a provider request object")?;
@@ -469,7 +504,9 @@ pub(super) fn rebuild_request_budget(
     {
         *wire.pointer_mut(field).expect("budget pointer just read") = json!(budget);
     } else if kind == ProviderKind::Gemini
-        && let Some(config) = wire.get_mut("generationConfig").and_then(Value::as_object_mut)
+        && let Some(config) = wire
+            .get_mut("generationConfig")
+            .and_then(Value::as_object_mut)
     {
         config.remove("thinkingConfig");
     }
@@ -768,7 +805,12 @@ mod tests {
         let proxy = "https://openai.example/v1";
         for (format, base, model, expected) in [
             (ApiFormat::Openai, official, "gpt-5.4", "xhigh"),
-            (ApiFormat::Openai, official, "gpt-5.4-mini-2026-03-17", "xhigh"),
+            (
+                ApiFormat::Openai,
+                official,
+                "gpt-5.4-mini-2026-03-17",
+                "xhigh",
+            ),
             (ApiFormat::Openai, official, "gpt-5.4-2024-01-01", "high"),
             (ApiFormat::Openai, official, "gpt-5.4-pro", "high"),
             (ApiFormat::Openai, official, "gpt-5.1", "high"),
@@ -776,8 +818,18 @@ mod tests {
             (ApiFormat::Openai, proxy, "gpt-5.4", "high"),
             (ApiFormat::OpenaiResponses, proxy, "gpt-5.4", "high"),
             (ApiFormat::OpenaiResponses, official, "gpt-5.2", "xhigh"),
-            (ApiFormat::OpenaiResponses, official, "gpt-5.4-pro-2026-03-05", "xhigh"),
-            (ApiFormat::OpenaiResponses, official, "gpt-5.3-codex", "xhigh"),
+            (
+                ApiFormat::OpenaiResponses,
+                official,
+                "gpt-5.4-pro-2026-03-05",
+                "xhigh",
+            ),
+            (
+                ApiFormat::OpenaiResponses,
+                official,
+                "gpt-5.3-codex",
+                "xhigh",
+            ),
             (ApiFormat::Openai, official, "gpt-5.6-sol", "max"),
             (ApiFormat::OpenaiResponses, official, "gpt-5.6", "max"),
         ] {
@@ -834,8 +886,8 @@ mod tests {
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_EXTRA_BODY", r#"{"model":"gpt-5.1"}"#),
         ]);
-        let mut settings = local_client(ApiFormat::Openai, "https://api.openai.com/v1".into())
-            .settings_snapshot();
+        let mut settings =
+            local_client(ApiFormat::Openai, "https://api.openai.com/v1".into()).settings_snapshot();
         settings.model = "gpt-5.4".into();
         let client = ApiClient::new(settings).unwrap();
         let options = RichOptions {
@@ -854,6 +906,91 @@ mod tests {
         assert_eq!(wire["model"], "gpt-5.1");
         assert_eq!(wire["reasoning_effort"], "high");
         assert_eq!(client.effort_report(&options), EffortReport::CustomBody);
+    }
+
+    /// A numeric effort is a legal legacy `EffortValue` (`EffortLevel |
+    /// number`), not a token count. The Anthropic wire used to hard-fail with
+    /// "output_config.effort requires a named level" — an error every turn for
+    /// a level the CLI and settings both accept. It now degrades to `high`,
+    /// which is what legacy's own translation does for a numeric effort
+    /// (`mapEffortToResponsesReasoning`) and what both standard OpenAI wires
+    /// already send (`standard_level`). No Anthropic enum declares a number, so
+    /// the integer must never reach `output_config`.
+    #[test]
+    fn anthropic_numeric_effort_degrades_to_the_top_named_level() {
+        use super::super::tests::{built_request_body, local_client};
+        use crate::api::{ApiClient, RichMessage};
+        use crate::config::ApiFormat;
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ("MAX_THINKING_TOKENS", ""),
+        ]);
+        let messages = [RichMessage::user("numeric effort")];
+        let mut settings = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into())
+            .settings_snapshot();
+        settings.model = "claude-opus-4-6".into();
+        settings.max_tokens = Some(32_000);
+        let client = ApiClient::new(settings).unwrap();
+        for level in ["87", "-7", "0"] {
+            for (mode, budget) in [("adaptive", None), ("enabled", Some(2048))] {
+                let options = RichOptions {
+                    reasoning_effort: Some(level.into()),
+                    thinking_mode: Some(mode.into()),
+                    thinking_budget_tokens: budget,
+                    ..Default::default()
+                };
+                // `rich_request_body` is where the old hard error fired.
+                let body = client
+                    .rich_request_body(&messages, &options, false)
+                    .unwrap_or_else(|error| panic!("{level}/{mode}: {error:#}"));
+                let wire = built_request_body(
+                    client
+                        .request(&body, false, true, Some(&options), None)
+                        .unwrap(),
+                );
+                assert_eq!(
+                    wire.pointer("/output_config/effort")
+                        .and_then(Value::as_str),
+                    Some("high"),
+                    "{level}/{mode}: {wire}"
+                );
+                assert_eq!(
+                    client.effort_report(&options),
+                    EffortReport::Requested("high".into()),
+                    "{level}/{mode}: {wire}"
+                );
+            }
+        }
+
+        // A model with no effort capability still gets no level; the numeric
+        // value must not turn into an `output_config` it cannot accept.
+        let mut settings = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into())
+            .settings_snapshot();
+        settings.model = "claude-sonnet-4-5".into();
+        settings.max_tokens = Some(32_000);
+        let client = ApiClient::new(settings).unwrap();
+        let options = RichOptions {
+            reasoning_effort: Some("87".into()),
+            thinking_mode: Some("adaptive".into()),
+            ..Default::default()
+        };
+        let body = client
+            .rich_request_body(&messages, &options, false)
+            .expect("a numeric level must not fail the request");
+        let wire = built_request_body(
+            client
+                .request(&body, false, true, Some(&options), None)
+                .unwrap(),
+        );
+        assert!(
+            wire.get("output_config").is_none(),
+            "sonnet-4-5 declares no effort: {wire}"
+        );
+        assert_eq!(client.effort_report(&options), EffortReport::Unavailable);
     }
 
     /// The streaming request uses the same model-specific enum as blocking calls.
@@ -895,8 +1032,19 @@ mod tests {
                     wire.get(field).and_then(Value::as_str)
                 } else {
                     wire.pointer("/reasoning/effort").and_then(Value::as_str)
+                };
+                if format == ApiFormat::OpenaiResponses && level == "none" {
+                    // Disabled thinking omits the whole object on this wire
+                    // (legacy's converter), so there is no enum value to check.
+                    assert!(
+                        wire.get("reasoning").is_none(),
+                        "{format:?}/{level}: disabled thinking must omit `reasoning`: {wire}"
+                    );
+                    assert_eq!(wire["stream"], json!(true), "{format:?}: not a stream body");
+                    continue;
                 }
-                .unwrap_or_else(|| panic!("{format:?}/{level}: effort missing from {wire}"));
+                let sent = sent
+                    .unwrap_or_else(|| panic!("{format:?}/{level}: effort missing from {wire}"));
                 assert!(
                     allowed.contains(&sent),
                     "{format:?}/{level}: out-of-enum level {sent} on the wire: {wire}"
@@ -1171,11 +1319,10 @@ mod tests {
             ] {
                 let wire = wire_for(&client, &messages, &config);
                 if label == "none" && supported {
-                    assert_eq!(
-                        wire_level(ProviderKind::OpenAiResponses, &wire).as_deref(),
-                        Some("none"),
-                        "{wire}"
-                    );
+                    // Disabled thinking sends no `reasoning` object at all:
+                    // legacy's converter emits the object only when thinking is
+                    // enabled AND the effort is not `none`.
+                    assert!(wire.get("reasoning").is_none(), "{model}/{label}: {wire}");
                 } else {
                     assert!(
                         wire_level(ProviderKind::OpenAiResponses, &wire).is_none(),
@@ -1658,24 +1805,44 @@ mod tests {
     #[test]
     fn gateway_max_uses_only_an_advertised_alternative_for_the_exact_field() {
         let openai = |param: &str, message: &str| {
-            json!({"error":{"param":param,"code":"unsupported_value","message":message}}).to_string()
+            json!({"error":{"param":param,"code":"unsupported_value","message":message}})
+                .to_string()
         };
-        let values = "Unsupported value 'max'. Supported values are: 'none', 'medium', 'xhigh' and 'high'.";
-        assert_eq!(max_alternative(400, &openai("reasoning_effort", values)), Some("xhigh"));
-        assert_eq!(max_alternative(500, &openai("reasoning_effort", values)), None);
-        assert_eq!(max_alternative(400, &openai("tool.reasoning_effort", values)), None);
+        let values =
+            "Unsupported value 'max'. Supported values are: 'none', 'medium', 'xhigh' and 'high'.";
+        assert_eq!(
+            max_alternative(400, &openai("reasoning_effort", values)),
+            Some("xhigh")
+        );
+        assert_eq!(
+            max_alternative(500, &openai("reasoning_effort", values)),
+            None
+        );
+        assert_eq!(
+            max_alternative(400, &openai("tool.reasoning_effort", values)),
+            None
+        );
         for message in [
             "The output token budget is too high.",
             "Supported values are 'max' and 'high'.",
             "Supported values are 'high_cost' and 'normal'.",
             "Supported values are 'none'.",
         ] {
-            assert_eq!(max_alternative(400, &openai("reasoning_effort", message)), None);
+            assert_eq!(
+                max_alternative(400, &openai("reasoning_effort", message)),
+                None
+            );
         }
         let detail = json!({"loc":["body","reasoning_effort"], "type":"literal_error",
                             "input":"max", "ctx":{"expected":"'low', 'medium' or 'high'"}});
-        assert_eq!(max_alternative(422, &json!({"detail":[detail]}).to_string()), Some("high"));
-        assert_eq!(max_alternative(422, &json!({"detail":[detail, detail]}).to_string()), None);
+        assert_eq!(
+            max_alternative(422, &json!({"detail":[detail]}).to_string()),
+            Some("high")
+        );
+        assert_eq!(
+            max_alternative(422, &json!({"detail":[detail, detail]}).to_string()),
+            None
+        );
     }
 
     #[test]
@@ -1688,8 +1855,8 @@ mod tests {
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_EXTRA_BODY", "{}"),
         ]);
-        let mut settings = local_client(ApiFormat::Anthropic, "http://127.0.0.1:9".into())
-            .settings_snapshot();
+        let mut settings =
+            local_client(ApiFormat::Anthropic, "http://127.0.0.1:9".into()).settings_snapshot();
         settings.model = "gemini-2.5-pro".into();
         settings.max_tokens = Some(32_000);
         let client = ApiClient::new_for_provider(settings, ProviderKind::Gemini).unwrap();
@@ -1698,7 +1865,9 @@ mod tests {
             thinking_mode: Some("adaptive".into()),
             ..Default::default()
         };
-        let body = client.rich_request_body(&[RichMessage::user("reply")], &options, true).unwrap();
+        let body = client
+            .rich_request_body(&[RichMessage::user("reply")], &options, true)
+            .unwrap();
         assert_eq!(client.effort_report(&options), EffortReport::Budget(8192));
         for (retry_cap, output_cap, budget) in [
             (None, 32_000, Some(8192)),
@@ -1706,10 +1875,19 @@ mod tests {
             (Some(1500), 1500, Some(750)),
             (Some(255), 255, None),
         ] {
-            let wire = built_request_body(client.request(&body, true, true, Some(&options), retry_cap).unwrap());
+            let wire = built_request_body(
+                client
+                    .request(&body, true, true, Some(&options), retry_cap)
+                    .unwrap(),
+            );
             let config = &wire["generationConfig"];
             assert_eq!(config["maxOutputTokens"], output_cap);
-            assert_eq!(config.pointer("/thinkingConfig/thinkingBudget").and_then(Value::as_u64), budget);
+            assert_eq!(
+                config
+                    .pointer("/thinkingConfig/thinkingBudget")
+                    .and_then(Value::as_u64),
+                budget
+            );
             if budget.is_none() {
                 assert!(config.get("thinkingConfig").is_none());
             }
@@ -1727,9 +1905,15 @@ mod tests {
         assert_eq!(other_gateway.rejection("model-a"), None);
         for level in ["low", "medium", "high", "max"] {
             let mut body = json!({"reasoning_effort":level,"thinking_budget":2000});
-            assert_eq!(restriction.apply(&mut body, "reasoning_effort"), level == "max");
+            assert_eq!(
+                restriction.apply(&mut body, "reasoning_effort"),
+                level == "max"
+            );
             let expected = if level == "max" { "high" } else { level };
-            assert_eq!(body, json!({"reasoning_effort":expected,"thinking_budget":2000}));
+            assert_eq!(
+                body,
+                json!({"reasoning_effort":expected,"thinking_budget":2000})
+            );
         }
         gateway.clear_rejections_for("model-a");
         assert_eq!(gateway.rejection("model-a"), None);

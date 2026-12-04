@@ -38,6 +38,11 @@ pub struct PromptEnvironmentInput {
     pub is_git: bool,
     /// Active worktree *session*, not merely a `.git` file on disk.
     pub is_worktree: bool,
+    /// Current git branch name; `None` when not in a repo or in detached HEAD.
+    pub git_branch: Option<String>,
+    /// Short summary of uncommitted changes, e.g. "3 files modified"; `None`
+    /// when the working tree is clean or git is unavailable.
+    pub git_status_summary: Option<String>,
     pub platform: String,
     pub shell: Option<String>,
     pub os: PromptOsInfo,
@@ -58,14 +63,34 @@ impl PromptEnvironmentInput {
         let internal_user = std::env::var("USER_TYPE").as_deref() == Ok("ant");
         let bedrock = env_truthy(std::env::var("CLAUDE_CODE_USE_BEDROCK").ok().as_deref());
         let vertex = env_truthy(std::env::var("CLAUDE_CODE_USE_VERTEX").ok().as_deref());
+        let is_git = directory_is_git_repo(cwd);
+        let (git_branch, git_status_summary) = if is_git {
+            let branch = crate::git_state::get_branch(cwd);
+            let branch = if branch == "HEAD" { None } else { Some(branch) };
+            let changed = crate::git_state::get_changed_files(cwd);
+            let summary = if changed.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "{} file{} modified",
+                    changed.len(),
+                    if changed.len() == 1 { "" } else { "s" }
+                ))
+            };
+            (branch, summary)
+        } else {
+            (None, None)
+        };
         Ok(Self {
             cwd: cwd.to_string_lossy().into_owned(),
             additional_working_directories: additional_working_directories
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
-            is_git: directory_is_git_repo(cwd),
+            is_git,
             is_worktree,
+            git_branch,
+            git_status_summary,
             platform: platform_name().into(),
             shell: std::env::var("SHELL").ok(),
             os: capture_os_info()?,
@@ -90,6 +115,17 @@ impl PromptEnvironmentInput {
     }
 }
 
+fn build_git_extra(input: &PromptEnvironmentInput) -> String {
+    let mut parts = String::new();
+    if let Some(branch) = &input.git_branch {
+        parts.push_str(&format!("Git branch: {branch}\n"));
+    }
+    if let Some(summary) = &input.git_status_summary {
+        parts.push_str(&format!("Uncommitted changes: {summary}\n"));
+    }
+    parts
+}
+
 pub fn compute_env_info(input: &PromptEnvironmentInput) -> String {
     let additional = if input.additional_working_directories.is_empty() {
         String::new()
@@ -102,8 +138,9 @@ pub fn compute_env_info(input: &PromptEnvironmentInput) -> String {
     let cutoff = get_knowledge_cutoff(&input.model_id, &input.model)
         .map(|cutoff| format!("\n\nAssistant knowledge cutoff is {cutoff}."))
         .unwrap_or_default();
+    let git_extra = build_git_extra(input);
     format!(
-        "Here is useful information about the environment you are running in:\n<env>\nWorking directory: {}\nIs directory a git repo: {}\n{additional}Platform: {}\n{}\nOS Version: {}\n</env>\n{}{cutoff}",
+        "Here is useful information about the environment you are running in:\n<env>\nWorking directory: {}\nIs directory a git repo: {}\n{git_extra}{additional}Platform: {}\n{}\nOS Version: {}\n</env>\n{}{cutoff}",
         input.cwd,
         if input.is_git { "Yes" } else { "No" },
         input.platform,
@@ -124,6 +161,12 @@ pub fn compute_simple_env_info(input: &PromptEnvironmentInput) -> String {
     }
     // The source deliberately nests the git boolean in a subitem array.
     lines.push(format!("  - Is a git repository: {}", input.is_git));
+    if let Some(branch) = &input.git_branch {
+        lines.push(format!("  - Current branch: {branch}"));
+    }
+    if let Some(summary) = &input.git_status_summary {
+        lines.push(format!("  - Uncommitted changes: {summary}"));
+    }
     if !input.additional_working_directories.is_empty() {
         lines.push(" - Additional working directories:".into());
         lines.extend(
