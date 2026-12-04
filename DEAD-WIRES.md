@@ -34,22 +34,11 @@ These items may represent:
 | tools/synthetic_output.rs | 398 | `static_tool` | Static tool definition |
 | tools/synthetic_output.rs | 92 | `is_synthetic_output_tool_enabled` | Synthetic output enablement |
 
-## Next Steps
+## Round 4 Investigation (gallant-goldwasser)
 
-1. **Review each suspect** — determine if it's truly dead or should be wired
-2. **For dead items** — delete them
-3. **For disconnected items** — restore the wiring
-4. **For PARK items** — verify they have proper annotations
+All 31 suspects investigated. Result: **no wiring changes needed**.
 
-## Investigation Commands
+- 7 items already wired (callers exist under same module or via re-export)
+- 24 items in PARK state with explicit `#[allow(dead_code)]` annotations, awaiting feature gates (KAIROS, PROACTIVE, synthetic_output, telemetry integration)
 
-```bash
-# Find callers of a suspect function
-rg "hoist_tool_results_local" rust/
-
-# Check git history
-git log -p --all -S "run_agent_tool" -- rust/tools/
-
-# Grep for expected call sites
-rg "tool_search_mode|is_builtin_tool" rust/
-```
+See shared notes: `side-session-notes/local_702ccf4b-f13f-49df-9ff8-653ea6d68396/dead-wires-investigation-gallant-goldwasser.md`
