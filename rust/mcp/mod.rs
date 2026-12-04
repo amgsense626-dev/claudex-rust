@@ -32,7 +32,6 @@
 //!
 //! See `.work/mcp_refactor_plan.md` for the full refactoring plan.
 
-
 // The legacy module contains the original 45K-line implementation.
 // As refactoring progresses, code will be moved from here into specialized
 // submodules, with this re-export maintaining backward compatibility.

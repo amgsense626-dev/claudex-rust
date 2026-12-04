@@ -1,4 +1,3 @@
-﻿
 //! Port of `src/utils/computerUse/inputLoader.ts`.
 //!
 //! Legacy's module exports a discriminated union — `{isSupported: false}` or the

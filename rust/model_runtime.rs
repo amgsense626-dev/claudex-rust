@@ -1,4 +1,3 @@
-﻿
 //! Model-picker host effects. UI rows contain metadata; credentials stay here.
 
 use std::{collections::BTreeMap, env, fs, path::Path};
@@ -7,13 +6,11 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    api::{
-        ApiClient, max_effort_reaches_the_wire, model_supports_effort_for_provider,
-    },
-    provider_types::ProviderKind,
+    api::{ApiClient, max_effort_reaches_the_wire, model_supports_effort_for_provider},
     cli_args::Options,
     config::{self, PolicySources, ProviderCatalog, ProviderCatalogEntry, Settings, SettingsPaths},
     model_tiers::ModelTier,
+    provider_types::ProviderKind,
     tty::model_picker::{
         EffortLevel, FastModeNotice, ModelEffort, ModelPickerCatalog, ModelPickerOption,
         ModelPickerOrigin, ModelPickerSelection,
@@ -413,7 +410,8 @@ impl ModelRuntime {
         );
         let model = client.model();
         let base = client.settings_snapshot().base_url;
-        let mut current_effort = effort_caps(&model, client.provider(), &base, &defaults, &environment);
+        let mut current_effort =
+            effort_caps(&model, client.provider(), &base, &defaults, &environment);
         if client.provider() == ProviderKind::OpenAiChat {
             current_effort.supported &= !client.chat_switch_only(&model);
             current_effort.supports_max &= client.chat_accepts_max(&model);
@@ -3481,7 +3479,14 @@ mod tests {
     fn capability_rows_resolve_deployments_without_family_literals_or_invented_context() {
         let env = ModelEnvironment::default();
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
-        let rows = default_options(ProviderKind::Anthropic, "https://api.anthropic.com", &defaults, &env, false, false);
+        let rows = default_options(
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            &defaults,
+            &env,
+            false,
+            false,
+        );
         assert_eq!(
             rows.iter()
                 .map(|row| row.model.as_deref())
@@ -3522,7 +3527,14 @@ mod tests {
         }
         // An unknown OAuth account no longer changes which rows exist: there is
         // no synthetic 1M row to suppress.
-        let unknown_oauth = default_options(ProviderKind::Anthropic, "https://api.anthropic.com", &defaults, &env, true, false);
+        let unknown_oauth = default_options(
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            &defaults,
+            &env,
+            true,
+            false,
+        );
         assert_eq!(
             unknown_oauth
                 .iter()
@@ -3539,7 +3551,14 @@ mod tests {
         let env = ModelEnvironment::default();
         let settings = json!({"modelSelection":{"quality":"claude-opus-4-6[1m]"}});
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &settings, &env);
-        let rows = default_options(ProviderKind::Anthropic, "https://api.anthropic.com", &defaults, &env, false, false);
+        let rows = default_options(
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            &defaults,
+            &env,
+            false,
+            false,
+        );
         let quality = rows.last().unwrap();
         assert_eq!(quality.model.as_deref(), Some("claude-opus-4-6[1m]"));
         assert!(
@@ -3552,7 +3571,14 @@ mod tests {
         // family-named substitute, and its Default row carries no first-party
         // price.
         let bedrock = ModelDefaults::new(ProviderKind::Bedrock, &json!({}), &env);
-        let rows = default_options(ProviderKind::Bedrock, "https://bedrock-runtime.us-east-1.amazonaws.com", &bedrock, &env, false, true);
+        let rows = default_options(
+            ProviderKind::Bedrock,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            &bedrock,
+            &env,
+            false,
+            true,
+        );
         assert_eq!(rows.len(), 4);
         assert!(rows.iter().all(|row| {
             row.model.as_deref().is_none_or(|model| {
@@ -3565,7 +3591,14 @@ mod tests {
             fast: String::new(),
             ..bedrock
         };
-        let rows = default_options(ProviderKind::Bedrock, "https://bedrock-runtime.us-east-1.amazonaws.com", &missing_fast, &env, false, false);
+        let rows = default_options(
+            ProviderKind::Bedrock,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            &missing_fast,
+            &env,
+            false,
+            false,
+        );
         assert_eq!(rows.len(), 3, "an unresolvable capability is skipped");
         assert_eq!(rows[1].label.split(" · ").next(), Some("Balance"));
     }

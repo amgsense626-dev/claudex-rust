@@ -1,4 +1,3 @@
-﻿
 //! Line-oriented interactive terminal built on crossterm.
 //!
 //! The prompt loop paints through `ui::render`: each frame builds a ratatui
@@ -13446,10 +13445,8 @@ impl InteractiveState {
                     self.scroll_offset = top;
                     // The next frame's at-bottom test must compare the new row
                     // numbers with the new geometry, including after narrowing.
-                    self.follow.observe_position(
-                        selection::FollowFrame::new(total, visible, top),
-                        false,
-                    );
+                    self.follow
+                        .observe_position(selection::FollowFrame::new(total, visible, top), false);
                 }
                 self.clear_transcript_interactions();
                 self.frame_copy.get_mut().take();

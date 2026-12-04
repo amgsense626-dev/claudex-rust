@@ -1,4 +1,4 @@
-﻿#[allow(dead_code)]
+#[allow(dead_code)]
 // Port of `src/services/api/filesApi.ts` (download + upload halves) plus the
 // `--file` startup consumer from `src/main.tsx:1311-1335`.
 //
@@ -1419,7 +1419,10 @@ mod tests {
         ]);
         let error =
             download_file_with_policy("file_1", &config(&server), &fast_policy()).unwrap_err();
-        assert_eq!(error.message, "Download file file_1 failed: unexpected response (HTTP 400) (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)");
+        assert_eq!(
+            error.message,
+            "Download file file_1 failed: unexpected response (HTTP 400) (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
+        );
         assert_eq!(server.request_count(), 3);
     }
 
@@ -2037,7 +2040,10 @@ mod tests {
         let result = upload_file(&source, "e.txt", &upload_config(&server));
         match result {
             UploadResult::Failure { error, .. } => {
-                assert_eq!(error, "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable.")
+                assert_eq!(
+                    error,
+                    "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable."
+                )
             }
             other => panic!("expected failure, got {other:?}"),
         }
@@ -2124,7 +2130,10 @@ mod tests {
         let result =
             upload_file_with_policy(&source, "j.txt", &upload_config(&server), &fast_policy());
         match result {
-            UploadResult::Failure { error, .. } => assert_eq!(error, "Upload file j.txt failed: unexpected response (HTTP 400) (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"),
+            UploadResult::Failure { error, .. } => assert_eq!(
+                error,
+                "Upload file j.txt failed: unexpected response (HTTP 400) (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
+            ),
             other => panic!("expected failure, got {other:?}"),
         }
         assert_eq!(server.request_count(), 3);

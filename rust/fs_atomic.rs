@@ -1,4 +1,3 @@
-﻿
 //! One atomic writer for the crate's persistent documents.
 //!
 //! Before this module there were six near-identical implementations

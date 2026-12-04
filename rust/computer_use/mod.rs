@@ -1,4 +1,3 @@
-﻿
 //! Computer-use subsystem — port of `src/utils/computerUse/`.
 //!
 //! ## What this is

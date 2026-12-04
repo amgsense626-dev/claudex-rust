@@ -123,16 +123,11 @@ jobs:
             "$name=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      # The tree still carries pre-existing formatting and lint debt (the
-      # baseline was not rustfmt/clippy clean), so these stay advisory: they
-      # surface new issues in the log without turning every push red. Tests and
-      # the build below remain blocking gates.
+      # Formatting and linting are now blocking gates.
       - name: Check formatting
-        continue-on-error: true
         run: cargo fmt -- --check
 
       - name: Run clippy
-        continue-on-error: true
         run: cargo clippy --locked --all-features --all-targets -- -D warnings
 
       - name: Build debug

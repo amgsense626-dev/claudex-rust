@@ -1,4 +1,3 @@
-﻿
 //! The background-task store behind `TaskOutput` and `TaskStop`.
 //!
 //! Legacy keeps running tasks in `AppState.tasks` — process memory owned by the

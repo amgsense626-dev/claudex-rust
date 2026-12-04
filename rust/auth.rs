@@ -1,4 +1,4 @@
-﻿//! Local authentication for the Rust-native Claudex CLI.
+//! Local authentication for the Rust-native Claudex CLI.
 //!
 //! Three credential paths live here. The verb-surface port made the COMMAND LINE
 //! match legacy's, and legacy has no flag for two of the Rust-only entry points,
@@ -1038,7 +1038,11 @@ fn request_refresh_token_body(refresh_token: &str, scope: &str) -> Result<serde_
     let (status, body) = read_oauth_json_response(response)?;
     if !status.is_success() {
         let message = oauth_endpoint_error_message(&body, "token refresh failed");
-        bail!("OAuth token refresh failed (HTTP {}): {}. Check your network connection and verify your refresh token.", status, message);
+        bail!(
+            "OAuth token refresh failed (HTTP {}): {}. Check your network connection and verify your refresh token.",
+            status,
+            message
+        );
     }
     Ok(body)
 }
@@ -5296,7 +5300,9 @@ pub fn anthropic_api_key_with_source(
         let oauth_present = js_truthy_env("CLAUDE_CODE_OAUTH_TOKEN").is_some()
             || js_truthy_env("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR").is_some();
         if api_key_env.is_none() && !oauth_present {
-            bail!("Authentication required: set DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'claudex auth login' to authenticate");
+            bail!(
+                "Authentication required: set DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'claudex auth login' to authenticate"
+            );
         }
         if let Some(key) = effective {
             return Ok(AnthropicApiKey {

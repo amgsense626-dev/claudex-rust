@@ -1,4 +1,3 @@
-﻿
 //! Comprehensive logging management system for claudex terminal.
 //!
 //! Features:

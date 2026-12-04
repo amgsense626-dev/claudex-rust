@@ -1,4 +1,4 @@
-﻿//! Remote Control status/UI surface.
+//! Remote Control status/UI surface.
 //!
 //! Port of `src/bridge/bridgeUI.ts` (530 lines) — `createBridgeLogger`, the
 //! terminal-facing logger used by `claude remote-control`. Everything it
@@ -65,7 +65,6 @@
 //! "Not wired" note is pinned against `src/` by
 //! `tests::legacy_bridge_ui_consumer_is_gated`; restoring the gate reddens it
 //! instead of quietly making this reachable.
-
 
 use std::io::IsTerminal;
 use std::sync::{Arc, Mutex, MutexGuard};

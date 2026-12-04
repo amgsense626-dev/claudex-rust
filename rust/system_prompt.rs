@@ -1,4 +1,4 @@
-﻿//! Section ordering and text from `src/constants/prompts.ts`.
+//! Section ordering and text from `src/constants/prompts.ts`.
 //! Text assets are measured by `tests/system_prompt_oracle.ts`, not paraphrased.
 //!
 //! The legacy file's public surface is carried here under the same names in
@@ -359,7 +359,10 @@ pub fn get_system_prompt(input: &PromptInput, mcp: &[(String, String)]) -> Vec<S
         let mut tasks = simple_doing_tasks_section(input.internal_user);
         if input.compatible_provider {
             tasks = tasks
-                .replace("Get help with using Claude Code", "Get help with using Claudex")
+                .replace(
+                    "Get help with using Claude Code",
+                    "Get help with using Claudex",
+                )
                 .replace(
                     "https://github.com/anthropics/claude-code/issues",
                     "https://github.com/amgsense626-dev/claudex-rust/issues",

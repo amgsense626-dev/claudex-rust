@@ -1,4 +1,3 @@
-﻿
 //! GitHub OAuth 2.0 Device Flow (RFC 8628) implementation.
 //!
 //! This module implements the device authorization grant flow for GitHub,

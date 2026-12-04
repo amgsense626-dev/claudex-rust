@@ -1,4 +1,3 @@
-
 //! ToolSearch: fetch full schemas for deferred tools so they can be called.
 //!
 //! Ported from `src/tools/ToolSearchTool/ToolSearchTool.ts` (472 lines) plus

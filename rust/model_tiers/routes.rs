@@ -1,7 +1,7 @@
 use super::{ModelAliasTarget, ModelTier};
 use crate::{
-    provider_types::ProviderKind,
     config::{ProviderCatalog, Settings},
+    provider_types::ProviderKind,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};

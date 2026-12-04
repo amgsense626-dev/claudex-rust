@@ -1,4 +1,3 @@
-﻿
 //! Windows microphone capture for `/voice` push-to-talk.
 //!
 //! Legacy (`src/services/voice.ts:335-500`) records through the

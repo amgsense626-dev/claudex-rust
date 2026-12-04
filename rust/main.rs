@@ -1,4 +1,3 @@
-﻿
 #[cfg(not(target_os = "windows"))]
 compile_error!("Claudex is Windows-only; macOS/Linux builds are unsupported.");
 
@@ -7,11 +6,11 @@ pub use claudex::{
     agents, api, attachments, auth, auto_mode, bootstrap, bridge_init, cli_args,
     collapse_read_search, command_queue, command_registry, commands, commit_attribution, config,
     context_breakdown, diagnostics, direct_connect, doge_config, error_log, fs_operations,
-    git_diff, hooks, i18n, image_paste, image_resizer, json, lifecycle, lsp_diagnostics,
-    memory_file_detection, model_runtime, model_tiers, mcp, permission_prompt, permissions,
-    plans, plugin_grammar, plugins, policy_limits, remote_session, remote_settings_sync, retry,
-    sandbox, session, session_jsonl, session_memory, skills, slash, stats_aggregate,
-    structured_io, swarm, themes, tips, tools, tool_loop, tty, voice, words,
+    git_diff, hooks, i18n, image_paste, image_resizer, json, lifecycle, lsp_diagnostics, mcp,
+    memory_file_detection, model_runtime, model_tiers, permission_prompt, permissions, plans,
+    plugin_grammar, plugins, policy_limits, remote_session, remote_settings_sync, retry, sandbox,
+    session, session_jsonl, session_memory, skills, slash, stats_aggregate, structured_io, swarm,
+    themes, tips, tool_loop, tools, tty, voice, words,
 };
 
 mod agent_diagnostics;
@@ -114,8 +113,8 @@ mod model_catalog;
 mod native_installer;
 mod output;
 mod output_styles;
-mod permission_prompt;
 mod perf;
+mod permission_prompt;
 // The plan-file store (`src/utils/plans.ts`): plans directory resolution,
 // path/format, resume restore and fork copy. `PlanModeState` keeps the live
 // mode; this module owns where its file lives and how a resumed/forked
@@ -302,11 +301,11 @@ use bootstrap::{DispatchTarget, apply_rewrites, classify};
 use cli_args::{InputFormat, Options, OutputFormat, PermissionMode};
 use command_queue::{PromptInputMode, QueueAuditSink, QueuePriority, TurnQueue};
 use commands::dispatch_command;
-use provider_types::ApiFormat;
 use config::Settings;
 use hooks::{HookEvent, HookOutcome, Hooks};
 use output::{OutputMetadata, OutputTransaction, OutputWriter, StructuredMessage};
 use permissions::{Decision, PermissionContext, Permissions};
+use provider_types::ApiFormat;
 use session::{Session, SessionLocator};
 use tools::{LocalTools, ToolCall, ToolDefinition, ToolResult};
 
@@ -7081,9 +7080,11 @@ fn handle_action(
                     "Effort setting: {} (session preference).\n{}\n{}",
                     models.app_effort_level().as_deref().unwrap_or("auto"),
                     describe(registry),
-                    registry.prompt_usage.status(tokens::ReportedOutputUsage::from_usage(
-                        registry.last_usage.as_ref()
-                    ))
+                    registry
+                        .prompt_usage
+                        .status(tokens::ReportedOutputUsage::from_usage(
+                            registry.last_usage.as_ref()
+                        ))
                 ),
                 "auto" | "unset" => {
                     models.set_effort_level(options, None)?;
@@ -12098,7 +12099,11 @@ fn record_local_command(
     }
 
     if let Err(error) = state.update_with_provider(
-        messages, &history, None, registry.last_usage.clone(), registry.prompt_usage,
+        messages,
+        &history,
+        None,
+        registry.last_usage.clone(),
+        registry.prompt_usage,
     ) {
         registry.history = previous_history;
         return Err(error);
@@ -12165,7 +12170,11 @@ fn run_bash_mode_prompt(
         history.push(RichMessage::user(text));
     }
     if let Err(error) = state.update_with_provider(
-        messages, &history, None, registry.last_usage.clone(), registry.prompt_usage,
+        messages,
+        &history,
+        None,
+        registry.last_usage.clone(),
+        registry.prompt_usage,
     ) {
         messages.truncate(base);
         registry.history = previous_history;
@@ -19644,6 +19653,36 @@ mod max_budget_usd_tests {
     }
 }
 
+/// Convert RichMessage to context_analysis::AnalysisMessage for token breakdown.
+fn convert_to_analysis_messages(messages: &[api::RichMessage]) -> Vec<context_analysis::AnalysisMessage> {
+    messages
+        .iter()
+        .map(|msg| {
+            let role = match msg.role.as_str() {
+                "user" => context_analysis::AnalysisRole::User,
+                _ => context_analysis::AnalysisRole::Assistant,
+            };
+            let content = if msg.content.len() == 1
+                && matches!(&msg.content[0], api::ContentBlock::Text(_))
+            {
+                if let api::ContentBlock::Text(text) = &msg.content[0] {
+                    context_analysis::AnalysisContent::Text(text.clone())
+                } else {
+                    unreachable!()
+                }
+            } else {
+                let blocks: Vec<serde_json::Value> = msg
+                    .content
+                    .iter()
+                    .filter_map(|block| serde_json::to_value(block).ok())
+                    .collect();
+                context_analysis::AnalysisContent::Blocks(blocks)
+            };
+            context_analysis::AnalysisMessage { role, content }
+        })
+        .collect()
+}
+
 fn rich_conversation_transcript(messages: &[RichMessage]) -> String {
     let mut transcript = String::new();
     for message in messages {
@@ -19723,6 +19762,13 @@ fn try_auto_compact_in_turn(
                 }
                 HookOutcome::Allow | HookOutcome::Modified { .. } => {}
             }
+            // Analyze context breakdown for messages about to be compacted
+            let messages_to_analyze = &original.messages[system_count..prefix_count];
+            let analysis_messages = convert_to_analysis_messages(messages_to_analyze);
+            let token_stats = context_analysis::analyze_context(&[], &analysis_messages);
+            let _metrics = context_analysis::token_stats_to_statsig_metrics(&token_stats);
+            // Note: metrics would be sent to analytics in future integration
+
             let transcript = compact_transcript(&original, prefix_count);
             let summary = request_compact_summary(client, &transcript, "", cancel)?;
             let transcript_path = session_transcript_path(state, &original.id);
@@ -21656,7 +21702,8 @@ fn ask_rich(
             // is reconciled against this set once the request returns.
             let mut streamed_calls = std::collections::HashSet::new();
             if let Some(live) = &registry.live_controls {
-                live.effort.record_usage(registry.last_usage.as_ref(), registry.prompt_usage);
+                live.effort
+                    .record_usage(registry.last_usage.as_ref(), registry.prompt_usage);
                 live.effort
                     .begin_request(busy_effort_mirror(client, registry), &mut options);
             }
@@ -22596,14 +22643,18 @@ fn ask_rich(
     // attempts, just as when loading a session interrupted after tool use.
     let outcome = outcome.map_err(|error| {
         if let Some(id) = last_completed_tool.as_deref()
-            && messages.last().is_some_and(|message| message.role == "user")
-            && let Some(index) = conversation[prior_history_len..].iter().rposition(|message| {
-                message.content.iter().any(|block| match block {
-                    api::ContentBlock::ToolResult(result) => result.id == id,
-                    api::ContentBlock::ToolReferences { id: call_id, .. } => call_id == id,
-                    _ => false,
+            && messages
+                .last()
+                .is_some_and(|message| message.role == "user")
+            && let Some(index) = conversation[prior_history_len..]
+                .iter()
+                .rposition(|message| {
+                    message.content.iter().any(|block| match block {
+                        api::ContentBlock::ToolResult(result) => result.id == id,
+                        api::ContentBlock::ToolReferences { id: call_id, .. } => call_id == id,
+                        _ => false,
+                    })
                 })
-            })
         {
             let recovered = session::deserialize_messages_for_resume(
                 messages,

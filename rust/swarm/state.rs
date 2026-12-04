@@ -1,4 +1,3 @@
-﻿
 //! Team-file state: `src/utils/swarm/teamHelpers.ts` (619 lines).
 //!
 //! This is the whole of legacy's team-config surface — read/write the team file,

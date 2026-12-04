@@ -1,4 +1,3 @@
-﻿
 //! Workspace management system for handling multiple projects and contexts.
 //!
 //! This module provides:

@@ -1,4 +1,3 @@
-﻿
 //! Skill discovery, bundled skills, and safe prompt loading.
 //!
 //! Two sources feed the same [`SkillDocument`] shape:

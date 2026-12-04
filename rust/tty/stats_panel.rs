@@ -1,4 +1,4 @@
-﻿//! Interactive `/stats` panel.
+//! Interactive `/stats` panel.
 //!
 //! Legacy's `/stats` is a JSX command (`src/commands/stats/stats.tsx`) that
 //! mounts `<Stats>` with Overview/Models tabs, a GitHub-style activity heatmap,
@@ -627,7 +627,9 @@ fn models_lines(
         .map(|(model, usage)| model_entry_lines(model, usage, total_tokens, claude, dim))
         .collect();
     let (left, right) = entries.split_at(visible.div_ceil(2));
-    let widest = |entries: &[[Line<'static>; 2]]| entries.iter().flatten().map(Line::width).max().unwrap_or(0);
+    let widest = |entries: &[[Line<'static>; 2]]| {
+        entries.iter().flatten().map(Line::width).max().unwrap_or(0)
+    };
     let left_width = widest(left).max(36);
     if !right.is_empty() && 2 + left_width + 4 + widest(right) <= width {
         for (index, entry) in left.iter().enumerate() {
@@ -1543,13 +1545,27 @@ mod tests {
         let mut stats = chart_fixture();
         stats.daily_model_tokens.clear();
         for width in [28, 40, 100] {
-            let rendered = render(&stats, StatsTab::Models, "All time", width, &Theme::default());
+            let rendered = render(
+                &stats,
+                StatsTab::Models,
+                "All time",
+                width,
+                &Theme::default(),
+            );
             let text = rows(&rendered).join("\n");
             for name in ["alpha", "beta", "gamma", "delta"] {
                 assert_eq!(text.matches(name).count(), 1, "{width} columns:\n{text}");
             }
-            assert_eq!(text.matches("Out: 0").count(), 4, "{width} columns:\n{text}");
-            assert_eq!(text.lines().any(|line| line.contains("alpha") && line.contains("gamma")), width == 100);
+            assert_eq!(
+                text.matches("Out: 0").count(),
+                4,
+                "{width} columns:\n{text}"
+            );
+            assert_eq!(
+                text.lines()
+                    .any(|line| line.contains("alpha") && line.contains("gamma")),
+                width == 100
+            );
         }
     }
 

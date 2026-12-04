@@ -1,4 +1,3 @@
-﻿
 //! A shared ordered-JSON writer so the files these tools persist are byte-identical
 //! to what the legacy `JSON.stringify(value, null, 2)` calls write.
 //!

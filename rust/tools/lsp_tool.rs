@@ -1,4 +1,3 @@
-﻿
 //! The `LSP` tool: JSON-RPC framing, the language-server client and pool, input
 //! validation and the dispatch path.
 //!

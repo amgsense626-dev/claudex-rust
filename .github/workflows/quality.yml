@@ -41,9 +41,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      # Advisory until the pre-existing formatting debt is cleared.
+      # Formatting is now a blocking gate.
       - name: Check formatting
-        continue-on-error: true
         run: cargo fmt -- --check
 
       # Keep new changes clean without forcing a whole-tree reformat.
@@ -84,10 +83,8 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
 
-      # Advisory: the baseline still emits warnings (see the build log), so a
-      # hard -D warnings gate would be permanently red for unrelated code.
+      # Clippy pedantic lints are now a blocking gate.
       - name: Run clippy with pedantic lints
-        continue-on-error: true
         run: |
           cargo clippy --locked --all-features --all-targets -- \
             -D warnings \

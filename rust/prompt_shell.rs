@@ -1,4 +1,3 @@
-﻿
 //! `executeShellCommandsInPrompt` (`src/utils/promptShellExecution.ts`): the
 //! `!` expansion a slash command, skill or plugin command body goes through
 //! before the text becomes a prompt.

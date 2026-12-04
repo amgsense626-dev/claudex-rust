@@ -1,4 +1,3 @@
-﻿
 //! `EnterWorktree` / `ExitWorktree`: mid-session git worktree isolation.
 //!
 //! Ported from `src/tools/EnterWorktreeTool/EnterWorktreeTool.ts`,

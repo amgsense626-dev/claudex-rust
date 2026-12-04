@@ -1,4 +1,4 @@
-﻿//! First-run welcome panel with the active model, working directory and project tips.
+//! First-run welcome panel with the active model, working directory and project tips.
 
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -97,9 +97,10 @@ pub(super) fn rows(
     let session = super::identity::model_and_source(&model, &billing);
     let cwd = clean(&data.cwd);
     let agent = data.agent.as_deref().map(clean);
-    let git = data.git_branch.as_deref().map(|branch| {
-        main_header::git_badge(branch, data.git_modified_count)
-    });
+    let git = data
+        .git_branch
+        .as_deref()
+        .map(|branch| main_header::git_badge(branch, data.git_modified_count));
     let [title, model_row, project_row] = main_header::rows_with(
         &clean(&data.version),
         &session,

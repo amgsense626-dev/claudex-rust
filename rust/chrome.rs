@@ -1,4 +1,3 @@
-﻿
 //! Claude in Chrome — browser tables, native-host install, and the
 //! native-messaging protocol.
 //!

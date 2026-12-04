@@ -1,4 +1,4 @@
-﻿//! Pure state machine for the unified command queue.
+//! Pure state machine for the unified command queue.
 //!
 //! Ports `src/utils/messageQueueManager.ts` (481 lines). The legacy queue is a
 //! single module-level array (`commandQueue`, line 53) that every producer —
@@ -37,7 +37,6 @@
 //!   empty-string case is off by one. Legacy numbers the images it recovers
 //!   from block-array values off `Date.now()`; the caller supplies that base,
 //!   so the state machine itself stays clock-free.
-
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

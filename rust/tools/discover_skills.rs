@@ -1,4 +1,3 @@
-
 //! `discover_skills`: on-demand skill search for the model.
 //!
 //! Ported from `src/tools/DiscoverSkillsTool/prompt.ts` (the only surviving

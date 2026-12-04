@@ -1,4 +1,3 @@
-﻿
 //! AskUserQuestion: present multiple-choice questions and collect answers.
 //!
 //! Ported from `src/tools/AskUserQuestionTool/AskUserQuestionTool.tsx`. In the

@@ -1,4 +1,4 @@
-﻿//! Optional tool-use batch labels on the active provider's endpoint.
+//! Optional tool-use batch labels on the active provider's endpoint.
 //!
 //! Spec: `src/services/toolUseSummary/toolUseSummaryGenerator.ts` (112 physical
 //! lines), called from `src/query.ts:1469`.
@@ -59,7 +59,6 @@
 //! inputs yielding `'[unable to serialize]'` (modeled by `Serialized::Undefined`,
 //! which no JSON parse can produce), and `Date`/`Map`/`Set` custom
 //! `toJSON` shapes (the provider has already sent strings/objects).
-
 
 use crate::{
     api::{

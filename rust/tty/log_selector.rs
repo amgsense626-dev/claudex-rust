@@ -1,4 +1,3 @@
-﻿
 //! Session-list data core for the legacy `/resume` LogSelector
 //! (`src/components/LogSelector.tsx`) and the underlying log-list
 //! plumbing it renders (`src/types/logs.ts`, `src/utils/log.ts`,

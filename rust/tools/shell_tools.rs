@@ -1,4 +1,3 @@
-﻿
 //! Shell execution tools (Bash, PowerShell) and the bounded process runner they
 //! share with the search tools.
 
@@ -14,9 +13,9 @@
 #[allow(dead_code)]
 pub(crate) mod shell_config;
 
-use super::bash_sandbox_gate::{SandboxGateSettings, should_use_sandbox_for_input};
 use self::shell_config::shell_config_paths;
 use super::background_tasks::{BackgroundTasks, MAX_TASK_OUTPUT_BYTES};
+use super::bash_sandbox_gate::{SandboxGateSettings, should_use_sandbox_for_input};
 use super::bash_semantics::ShellToken;
 use super::workspace::Workspace;
 use crate::sandbox::SettingsView;

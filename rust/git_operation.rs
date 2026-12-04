@@ -1,4 +1,3 @@
-﻿
 //! Pure git-operation detection, ported from
 //! `src/tools/shared/gitOperationTracking.ts`.
 //!

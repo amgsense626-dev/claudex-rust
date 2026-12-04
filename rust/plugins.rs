@@ -1,4 +1,3 @@
-﻿
 //! Plugin discovery, marketplace resolution, installation state and activation.
 //!
 //! Three layers, mirroring the legacy TypeScript modules:

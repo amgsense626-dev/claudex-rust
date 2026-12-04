@@ -1,4 +1,4 @@
-﻿//! Agent execution management system
+//! Agent execution management system
 //!
 //! Manages execution context, resource limits, timeouts, and cancellation
 //! for agent runs. Provides enforcement and monitoring of resource usage.
@@ -149,7 +149,10 @@ impl ResourceLimitExceeded {
     pub fn message(&self) -> String {
         match self {
             Self::MaxTurns { limit, used } => {
-                format!("Agent resource limit exceeded: turns (used {} of {} allowed)", used, limit)
+                format!(
+                    "Agent resource limit exceeded: turns (used {} of {} allowed)",
+                    used, limit
+                )
             }
             Self::MaxToolCalls { limit, used } => {
                 format!(
@@ -1022,7 +1025,13 @@ mod tests {
             },
         );
         context.record_turn(30, 64_000);
-        assert!(context.check_limits().unwrap().critical_violations.is_empty());
+        assert!(
+            context
+                .check_limits()
+                .unwrap()
+                .critical_violations
+                .is_empty()
+        );
 
         context.limits.max_output_tokens = Some(16_000);
         context.record_turn(30, 20_000);
@@ -1038,7 +1047,6 @@ mod tests {
         assert!(context.begin_tool_call().is_ok());
         assert_eq!(ResourceLimits::strict().max_output_tokens, Some(4_000));
     }
-
 
     /// A turn/tool-call stop stays available as a typed cause so the subagent
     /// loop can answer the rest of a batch instead of failing the run.

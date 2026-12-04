@@ -1430,10 +1430,16 @@ fn strip_env_prefix(command: &str) -> String {
         let start = i;
 
         // Check for VAR=VALUE pattern
-        if chars.get(i).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+        if chars
+            .get(i)
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+        {
             let var_start = i;
             i += 1;
-            while chars.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+            while chars
+                .get(i)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            {
                 i += 1;
             }
             if chars.get(i) == Some(&'=') {
@@ -1481,11 +1487,17 @@ fn strip_env_prefix(command: &str) -> String {
                     i += 1;
                 }
                 // Skip the variable name
-                if !chars.get(i).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+                if !chars
+                    .get(i)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+                {
                     return command.to_string();
                 }
                 i += 1;
-                while chars.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                while chars
+                    .get(i)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                {
                     i += 1;
                 }
                 if !matches!(chars.get(i), Some(' ') | Some('\t')) {

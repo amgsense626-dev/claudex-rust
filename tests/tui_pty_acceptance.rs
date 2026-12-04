@@ -569,9 +569,11 @@ fn skills_dialog_pages_and_keeps_its_tail_after_resize_and_arrow_keys() {
     });
     let last_row = top_row(&last).unwrap();
     session.write_input(b"\r\x1b[A").unwrap();
-    capture.wait(&mut session, "enter leaves the skill list read-only", |view| {
-        top_row(view) == Some(last_row - 1) && view.contains("Esc to close")
-    });
+    capture.wait(
+        &mut session,
+        "enter leaves the skill list read-only",
+        |view| top_row(view) == Some(last_row - 1) && view.contains("Esc to close"),
+    );
     session.write_input(b"\x1b[5~").unwrap();
     capture.wait(&mut session, "skills page up", |view| {
         top_row(view).is_some_and(|row| row < last_row - 2)
@@ -4131,8 +4133,12 @@ fn stats_models_remain_visible_when_the_terminal_is_narrowed() {
     let (cwd, config) = trusted_tui_scratch("stats-four-models");
     let logs = config.join("legacy/projects/fixture");
     std::fs::create_dir_all(&logs).unwrap();
-    let models = [("quartet-alpha", 401, 11), ("quartet-beta", 301, 12),
-        ("quartet-gamma", 201, 13), ("quartet-delta", 101, 14)];
+    let models = [
+        ("quartet-alpha", 401, 11),
+        ("quartet-beta", 301, 12),
+        ("quartet-gamma", 201, 13),
+        ("quartet-delta", 101, 14),
+    ];
     let timestamp = chrono::Utc::now().to_rfc3339();
     for (model, input, output) in models {
         let entry = serde_json::json!({"type":"assistant", "timestamp":timestamp,
@@ -4141,22 +4147,44 @@ fn stats_models_remain_visible_when_the_terminal_is_narrowed() {
         std::fs::write(logs.join(format!("{model}.jsonl")), entry.to_string()).unwrap();
     }
     let size = PtySize::new(100, 36).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", "http://127.0.0.1:9"], &[], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", "http://127.0.0.1:9"],
+        &[],
+        size,
+    );
     let mut cap = ResizeCapture::new(size);
-    cap.wait(&mut session, "initial composer", |view| view.contains(PROMPT_FOOTER));
-    session.write_input(b"/stats\r").unwrap();
-    cap.wait(&mut session, "native stats", |view| view.contains("Rust sessions · All time"));
-    session.write_input(b"sl").unwrap();
-    let complete = |view: &str| models.iter().all(|(name, input, output)| {
-        view.contains(name) && view.contains(&format!("In: {input} · Out: {output}"))
+    cap.wait(&mut session, "initial composer", |view| {
+        view.contains(PROMPT_FOOTER)
     });
+    session.write_input(b"/stats\r").unwrap();
+    cap.wait(&mut session, "native stats", |view| {
+        view.contains("Rust sessions · All time")
+    });
+    session.write_input(b"sl").unwrap();
+    let complete = |view: &str| {
+        models.iter().all(|(name, input, output)| {
+            view.contains(name) && view.contains(&format!("In: {input} · Out: {output}"))
+        })
+    };
     let wide = cap.wait(&mut session, "two-column model list", complete);
-    assert!(wide.lines().any(|row| row.contains("quartet-alpha") && row.contains("quartet-gamma")));
+    assert!(
+        wide.lines()
+            .any(|row| row.contains("quartet-alpha") && row.contains("quartet-gamma"))
+    );
     cap.resize(&mut session, PtySize::new(40, 36).unwrap());
     let narrow = cap.wait(&mut session, "four narrow-screen model entries", complete);
-    assert!(!narrow.lines().any(|row| row.contains("quartet-alpha") && row.contains("quartet-gamma")));
+    assert!(
+        !narrow
+            .lines()
+            .any(|row| row.contains("quartet-alpha") && row.contains("quartet-gamma"))
+    );
     session.write_input(b"\x1b").unwrap();
-    cap.wait(&mut session, "dismiss stats", |view| view.contains("Stats dialog dismissed"));
+    cap.wait(&mut session, "dismiss stats", |view| {
+        view.contains("Stats dialog dismissed")
+    });
     let (bytes, code) = quit_with_exit_command(&mut session, cap.bytes);
     assert_eq!(code, 0, "{}", sample(&bytes));
 }
@@ -5900,10 +5928,15 @@ fn delayed_sse_text_is_visible_before_completion_and_saved_once() {
     let draft = "idle edit";
     session.write_input(draft.as_bytes()).unwrap();
     assert!(
-        pump_until(&mut session, &mut relayed, Duration::from_secs(20), |bytes| {
-            let view = screen_view(bytes);
-            composer_row(&view, '❯', draft)
-        }),
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(20),
+            |bytes| {
+                let view = screen_view(bytes);
+                composer_row(&view, '❯', draft)
+            }
+        ),
         "the idle composer did not accept the draft:\n{}",
         screen_view(&relayed)
     );

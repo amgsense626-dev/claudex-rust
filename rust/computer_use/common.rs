@@ -1,4 +1,3 @@
-﻿
 //! Port of `src/utils/computerUse/common.ts`.
 //!
 //! Constants shared by every computer-use surface, plus the terminal-bundle-id

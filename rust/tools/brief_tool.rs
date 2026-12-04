@@ -1,4 +1,3 @@
-
 //! `SendUserMessage` (legacy `BriefTool`): the assistant's visible output
 //! channel.
 //!

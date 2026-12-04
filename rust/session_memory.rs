@@ -1,4 +1,3 @@
-﻿
 //! Session Memory — port of `src/services/SessionMemory/` (prompts.ts, the
 //! decision core of sessionMemory.ts, sessionMemoryUtils.ts) plus the pure
 //! helpers it imports (`count` from utils/array.ts, message predicates from

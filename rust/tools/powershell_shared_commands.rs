@@ -1,4 +1,4 @@
-﻿//! Shared external-command read-only tables — the `git` / `gh` / `docker`
+//! Shared external-command read-only tables — the `git` / `gh` / `docker`
 //! allowlists that the Bash and PowerShell tools read from one place.
 //!
 //! Source of truth: legacy `src/utils/shell/readOnlyCommandValidation.ts`,
@@ -51,7 +51,6 @@
 //! The `EXTERNAL_READONLY_COMMANDS` const shadows the bash-side const of the
 //! same name (`readonly_validation.rs:3081`, private). Same two entries, same
 //! legacy source lines `:1541-1542`.
-
 
 use super::readonly_validation::CommandConfig;
 use super::readonly_validation::DangerousCallback;

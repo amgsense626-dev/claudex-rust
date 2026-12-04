@@ -1,4 +1,3 @@
-﻿
 //! Streaming tool executor: the port of
 //! `src/services/tools/StreamingToolExecutor.ts` (530 lines).
 //!

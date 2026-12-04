@@ -1,4 +1,4 @@
-﻿//! Protocol-neutral tool definitions, calls, results and the local executor.
+//! Protocol-neutral tool definitions, calls, results and the local executor.
 //!
 //! This module deliberately does not know about CLI options, providers, hooks,
 //! or prompts. It owns:
@@ -28,7 +28,8 @@ pub(crate) mod shell_mutations;
 // compiles only when registered, exactly like cron and remote_trigger above.
 // This registers it so the crate type-checks it; it is deliberately NOT added
 // to definitions() (no new advertised tool).
-#[allow(dead_code)] // PARK: port of shouldUseSandbox.ts; registered for type-checking, never advertised in definitions()
+#[allow(dead_code)]
+// PARK: port of shouldUseSandbox.ts; registered for type-checking, never advertised in definitions()
 mod bash_sandbox_gate;
 mod config_tool;
 // r120-orphans: the five `bun:bundle`-gated tools, each present as a file but
@@ -55,15 +56,19 @@ mod config_tool;
 // * `tungsten` — legacy gate `src/tools.ts:215`
 //   (`process.env.USER_TYPE === 'ant'`, unset here) AND the tool's own literal
 //   `isEnabled() { return false }` at `src/tools/TungstenTool/TungstenTool.ts:32-33`.
-#[allow(dead_code)] // PARK: gated by feature('KAIROS')/feature('KAIROS_BRIEF'), never advertised in definitions()
+#[allow(dead_code)]
+// PARK: gated by feature('KAIROS')/feature('KAIROS_BRIEF'), never advertised in definitions()
 mod brief_tool;
-#[allow(dead_code)] // PARK: gated by feature('EXPERIMENTAL_SKILL_SEARCH'), never advertised in definitions()
+#[allow(dead_code)]
+// PARK: gated by feature('EXPERIMENTAL_SKILL_SEARCH'), never advertised in definitions()
 mod discover_skills;
 #[allow(dead_code)] // PARK: gated by feature('KAIROS'), never advertised in definitions()
 mod send_user_file;
-#[allow(dead_code)] // PARK: gated by feature('PROACTIVE')/feature('KAIROS'), never advertised in definitions()
+#[allow(dead_code)]
+// PARK: gated by feature('PROACTIVE')/feature('KAIROS'), never advertised in definitions()
 mod sleep_tool;
-#[allow(dead_code)] // PARK: gated by USER_TYPE === 'ant' plus a literal isEnabled() { return false }, never advertised
+#[allow(dead_code)]
+// PARK: gated by USER_TYPE === 'ant' plus a literal isEnabled() { return false }, never advertised
 mod tungsten;
 // Registered (type-checked by the real crate) but deliberately NOT added to
 // definitions(): cron is gated by feature('AGENT_TRIGGERS'), a bun:bundle
@@ -4229,7 +4234,6 @@ impl LocalTools {
         }
         results
     }
-
 
     fn try_execute(
         &mut self,

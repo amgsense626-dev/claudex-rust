@@ -1,4 +1,4 @@
-﻿//! Model metadata catalog.
+//! Model metadata catalog.
 //!
 //! Phases 2 and 3 make the catalog authoritative for the call sites wired so
 //! far:
@@ -57,8 +57,8 @@
 
 use std::sync::OnceLock;
 
-use crate::provider_types::ProviderKind;
 use crate::model_tiers::ModelTier;
+use crate::provider_types::ProviderKind;
 
 /// Capability bits used by the legacy gates this phase wires.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

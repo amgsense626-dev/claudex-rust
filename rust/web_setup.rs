@@ -670,7 +670,11 @@ impl WebSetupHttp {
                 call = call.header(*name, value);
             }
             let body = serde_json::to_string(&request.body).map_err(|error| error.to_string())?;
-            let response = call.body(body).send().await.map_err(|error| error.to_string())?;
+            let response = call
+                .body(body)
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
             let status = response.status().as_u16();
             let bytes = response.bytes().await.map_err(|error| error.to_string())?;
 

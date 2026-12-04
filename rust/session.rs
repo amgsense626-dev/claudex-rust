@@ -1,4 +1,4 @@
-﻿use std::{
+use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
@@ -5384,7 +5384,9 @@ impl SessionStore {
         let metadata = value.get("metadata")?;
         // A previous writer flattened tool results and unsigned reasoning.
         // Rebuild that mirror once from the native rich history before appending.
-        if metadata.get("legacy_mirror_version").and_then(Value::as_u64)
+        if metadata
+            .get("legacy_mirror_version")
+            .and_then(Value::as_u64)
             != Some(u64::from(SESSION_MIRROR_VERSION))
         {
             return Some((None, None, None));
@@ -6936,9 +6938,7 @@ pub fn suggest_sessions(summaries: &[SessionSummary], query: &str, limit: usize)
                 .name
                 .as_deref()
                 .map(|name| levenshtein(&query, &name.to_ascii_lowercase()))
-                .map_or(id_distance, |name_distance| {
-                    name_distance.min(id_distance)
-                });
+                .map_or(id_distance, |name_distance| name_distance.min(id_distance));
             (distance <= threshold).then_some((distance, summary))
         })
         .collect();
@@ -9139,7 +9139,10 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(ids, ["fuzzy-target"]);
         // The recorded git branch is searchable too.
-        assert_eq!(store.search("feature/parser").unwrap()[0].id, "fuzzy-target");
+        assert_eq!(
+            store.search("feature/parser").unwrap()[0].id,
+            "fuzzy-target"
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-﻿//! Interactive OAuth login-dialog state machine, ported from
+//! Interactive OAuth login-dialog state machine, ported from
 //! `src/components/ConsoleOAuthFlow.tsx` (858 lines).
 //!
 //! This is the **dialog state machine** half of the port: the `OAuthStatus`
@@ -1043,8 +1043,12 @@ pub enum BrowserLoginOutcome {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ManualCodeOutcome {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-    Succeeded { access_token: Option<String> },
-    Failed { message: String },
+    Succeeded {
+        access_token: Option<String>,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 /// The production mapping from `auth::interactive_login`'s result to the

@@ -1,4 +1,4 @@
-﻿//! ModelPicker and CustomSelect state, with no credentials in the UI contract.
+//! ModelPicker and CustomSelect state, with no credentials in the UI contract.
 //!
 //! The render follows legacy's two components: `src/components/ModelPicker.tsx`
 //! (the chrome around the list) and `src/components/CustomSelect/select.tsx`'s
@@ -220,19 +220,29 @@ impl ModelPickerState {
                     && (option.provider_id.is_none() || catalog.initial_provider_id.is_none())
             });
         }
-        if selected.is_none() && let Some(initial) = &catalog.initial {
+        if selected.is_none()
+            && let Some(initial) = &catalog.initial
+        {
             selected = Some(catalog.options.len());
             catalog.options.push(ModelPickerOption {
                 model: Some(initial.clone()),
                 provider_id: catalog.initial_provider_id.clone(),
-                label: catalog.current_label.clone().unwrap_or_else(|| initial.clone()),
+                label: catalog
+                    .current_label
+                    .clone()
+                    .unwrap_or_else(|| initial.clone()),
                 description: "Current model".to_owned(),
                 effort: catalog.current_effort,
             });
         }
-        let selected = selected.or_else(|| {
-            catalog.options.iter().position(|option| option.provider_id == catalog.initial_provider_id)
-        }).or_else(|| (!catalog.options.is_empty()).then_some(0));
+        let selected = selected
+            .or_else(|| {
+                catalog
+                    .options
+                    .iter()
+                    .position(|option| option.provider_id == catalog.initial_provider_id)
+            })
+            .or_else(|| (!catalog.options.is_empty()).then_some(0));
         let count = VISIBLE_OPTIONS.min(catalog.options.len());
         let start = selected.map_or(0, |row| (row + 1).saturating_sub(count));
         let effort = catalog
@@ -300,10 +310,18 @@ impl ModelPickerState {
 
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn focus_key(&mut self, key: &str) -> PickerOutcome {
-        if self.focused_option().is_some_and(|option| option.key() == key) {
+        if self
+            .focused_option()
+            .is_some_and(|option| option.key() == key)
+        {
             return PickerOutcome::Ignore;
         }
-        let Some(index) = self.catalog.options.iter().position(|option| option.key() == key) else {
+        let Some(index) = self
+            .catalog
+            .options
+            .iter()
+            .position(|option| option.key() == key)
+        else {
             return PickerOutcome::Ignore;
         };
         self.focus_row(index, self.visible.start);
@@ -515,10 +533,7 @@ impl ModelPickerState {
         // Avoid cloning the range - iterate directly
         let labels = (self.visible.start..self.visible.end)
             .map(|index| match self.catalog.options.get(index) {
-                Some(option) => (
-                    single_line(&option.label),
-                    self.selected == Some(index),
-                ),
+                Some(option) => (single_line(&option.label), self.selected == Some(index)),
                 None => (String::new(), false),
             })
             .collect::<Vec<_>>();
@@ -954,7 +969,12 @@ mod tests {
         assert_eq!(selected.model.as_deref(), Some("same"));
         assert_eq!(selected.provider_id.as_deref(), Some("b"));
         assert_eq!(selected.origin, ModelPickerOrigin::SlashCommand);
-        assert_eq!(select(&mut picker, PickerInput::Numeric("1".into())).provider_id.as_deref(), Some("a"));
+        assert_eq!(
+            select(&mut picker, PickerInput::Numeric("1".into()))
+                .provider_id
+                .as_deref(),
+            Some("a")
+        );
     }
 
     #[test]
@@ -1009,9 +1029,21 @@ mod tests {
             assert!(picker.visible.contains(&index));
         }
         picker.toggled_effort = true;
-        assert!(select(&mut picker, PickerInput::Numeric("2".into())).selected_effort.is_some());
-        assert!(select(&mut picker, PickerInput::Numeric("3".into())).selected_effort.is_none());
-        assert!(select(&mut picker, PickerInput::Accept).selected_effort.is_none());
+        assert!(
+            select(&mut picker, PickerInput::Numeric("2".into()))
+                .selected_effort
+                .is_some()
+        );
+        assert!(
+            select(&mut picker, PickerInput::Numeric("3".into()))
+                .selected_effort
+                .is_none()
+        );
+        assert!(
+            select(&mut picker, PickerInput::Accept)
+                .selected_effort
+                .is_none()
+        );
         picker.apply(PickerInput::Previous);
         assert_eq!(picker.focused, Some(1));
         assert_eq!(picker.focus_key("dup\0d"), PickerOutcome::Ignore);
@@ -1023,7 +1055,10 @@ mod tests {
     #[test]
     fn navigation_always_keeps_the_focused_physical_row_visible() {
         let mut options = vec![option(Some("first"), Some("f"), EffortLevel::High)];
-        options.extend(std::iter::repeat_n(option(Some("dup"), Some("d"), EffortLevel::High), 12));
+        options.extend(std::iter::repeat_n(
+            option(Some("dup"), Some("d"), EffortLevel::High),
+            12,
+        ));
         options.push(option(Some("last"), Some("l"), EffortLevel::Low));
         let mut picker = ModelPickerState::new(
             ModelPickerCatalog {
@@ -1035,7 +1070,12 @@ mod tests {
             ModelPickerOrigin::SlashCommand,
         );
         assert_eq!(picker.focused, Some(13));
-        for input in [PickerInput::Next, PickerInput::Previous, PickerInput::PageUp, PickerInput::PageDown] {
+        for input in [
+            PickerInput::Next,
+            PickerInput::Previous,
+            PickerInput::PageUp,
+            PickerInput::PageDown,
+        ] {
             for _ in 0..15 {
                 picker.apply(input.clone());
                 let focus = picker.focused.unwrap();

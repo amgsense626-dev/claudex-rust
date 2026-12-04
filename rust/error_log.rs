@@ -1,4 +1,3 @@
-﻿
 //! `src/utils/log.ts`'s in-memory error ring and error-log sink contract.
 //!
 //! Legacy keeps the last 100 errors in `inMemoryErrorLog` (`log.ts:63-84`),

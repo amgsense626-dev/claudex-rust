@@ -1,4 +1,3 @@
-﻿
 //! Legacy tool-progress payloads (D7).
 //!
 //! Legacy carries a `data` object on every in-process `progress` message

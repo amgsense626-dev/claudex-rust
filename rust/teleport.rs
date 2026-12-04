@@ -1,4 +1,3 @@
-﻿
 //! `teleport` subsystem -- offline-testable core, ported from
 //! `src/utils/teleport/` (api.ts, environments.ts, environmentSelection.ts,
 //! gitBundle.ts; 851 legacy lines, zero prior Rust owner).
@@ -781,8 +780,13 @@ pub struct EnvironmentListResponse {
 pub enum EnvironmentsFetchOutcome {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Ok(Vec<EnvironmentResource>),
-    Status { status: u16, status_text: String },
-    Transport { message: String },
+    Status {
+        status: u16,
+        status_text: String,
+    },
+    Transport {
+        message: String,
+    },
 }
 
 /// `environments.ts:47-69`. Note the legacy structure: the inner non-200
@@ -6039,7 +6043,9 @@ mod tests {
         assert!(outcome.file_id.is_empty());
         assert_eq!(
             outcome.error.as_deref(),
-            Some("Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable.")
+            Some(
+                "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable."
+            )
         );
         let _ = server.finish();
     }

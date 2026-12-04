@@ -1,4 +1,3 @@
-﻿
 //! Offline-testable core of `src/services/PromptSuggestion/` -- the whole of
 //! `promptSuggestion.ts` plus the pure decision layer of `speculation.ts`.
 //!

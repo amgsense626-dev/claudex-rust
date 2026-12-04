@@ -1,4 +1,3 @@
-﻿
 //! WebSearch: query a search backend and format the hits.
 //!
 //! Ported from `src/tools/WebSearchTool/WebSearchTool.ts` and

@@ -1,4 +1,3 @@
-﻿
 //! Team and mailbox state for `TeamCreate`, `TeamDelete` and `SendMessage`.
 //!
 //! Ported from `src/utils/swarm/teamHelpers.ts`, `src/utils/teammateMailbox.ts`

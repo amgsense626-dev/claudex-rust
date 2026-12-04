@@ -1,4 +1,3 @@
-﻿
 //! Remote-control bridge HTTP/API surface.
 //!
 //! Port of the two legacy wire layers:

@@ -25,7 +25,6 @@
 //! missed one: the checkpoint store would carry a backup for a path the command
 //! never wrote.
 
-
 use super::bash_semantics::{
     ShellToken, parse_sed_edit_command, parse_shell_tokens, preserve_env, shell_write_targets,
     split_command_deprecated,

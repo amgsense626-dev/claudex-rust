@@ -1,4 +1,3 @@
-﻿
 //! Port of `src/utils/memoryFileDetection.ts` (289 L) plus
 //! `src/tools/BashTool/commentLabel.ts` (13 L).
 //!

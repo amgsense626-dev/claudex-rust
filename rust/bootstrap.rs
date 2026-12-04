@@ -1,4 +1,3 @@
-﻿
 //! Early dispatch and lifecycle bootstrap helpers.
 //!
 //! This module does not start services by itself. It classifies argv before

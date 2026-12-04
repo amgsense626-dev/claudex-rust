@@ -1,4 +1,3 @@
-﻿
 //! MCP JSON-RPC transport, tool registry, and resource access.
 //!
 //! The module keeps protocol details here: callers receive normalized tool
@@ -12776,10 +12775,7 @@ impl McpRegistry {
                              The tool from `{}` will be inaccessible. \
                              Rename one of the conflicting servers in your MCP configuration \
                              to resolve this.",
-                            definition.name,
-                            definition.server,
-                            existing.server,
-                            definition.server,
+                            definition.name, definition.server, existing.server, definition.server,
                         );
                     }
                     self.collisions.push(McpToolCollision {
@@ -25978,8 +25974,8 @@ mod tests {
     use super::*;
     use crate::api::{ApiClient, RetryPolicy};
     use crate::command_registry::McpPromptSource as _;
-    use crate::provider_types::ApiFormat;
     use crate::hooks::ProcessHooks;
+    use crate::provider_types::ApiFormat;
     use base64::Engine as _;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     #[test]

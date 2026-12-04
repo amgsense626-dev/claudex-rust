@@ -1,4 +1,3 @@
-﻿
 //! `src/bridge/trustedDevice.ts` — trusted-device token source for bridge
 //! (remote-control) sessions.
 //!

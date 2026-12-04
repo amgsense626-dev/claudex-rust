@@ -1,4 +1,4 @@
-﻿//! The narrative-section half of `/insights`.
+//! The narrative-section half of `/insights`.
 //!
 //! Legacy spends one model call per report section and runs the seven
 //! independent prompts concurrently (`INSIGHT_SECTIONS`,
@@ -37,7 +37,6 @@
 //! `insights.ts:1163-1200`) that the numeric [`super::FacetCounts`] rollup
 //! does not retain. Legacy caps the three facet lists it quotes at 50 / 20 /
 //! 15 (`:1617-1632`); the caps are repeated here.
-
 
 use std::collections::BTreeMap;
 

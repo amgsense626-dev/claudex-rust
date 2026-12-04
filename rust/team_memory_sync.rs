@@ -1,4 +1,4 @@
-﻿//! Team memory sync service — the `src/services/teamMemorySync/` port that
+//! Team memory sync service — the `src/services/teamMemorySync/` port that
 //! `rust/team_secret_scanner.rs` did not already cover.
 //!
 //! Legacy: `index.ts` (1,164 L) + `types.ts` (146 L) + `watcher.ts` (365 L) +
@@ -69,7 +69,6 @@
 //!   (`teamMemPaths.ts:265-284`): null bytes, percent-encoded traversal, NFKC
 //!   traversal, backslashes, absolute paths, `..` escapes and symlink escapes
 //!   are all refused. A refused key is skipped; it never aborts the batch.
-
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};

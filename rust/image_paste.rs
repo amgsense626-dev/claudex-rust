@@ -1,4 +1,3 @@
-﻿
 //! Clipboard image paste — the missing exports of `src/utils/imagePaste.ts`.
 //!
 //! Ported here: `hasImageInClipboard`, `getImageFromClipboard`,

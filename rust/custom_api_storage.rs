@@ -1,4 +1,3 @@
-﻿
 //! Custom-API provider storage - the pure decision core of
 //! `src/utils/customApiStorage.ts` (355 physical lines).
 //!

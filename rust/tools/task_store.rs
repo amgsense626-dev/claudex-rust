@@ -1,4 +1,3 @@
-﻿
 //! The file-backed task list behind `TaskCreate`, `TaskGet`, `TaskList` and
 //! `TaskUpdate`.
 //!

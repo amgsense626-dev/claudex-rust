@@ -1,4 +1,4 @@
-﻿//! Subagent definitions, tool resolution, and execution.
+//! Subagent definitions, tool resolution, and execution.
 //!
 //! Ports `src/tools/AgentTool/`:
 //!
@@ -9402,8 +9402,8 @@ mod tests {
 
     #[test]
     fn agent_definitions_without_a_model_name_route_by_tier_and_alias() {
-        use crate::provider_types::ProviderKind;
         use crate::config::{ApiFormat, Settings};
+        use crate::provider_types::ProviderKind;
 
         let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
         let dir = tempfile::tempdir().unwrap();

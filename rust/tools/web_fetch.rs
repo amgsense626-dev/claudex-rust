@@ -1,4 +1,3 @@
-﻿
 //! WebFetch: fetch a URL, convert HTML to Markdown, and answer a prompt about
 //! the content.
 //!

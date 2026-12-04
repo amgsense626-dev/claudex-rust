@@ -1,4 +1,3 @@
-﻿
 //! `Config`: read and write the two persisted configuration files.
 //!
 //! Ported from `src/tools/ConfigTool/ConfigTool.ts` plus

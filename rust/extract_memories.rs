@@ -1,4 +1,3 @@
-﻿
 //! Turn-end memory extraction — the `src/services/extractMemories/` lifecycle.
 //!
 //! Port of `extractMemories.ts` (615 raw lines) plus `prompts.ts` (154). The

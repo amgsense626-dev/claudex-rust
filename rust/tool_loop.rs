@@ -1,4 +1,3 @@
-﻿
 //! Provider-neutral tool dispatch: permission decisions, scheduling and result
 //! normalization.
 //!

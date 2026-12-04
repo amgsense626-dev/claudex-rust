@@ -1,4 +1,4 @@
-﻿//! Memory consolidation ("auto dream") — pure decision core plus the wired
+//! Memory consolidation ("auto dream") — pure decision core plus the wired
 //! turn-end driver.
 //!
 //! Port of `src/services/autoDream/` (`autoDream.ts` 324 physical lines,
@@ -28,7 +28,6 @@
 //! `autoDream.ts:5-8` documents the order this file reproduces: time gate,
 //! then session gate, then lock. The enabled gate runs ahead of all of them at
 //! `autoDream.ts:128`.
-
 
 use serde_json::Value;
 

@@ -1,4 +1,3 @@
-﻿
 //! TodoWrite: the session task checklist.
 //!
 //! Behaviour mirrors `src/tools/TodoWriteTool/TodoWriteTool.ts`: the whole list

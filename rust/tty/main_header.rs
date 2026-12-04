@@ -1,4 +1,4 @@
-﻿//! The session identity shown above the first prompt: version, model and working directory.
+//! The session identity shown above the first prompt: version, model and working directory.
 
 const MODEL_PREFIX: &str = "Model   ";
 const PROJECT_PREFIX: &str = "Project ";
@@ -233,14 +233,7 @@ mod tests {
     #[test]
     fn git_badge_appends_branch_and_modified_count_to_the_project_row() {
         assert_eq!(
-            rows_with(
-                "1",
-                "Sonnet 4.6",
-                r"E:\work",
-                None,
-                Some("main ±3"),
-                100
-            )[2],
+            rows_with("1", "Sonnet 4.6", r"E:\work", None, Some("main ±3"), 100)[2],
             r"Project E:\work · main ±3"
         );
         // Clean tree: branch name only.

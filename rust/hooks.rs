@@ -1,4 +1,3 @@
-﻿
 //! Hook configuration, matching, and execution.
 //!
 //! This module owns the whole hook pipeline that the legacy TypeScript

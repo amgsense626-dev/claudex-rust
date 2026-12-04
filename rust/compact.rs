@@ -1,4 +1,3 @@
-﻿
 // Pure context-window / compaction decision math + the byte-exact summary
 // prompt, ported from `src/services/compact/`.
 //
@@ -2107,6 +2106,27 @@ pub fn warning_state_for_process(
     )
 }
 
+/// Count tokens in a ToolResult, handling both `content` string and `content_blocks` array.
+/// Mirrors the token counting logic from `calculate_tool_result_tokens` and
+/// `tool_result_budget.rs:233-258`.
+fn count_tool_result_tokens(result: &crate::tools::ToolResult) -> i64 {
+    match &result.content_blocks {
+        Some(blocks) => blocks.iter().fold(0i64, |total, block| {
+            let tokens = match block.get("type").and_then(Value::as_str) {
+                Some("text") => block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(rough_token_count)
+                    .unwrap_or(0),
+                Some("image") | Some("document") => IMAGE_MAX_TOKEN_SIZE,
+                _ => 0,
+            };
+            total.saturating_add(tokens)
+        }),
+        None => rough_token_count(&result.content),
+    }
+}
+
 /// Return the padded token estimate (`estimateMessageTokens`) of a live
 /// `RichMessage` slice.
 ///
@@ -2140,7 +2160,7 @@ pub fn estimate_rich_messages_tokens(messages: &[crate::api::RichMessage]) -> i6
                     }
                     // `Some(Text)` and the empty-content `None` arm both round
                     // the string length; the empty string is 0 either way.
-                    ContentBlock::ToolResult(result) => rough_token_count(&result.content),
+                    ContentBlock::ToolResult(result) => count_tool_result_tokens(result),
                     ContentBlock::ToolReferences { .. }
                     | ContentBlock::InstructionAttachment { .. } => 0,
                 };
@@ -2198,9 +2218,10 @@ pub fn maybe_time_based_microcompact(
                 {
                     // The old estimate cloned the whole result body into an
                     // `EstimatorBlock` just to measure it before overwriting it.
-                    // A text result's estimate is exactly `rough_token_count`.
-                    tokens_saved = tokens_saved.saturating_add(rough_token_count(&result.content));
+                    // Count both `content` and `content_blocks` before clearing.
+                    tokens_saved = tokens_saved.saturating_add(count_tool_result_tokens(result));
                     result.content = TIME_BASED_MC_CLEARED_MESSAGE.to_owned();
+                    result.content_blocks = None;
                     cleared_count += 1;
                 }
             }

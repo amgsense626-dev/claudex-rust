@@ -1,4 +1,4 @@
-﻿//! Ink-compatible renderer: a port of `src/ink/{screen,output,log-update,
+//! Ink-compatible renderer: a port of `src/ink/{screen,output,log-update,
 //! terminal,optimizer}.ts`.
 //!
 //! The legacy TUI is React/Ink. Its terminal bytes come from a pipeline that is
@@ -19,7 +19,6 @@
 //! freshly painted frame), React reconciliation, and Yoga layout. The first
 //! production caller converts the existing viewport buffer into styled runs, so
 //! the layout half stays where it is until the component tree is ported.
-
 
 use std::collections::{HashMap, HashSet};
 

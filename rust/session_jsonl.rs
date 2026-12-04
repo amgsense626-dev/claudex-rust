@@ -1,4 +1,3 @@
-﻿
 //! Legacy JSONL transcript model, read-only discovery, and loss-aware import.
 //!
 //! Three entry points share one parser:
@@ -472,12 +471,13 @@ impl TranscriptEntry {
                             .and_then(|item| item.get("content"))
                             .and_then(Value::as_array)
                             .filter(|items| {
-                                native_mirror || items.iter().any(|item| {
-                                    matches!(
-                                        item["type"].as_str(),
-                                        Some("image") | Some("document")
-                                    )
-                                })
+                                native_mirror
+                                    || items.iter().any(|item| {
+                                        matches!(
+                                            item["type"].as_str(),
+                                            Some("image") | Some("document")
+                                        )
+                                    })
                             })
                             .cloned();
                         blocks.push(ContentBlock::ToolResult(ToolResult {
@@ -4455,7 +4455,8 @@ pub fn import(path: &Path, requested_id: Option<&str>) -> Result<Session> {
     // Legacy transcripts have no wire-format field. Only adopt the native
     // provenance when every provider-specific entry on this branch agrees.
     // Older or mixed histories retain the conservative legacy replay policy.
-    let mut formats = entries.iter()
+    let mut formats = entries
+        .iter()
         .filter(|entry| entry.carries_replay_state())
         .map(TranscriptEntry::mirror_format);
     if let Some(Some(format)) = formats.next()
@@ -5662,10 +5663,12 @@ fn legacy_turn_lines(
     let mut first_user_text: Option<String> = None;
 
     for turn in turns {
-        let has_tool_result = turn
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }));
+        let has_tool_result = turn.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }
+            )
+        });
         // Legacy logs one `enqueue` (with the queued value) and one `dequeue`
         // for every command that passes through `messageQueueManager`
         // (`logOperation`, `messageQueueManager.ts:31-42`), and both records
@@ -5722,7 +5725,9 @@ fn legacy_turn_lines(
             .push(("sessionId".to_owned(), json!(&session.id)));
         entry.fields.push(("version".to_owned(), json!(version)));
         if let Some(format) = session.metadata.rich_provider {
-            entry.fields.push(("claudexApiFormat".to_owned(), json!(format)));
+            entry
+                .fields
+                .push(("claudexApiFormat".to_owned(), json!(format)));
         }
         if let Some(branch) = git_branch {
             entry.fields.push(("gitBranch".to_owned(), json!(branch)));
@@ -6076,10 +6081,12 @@ fn find_last_newline_before(file: &mut fs::File, before: u64) -> Result<Option<u
 fn first_user_text_over_turns(turns: &[RichMessage]) -> Option<String> {
     let mut first = None;
     for turn in turns {
-        let has_tool_result = turn
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }));
+        let has_tool_result = turn.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }
+            )
+        });
         if turn.role == "user"
             && !has_tool_result
             && !is_local_command_turn(turn)

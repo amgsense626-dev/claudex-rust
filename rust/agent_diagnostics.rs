@@ -1,4 +1,4 @@
-﻿//! Agent diagnostics and reporting system
+//! Agent diagnostics and reporting system
 //!
 //! Provides comprehensive diagnostic reports combining lifecycle state,
 //! execution metrics, health status, and actionable recommendations.
@@ -13,7 +13,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::agent_execution::{AgentExecutionContext, AgentExecutor, ResourceLimits, limit_reached_many};
+use crate::agent_execution::{
+    AgentExecutionContext, AgentExecutor, ResourceLimits, limit_reached_many,
+};
 use crate::agent_health::{CompositeHealthCheck, HealthMonitor, HealthStatus};
 use crate::agent_lifecycle::{AgentLifecycleManager, AgentLifecycleState};
 use crate::agent_metrics::{AgentSystemSummary, MetricsCollector, MetricsSnapshot};
@@ -1041,12 +1043,12 @@ mod tests {
     /// per-response one, so twenty 1 000-token turns must all be accepted.
     #[test]
     fn a_healthy_multi_turn_run_is_not_killed_by_its_cumulative_output() {
-        let runtime = Arc::new(Mutex::new(
-            AgentRuntimeMonitor::new().with_resource_limits(ResourceLimits {
+        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
+            ResourceLimits {
                 max_output_tokens: Some(16_000),
                 ..ResourceLimits::default()
-            }),
-        ));
+            },
+        )));
         let monitor =
             AgentRuntimeMonitor::start(&runtime, &request("agent-budget")).expect("start");
         for _ in 0..20 {

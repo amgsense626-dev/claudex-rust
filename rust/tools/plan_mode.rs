@@ -1,4 +1,3 @@
-﻿
 //! EnterPlanMode and ExitPlanMode: the plan-mode lifecycle tools.
 //!
 //! Ported from `src/tools/EnterPlanModeTool/EnterPlanModeTool.ts` and

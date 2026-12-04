@@ -1,4 +1,3 @@
-
 //! `send_user_file`: file-delivery communication channel (sibling of `Brief`).
 //!
 //! Legacy name and wiring, measured from the restored tree:

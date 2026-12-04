@@ -1,4 +1,3 @@
-﻿
 //! `RemoteTrigger` — legacy `src/tools/RemoteTriggerTool/` (3 files, 181 lines).
 //!
 //! ## Gate status (this is why the matrix row reads `no`)

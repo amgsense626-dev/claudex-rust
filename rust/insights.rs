@@ -1,4 +1,3 @@
-﻿
 //! `/insights` — the whole of `src/commands/insights.ts`, model calls included.
 //!
 //! Legacy's handler scans every transcript under `<config home>/projects`,
