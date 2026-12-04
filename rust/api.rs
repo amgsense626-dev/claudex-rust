@@ -7380,7 +7380,7 @@ impl ApiClient {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(request_timeout())
             .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(2)
+            .pool_max_idle_per_host(20)
             .user_agent(user_agent())
             .build()
             .ok()?;
@@ -8373,7 +8373,7 @@ fn http_client_builder(timeout: Duration) -> Result<reqwest::blocking::ClientBui
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
         .pool_idle_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(2)
+        .pool_max_idle_per_host(20)
         .user_agent(user_agent());
     if let Some(proxy) = explicit_proxy()? {
         builder = builder.proxy(proxy);

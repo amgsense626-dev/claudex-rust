@@ -338,7 +338,8 @@ pub enum ToolExecutionStrategy {
 
 impl Default for ToolExecutionStrategy {
     fn default() -> Self {
-        Self::Sequential
+        // Enable parallel execution with reasonable concurrency for I/O-bound tool operations
+        Self::Parallel { max_concurrent: 20 }
     }
 }
 

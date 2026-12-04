@@ -2927,7 +2927,7 @@ where
 /// for the listener, which is why the count is 2.
 pub fn block_on_chrome_native_host(config: ChromeHostConfig) -> std::io::Result<ChromeHostRun> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(16)
         .enable_all()
         .build()
         .map_err(std::io::Error::other)?;
