@@ -29,6 +29,10 @@ module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
+[lib]
+name = "claudex"
+path = "rust/lib.rs"
+
 [[bin]]
 name = "claudex"
 path = "rust/main.rs"
