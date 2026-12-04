@@ -247,14 +247,14 @@ pub fn limit_exceeded(error: &anyhow::Error) -> Option<&AgentLimitExceeded> {
 }
 
 /// One limit stop. The Display text is the limit's own message.
-fn limit_reached(limit: ResourceLimitExceeded) -> anyhow::Error {
+pub fn limit_reached(limit: ResourceLimitExceeded) -> anyhow::Error {
     anyhow::Error::new(AgentLimitExceeded::new(limit))
 }
 
 /// A limit stop carrying several violations keeps the joined message as the
 /// outer context while the FIRST violation stays typed (the limit is what the
 /// caller classifies on; the text keeps every violated bound visible).
-fn limit_reached_many(violations: &[ResourceLimitExceeded]) -> anyhow::Error {
+pub fn limit_reached_many(violations: &[ResourceLimitExceeded]) -> anyhow::Error {
     // Unreachable from both callers (they only call this with a non-empty
     // `critical_violations`), but a defensive arm must not invent a limit.
     let Some(first) = violations.first() else {

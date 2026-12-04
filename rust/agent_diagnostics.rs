@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::agent_execution::{AgentExecutionContext, AgentExecutor, ResourceLimits};
+use crate::agent_execution::{AgentExecutionContext, AgentExecutor, ResourceLimits, limit_reached_many};
 use crate::agent_health::{CompositeHealthCheck, HealthMonitor, HealthStatus};
 use crate::agent_lifecycle::{AgentLifecycleManager, AgentLifecycleState};
 use crate::agent_metrics::{AgentSystemSummary, MetricsCollector, MetricsSnapshot};
@@ -888,13 +888,7 @@ fn ensure_limits_and_health(
 ) -> Result<()> {
     let limits = context.check_limits()?;
     if !limits.critical_violations.is_empty() {
-        let messages = limits
-            .critical_violations
-            .iter()
-            .map(|limit| limit.message())
-            .collect::<Vec<_>>()
-            .join("; ");
-        bail!("{messages}");
+        return Err(limit_reached_many(&limits.critical_violations));
     }
     let Some(monitor) = runtime.health.get_mut(agent_id) else {
         bail!("health monitor for {agent_id} is missing");
