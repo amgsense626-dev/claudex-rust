@@ -1424,7 +1424,7 @@ impl ExtractionExecutor for SubagentExtractionExecutor {
         let settings = self.settings.clone();
         let factory = crate::api::subagent_runner::client_factory(
             settings.clone(),
-            Some(crate::api::oauth_refresher_for(&settings.config_dir)),
+            Some(crate::api::oauth_refresher_for(&settings.state_dir)),
             self.signer.clone(),
             None,
         );

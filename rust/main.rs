@@ -2476,7 +2476,10 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         None => ApiClient::new(settings.clone())?,
     }
     .with_fast_mode(Some(persisted_fast_mode));
-    let credential_refresher = api::oauth_refresher_for(&settings.config_dir);
+    // Refresh PERSISTS `oauth.json`, so it targets the writable home, not the
+    // `--settings` document root (`settings.config_dir`). See
+    // `config::Settings::state_dir`.
+    let credential_refresher = api::oauth_refresher_for(&settings.state_dir);
     client.enable_oauth_refresh_with(credential_refresher.clone());
     if interactive_flow && session_state.locator.is_some() {
         let db_path = sandbox_paths.claudex_home.join("command_history.db");
@@ -2584,8 +2587,11 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // per-process temp directory. A `plansDirectory` setting is honored through
     // `plans::plans_directory` — including legacy's "must stay in the project"
     // traversal guard — instead of being silently ignored.
+    // Plan files are durable state under the claudex home, never beside a
+    // `--settings` document. The `plansDirectory` setting can still relocate
+    // them, but the default root must not follow the document.
     let plans_directory = plans::plans_directory(
-        &settings.config_dir,
+        &settings.state_dir,
         &sandbox_paths.cwd,
         sandbox_merged
             .get("plansDirectory")
@@ -2660,10 +2666,12 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         .as_ref()
         .map(|session| session.id.clone())
     {
+        // File-history snapshots are durable state under the claudex home; a
+        // `--settings` document root must not host `file-history/`.
         install_file_history(
             &mut registry,
             &session_state,
-            &settings.config_dir,
+            &settings.state_dir,
             session_is_non_interactive(&options, io::stdout().is_terminal()),
         );
         client.set_session_id(session_id.clone());
@@ -4253,7 +4261,7 @@ fn install_child_runner(
     let fast_mode = persisted_fast_mode_intent();
     let refresher = client
         .credential_refresher()
-        .unwrap_or_else(|| api::oauth_refresher_for(&settings.config_dir));
+        .unwrap_or_else(|| api::oauth_refresher_for(&settings.state_dir));
     let child_factory = api::subagent_runner::client_factory(
         settings.clone(),
         Some(refresher.clone()),
@@ -4431,7 +4439,7 @@ impl auto_dream::DreamExecutor for DreamChildExecutor {
         let fast_mode = persisted_fast_mode_intent();
         let dream_factory = api::subagent_runner::client_factory(
             settings.clone(),
-            Some(api::oauth_refresher_for(&self.settings.config_dir)),
+            Some(api::oauth_refresher_for(&self.settings.state_dir)),
             self.signer.clone(),
             None,
         );
@@ -5653,7 +5661,10 @@ fn turn_credentials_present(options: &Options, client: &ApiClient) -> bool {
         // `Settings::load` already accepted.
         return true;
     };
-    let config_dir = auth::config_dir().unwrap_or_else(|_| settings.config_dir.clone());
+    // The stored `oauth.json` lives in the writable home; fall back to the
+    // resolved state root (not the `--settings` document root) when
+    // `auth::config_dir()` cannot answer.
+    let config_dir = auth::config_dir().unwrap_or_else(|_| settings.state_dir.clone());
     // Only a SELECTED PROVIDER PROFILE is a custom endpoint in legacy's sense.
     // `settings.provider` also becomes `Some` for an explicit `--provider`
     // family on the default first-party endpoint, where a generic
@@ -6068,7 +6079,10 @@ fn persist_provider_api_key(options: &Options, provider_id: &str, api_key: &str)
         config::ProviderCatalogBackend::Doge => config::doge_custom_provider_root()
             .context("cannot locate the Doge provider store (set CLAUDE_CONFIG_DIR)")?,
         config::ProviderCatalogBackend::Native => {
-            Settings::load_for_interactive(options)?.config_dir
+            // The key is PERSISTED here (`config.json` / `.credentials.json`),
+            // so it belongs in the writable home. A `--settings` document root
+            // is for reading only and must not receive a stored credential.
+            Settings::load_for_interactive(options)?.state_dir
         }
     };
     let global_path = root.join(match catalog.backend {
@@ -6495,7 +6509,7 @@ fn handle_action(
             install_file_history(
                 registry,
                 state,
-                &client.settings_snapshot().config_dir,
+                &client.settings_snapshot().state_dir,
                 session_is_non_interactive(options, io::stdout().is_terminal()),
             );
             registry.history = history;
@@ -6703,7 +6717,7 @@ fn handle_action(
             install_file_history(
                 registry,
                 state,
-                &client.settings_snapshot().config_dir,
+                &client.settings_snapshot().state_dir,
                 session_is_non_interactive(options, io::stdout().is_terminal()),
             );
             println!(
@@ -7522,7 +7536,7 @@ fn handle_action(
             install_file_history(
                 registry,
                 state,
-                &client.settings_snapshot().config_dir,
+                &client.settings_snapshot().state_dir,
                 session_is_non_interactive(options, io::stdout().is_terminal()),
             );
             tty::clear_transcript();
@@ -9534,6 +9548,7 @@ mod fast_path_tests {
             bearer_auth: false,
             headers: Default::default(),
             config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
             data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
         };
         let client = ApiClient::new(settings).unwrap();
@@ -10110,6 +10125,7 @@ mod fast_path_tests {
             bearer_auth: false,
             headers: Default::default(),
             config_dir: fixture.path().to_path_buf(),
+            state_dir: fixture.path().to_path_buf(),
             data_dir: fixture.path().to_path_buf(),
         };
         let client = api::ApiClient::new(settings)
@@ -11682,6 +11698,7 @@ mod hook_runner_wiring_tests {
                 max_tokens: None,
                 headers: Default::default(),
                 config_dir: Default::default(),
+                state_dir: Default::default(),
                 data_dir: Default::default(),
             })
             .unwrap()
@@ -23114,7 +23131,7 @@ impl SessionState {
         let mut session = session;
         if let (Some(current), Some(message_count)) = (&mut session, options.rewind_to) {
             if let Ok(mut history) =
-                file_history::FileHistory::open(&settings.config_dir, &current.id, cwd.clone())
+                file_history::FileHistory::open(&settings.state_dir, &current.id, cwd.clone())
             {
                 restore_legacy_file_history(&mut history, current);
                 let _ = history.rewind(&format!("message-count-{message_count}"));
@@ -23404,6 +23421,7 @@ mod command_queue_turn_tests {
             bearer_auth: false,
             headers: Default::default(),
             config_dir: dir.join("config"),
+            state_dir: dir.join("config"),
             data_dir: dir.join("data"),
         }
     }
@@ -24255,6 +24273,7 @@ mod command_queue_turn_tests {
             bearer_auth: false,
             headers: Default::default(),
             config_dir: dir.path().join("config"),
+            state_dir: dir.path().join("config"),
             data_dir: dir.path().join("data"),
         })
         .expect("client");

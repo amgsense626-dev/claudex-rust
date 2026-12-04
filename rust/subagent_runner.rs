@@ -1105,7 +1105,7 @@ impl SubagentRunnerImpl {
             request.model_from_agent_selector,
             &parent_model,
             client.provider(),
-            &self.settings.config_dir,
+            &self.settings.state_dir,
         )?;
         if model != client.model() {
             client.set_model(model)?;
@@ -4498,6 +4498,7 @@ mod tests {
             bearer_auth: true,
             headers: Default::default(),
             config_dir: data_dir.clone(),
+            state_dir: data_dir.clone(),
             data_dir,
         }
     }

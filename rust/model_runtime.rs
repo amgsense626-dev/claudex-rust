@@ -2657,6 +2657,7 @@ mod tests {
             bearer_auth: false,
             headers: BTreeMap::new(),
             config_dir: root.join("rust"),
+            state_dir: root.join("rust"),
             data_dir: root.join("data"),
         }
     }
@@ -3778,6 +3779,7 @@ mod tests {
                     bearer_auth: false,
                     headers: BTreeMap::new(),
                     config_dir: root.path().join("config"),
+                    state_dir: root.path().join("config"),
                     data_dir: root.path().join("data"),
                 },
                 kind,
@@ -4010,6 +4012,7 @@ mod tests {
             bearer_auth: true,
             headers: BTreeMap::new(),
             config_dir: root.path().join("config"),
+            state_dir: root.path().join("config"),
             data_dir: root.path().join("data"),
         };
         assert!(same_credential_scope(

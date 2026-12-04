@@ -279,22 +279,30 @@ impl Identity {
         )
     }
 
+    /// Adopt the just-completed turn's measured context and output rate.
+    ///
+    /// The live band keeps a *clone* of the idle footer, so a turn's `Usage`
+    /// events never reached the original; without this the idle prompt still
+    /// read `Output avg — tok/s` after a turn that had just measured one.
+    /// `finish` has already pinned the turn's rate, so the copy survives even
+    /// though the band is torn down moments later.
+    pub(super) fn commit_turn_usage(
+        &mut self,
+        from: &super::request_footer::RequestFooter,
+        now: std::time::Instant,
+    ) {
+        let model = self.model.clone();
+        let wire = self
+            .wire_provider
+            .unwrap_or(crate::api::ProviderKind::Anthropic);
+        let footer = self
+            .footer
+            .get_or_insert_with(|| super::request_footer::RequestFooter::new(&model, wire));
+        footer.usage.commit(&from.usage, now);
+    }
+
     fn effort_suffix(&self) -> String {
-        match &self.effort {
-            EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } => {
-                format!(" ({level} effort requested)")
-            }
-            EffortReport::Off => " (thinking off)".to_owned(),
-            // A downgrade must be visible where the user looks. Reporting only
-            // `Requested`/`Off` left `switch_only` (a gateway refused the level)
-            // and `Unavailable` silent, so the model line claimed an effort the
-            // request would not carry.
-            EffortReport::SwitchOnly => " (provider-set effort)".to_owned(),
-            EffortReport::Unavailable => " (effort unavailable)".to_owned(),
-            EffortReport::CustomBody => " (custom effort body)".to_owned(),
-            EffortReport::Budget(tokens) => format!(" ({tokens} token budget)"),
-            EffortReport::Auto => String::new(),
-        }
+        effort_suffix(&self.effort)
     }
 
     pub fn model_display(&self) -> String {
@@ -309,7 +317,7 @@ impl Identity {
     /// describes the thinking state actually sent (adaptive, budgeted, off,
     /// provider-set), not merely what the user requested.
     pub fn effort_line(&self) -> String {
-        format!("{} {}", self.effort_symbol(), self.effort.wire_label())
+        effort_line(&self.effort)
     }
 
     /// The shortest effort chip the status row can show. A narrow terminal
@@ -317,40 +325,76 @@ impl Identity {
     /// indicator entirely: the level alone (`● high`), without the
     /// `requested · /effort` prose the wide chip carries.
     pub fn effort_compact(&self) -> String {
-        format!("{} {}", self.effort_symbol(), self.effort_level())
+        effort_compact(&self.effort)
     }
 
     /// The narrowest form: the symbol alone, e.g. `●`. Only shown when the
     /// terminal cannot fit [`Self::effort_compact`].
     pub fn effort_badge(&self) -> String {
-        self.effort_symbol().to_owned()
+        effort_symbol(&self.effort).to_owned()
     }
+}
 
-    fn effort_symbol(&self) -> &'static str {
-        match &self.effort {
-            EffortReport::Off => "⚠",
-            other => match other.requested_level() {
-                Some("low") => "○",
-                Some("medium") => "◐",
-                Some("max") => "◉",
-                Some(_) => "●",
-                None if matches!(other, EffortReport::Budget(_)) => "●",
-                _ => "○",
-            },
+/// The effort chip shared by the idle model line and the busy status row.
+///
+/// These are free functions rather than `Identity` methods because the live
+/// band holds an [`EffortReport`] (not an [`Identity`](struct.Identity)) and
+/// must show the same chip: a turn's status row and the idle footer claiming
+/// different thinking strength is the bug this factoring prevents.
+pub(super) fn effort_line(effort: &EffortReport) -> String {
+    format!("{} {}", effort_symbol(effort), effort.wire_label())
+}
+
+pub(super) fn effort_compact(effort: &EffortReport) -> String {
+    format!("{} {}", effort_symbol(effort), effort_level(effort))
+}
+
+pub(super) fn effort_badge(effort: &EffortReport) -> &'static str {
+    effort_symbol(effort)
+}
+
+fn effort_symbol(effort: &EffortReport) -> &'static str {
+    match effort {
+        EffortReport::Off => "⚠",
+        other => match other.requested_level() {
+            Some("low") => "○",
+            Some("medium") => "◐",
+            Some("max") => "◉",
+            Some(_) => "●",
+            None if matches!(other, EffortReport::Budget(_)) => "●",
+            _ => "○",
+        },
+    }
+}
+
+/// The level word the compact chip shows: the requested level when there
+/// is one, otherwise the report's own label (`auto`, `off`, `unavailable`,
+/// `custom request`, …). Keeping the label's first word means the compact
+/// chip still distinguishes "no effort sent" from "effort refused".
+fn effort_level(effort: &EffortReport) -> String {
+    effort
+        .label()
+        .split([' ', '·'])
+        .find(|word| !word.is_empty())
+        .unwrap_or("auto")
+        .to_owned()
+}
+
+fn effort_suffix(effort: &EffortReport) -> String {
+    match effort {
+        EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } => {
+            format!(" ({level} effort requested)")
         }
-    }
-
-    /// The level word the compact chip shows: the requested level when there
-    /// is one, otherwise the report's own label (`auto`, `off`, `unavailable`,
-    /// `custom request`, …). Keeping the label's first word means the compact
-    /// chip still distinguishes "no effort sent" from "effort refused".
-    fn effort_level(&self) -> String {
-        let label = self.effort.label();
-        label
-            .split([' ', '·'])
-            .find(|word| !word.is_empty())
-            .unwrap_or("auto")
-            .to_owned()
+        EffortReport::Off => " (thinking off)".to_owned(),
+        // A downgrade must be visible where the user looks. Reporting only
+        // `Requested`/`Off` left `switch_only` (a gateway refused the level)
+        // and `Unavailable` silent, so the model line claimed an effort the
+        // request would not carry.
+        EffortReport::SwitchOnly => " (provider-set effort)".to_owned(),
+        EffortReport::Unavailable => " (effort unavailable)".to_owned(),
+        EffortReport::CustomBody => " (custom effort body)".to_owned(),
+        EffortReport::Budget(tokens) => format!(" ({tokens} token budget)"),
+        EffortReport::Auto => String::new(),
     }
 }
 

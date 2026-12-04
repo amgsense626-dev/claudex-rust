@@ -41642,6 +41642,7 @@ for line in sys.stdin:
             bearer_auth: false,
             headers: Default::default(),
             config_dir: home.path().to_path_buf(),
+            state_dir: home.path().to_path_buf(),
             data_dir: home.path().join("data"),
         })
         .unwrap()

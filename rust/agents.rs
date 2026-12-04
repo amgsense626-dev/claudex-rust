@@ -9452,6 +9452,7 @@ mod tests {
                 bearer_auth: false,
                 headers: Default::default(),
                 config_dir: Default::default(),
+                state_dir: Default::default(),
                 data_dir: Default::default(),
             },
         );

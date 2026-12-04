@@ -23587,6 +23587,7 @@ mod wave_tests {
             bearer_auth: false,
             headers: Default::default(),
             config_dir: root.path().join("claudex"),
+            state_dir: root.path().join("claudex"),
             data_dir: root.path().join("data"),
         })
         .unwrap()
@@ -23644,6 +23645,7 @@ mod wave_tests {
                 bearer_auth: false,
                 headers: Default::default(),
                 config_dir: root.path().join("claudex"),
+                state_dir: root.path().join("claudex"),
                 data_dir: root.path().join("data"),
             })
             .unwrap();

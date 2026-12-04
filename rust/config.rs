@@ -200,8 +200,40 @@ pub struct Settings {
     pub api_key: String,
     pub bearer_auth: bool,
     pub headers: BTreeMap<String, String>,
+    /// The `--settings` DOCUMENT root, where the settings file was read from.
+    /// `Settings` doubles as the runtime snapshot every consumer carries, so
+    /// read-only callers (`SlashState`'s advisor lookup, the `plansDirectory`
+    /// lookup, the `availableModels` lookup) keep using this.
+    ///
+    /// Never write runtime state (`oauth.json`, `file-history/`, `plans/`) at
+    /// this path: for `--settings /tmp/x.json` it is `/tmp` and for an inline
+    /// document it is the process cwd, both outside the claudex home. Use
+    /// [`Settings::state_dir`] for that. See its doc comment for the split.
     pub config_dir: PathBuf,
+    /// The WRITABLE STATE root — always [`claudex_home`] (`$CLAUDEX_CONFIG_DIR`,
+    /// else `~/.claudex`), never derived from `--settings`. Legacy's OAuth
+    /// record, file-history backups and plan files all live under
+    /// `getClaudeConfigHomeDir()` (`src/utils/auth.ts:1327`,
+    /// `src/utils/fileHistory.ts:922`, `src/utils/plans.ts:79`), and no flag
+    /// relocates them, so a document dropped in an arbitrary directory must not
+    /// decide where tokens are persisted.
+    ///
+    /// Resolved once at resolution time rather than looked up per call site, so
+    /// every consumer reads one value and a test can override it.
+    pub state_dir: PathBuf,
     pub data_dir: PathBuf,
+}
+
+impl Settings {
+    /// The root OAuth refresh, file-history snapshots and plan files write to.
+    ///
+    /// `config_dir` is the settings DOCUMENT root and may be `/tmp` or the cwd
+    /// for a `--settings` run; `state_dir` is the canonical claudex home. This
+    /// accessor names the WRITE half explicitly so a call site that persists
+    /// cannot accidentally pick up the document root.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
 }
 
 /// Public metadata shared by provider commands and model selection. Never
@@ -355,7 +387,16 @@ impl<'a> SettingsResolver<'a> {
         session_profile: Option<&mut Option<String>>,
     ) -> Result<Settings> {
         let source = SettingsSource::from_options(self.options)?;
+        // Two roots, one resolution. `config_dir` is the settings DOCUMENT root
+        // (the `--settings` file's parent, or the cwd for an inline document),
+        // and only reads anchor at it. `state_dir` is the writable claudex home
+        // and is what OAuth refresh, file-history and plans persist under; it
+        // never follows `--settings`. See `Settings::config_dir` /
+        // `Settings::state_dir` for the full rationale.
         let config_dir = source.config_dir()?;
+        let state_dir = claudex_home().context(
+            "cannot locate the claudex home directory for writable state; set CLAUDEX_CONFIG_DIR",
+        )?;
         let file = source.read()?;
         // R3: `settings.model` must come from the merged user chain, as legacy
         // reads it (`src/utils/model/model.ts:86` via `getSettings_DEPRECATED()`).
@@ -443,24 +484,55 @@ impl<'a> SettingsResolver<'a> {
         // whole chain, and it must outrank the per-file reads rather than sit
         // beside them: those can only ever see the user source.
         let chain_model = settings_gates_allow.then_some(chain_model).flatten();
-        validate_provider_profiles(&file)?;
+        // A JSON-valid but STALE provider list (a renamed or deleted provider,
+        // duplicate ids, a malformed `api_key_env`) must not brick an
+        // interactive start: the TUI opens and `/provider` repairs the document.
+        // Headless has no repair surface, so it keeps the hard error. The same
+        // tolerance is applied to the `current_provider_id` lookup below — both
+        // bails describe the same stale document, and leaving one of them fatal
+        // would still hard-exit before the TUI.
+        match validate_provider_profiles(&file) {
+            Ok(()) => {}
+            Err(error) if allow_missing_credentials => {
+                eprintln!(
+                    "claudex: ignoring invalid provider profiles in settings ({error:#}); \
+                     repair them with /provider"
+                );
+            }
+            Err(error) => return Err(error),
+        }
         let doge_providers = self.doge_providers(&source, &file)?;
         let using_doge = doge_providers
             .as_ref()
             .is_some_and(|list| !list.entries.is_empty());
-        let native_id = if using_doge {
+        let mut native_id = if using_doge {
             None
         } else {
             selected_id.or(file.current_provider_id.as_deref())
         };
-        let profile = native_id
-            .map(|id| {
-                file.providers
-                    .iter()
-                    .find(|entry| entry.id == id)
-                    .with_context(|| format!("unknown current_provider_id: {id}"))
-            })
-            .transpose()?;
+        // An unknown `current_provider_id` (renamed/deleted since the id was
+        // written) is the same stale-document class as a bad profile list. An
+        // explicit `selected_id` still fails — that is a live request naming a
+        // row that does not exist — but a stale PERSISTED id falls back to the
+        // default route in interactive mode so startup reaches the TUI.
+        // Clearing `native_id` too keeps the fallback out of `profile_id`, the
+        // session profile and the catalog's `current_provider_id`: nothing may
+        // keep reporting a row the document no longer has.
+        let profile = match native_id {
+            None => None,
+            Some(id) => match file.providers.iter().find(|entry| entry.id == id) {
+                Some(entry) => Some(entry),
+                None if selected_id.is_none() && allow_missing_credentials => {
+                    eprintln!(
+                        "claudex: ignoring unknown current_provider_id '{id}' in settings; \
+                         falling back to the default route (repair it with /provider)"
+                    );
+                    native_id = None;
+                    None
+                }
+                None => bail!("unknown current_provider_id: {id}"),
+            },
+        };
         // `--import-legacy-providers` writes the selected profile's key into the
         // native secure sidecar rather than the settings document
         // (`legacy_config::write_secure_sidecar`). Only the default home may be
@@ -1097,6 +1169,7 @@ impl<'a> SettingsResolver<'a> {
             headers,
             data_dir,
             config_dir,
+            state_dir,
         };
         let profile_id = doge
             .as_ref()
@@ -1112,7 +1185,10 @@ impl<'a> SettingsResolver<'a> {
                 &local_policy_sources(&paths),
                 None,
             );
-            let mut catalog = self.provider_catalog()?;
+            // Same tolerance as above: an interactive resolution whose stale
+            // provider id already fell back to the default route must not now
+            // fail on the catalog lookup. Headless keeps the strict catalog.
+            let mut catalog = self.provider_catalog_tolerant(allow_missing_credentials)?;
             catalog.current_provider_id = profile_id;
             let snapshot = crate::model_tiers::AgentModelRoutes::catalog_settings(
                 &policy.settings,
@@ -1219,9 +1295,23 @@ impl<'a> SettingsResolver<'a> {
     }
 
     pub fn provider_catalog(&self) -> Result<ProviderCatalog> {
+        self.provider_catalog_tolerant(false)
+    }
+
+    /// [`Self::provider_catalog`] with the stale-document tolerance split out.
+    ///
+    /// `tolerate_stale` is the interactive session's contract: a JSON-valid
+    /// document with duplicate profile ids or an unknown `current_provider_id`
+    /// (the document was edited or a provider renamed since) must still yield a
+    /// catalog, because the picker the TUI opens on is the repair surface. The
+    /// public entry point keeps the strict behavior for every CLI command and
+    /// headless run, where a silent half-catalog would be worse than the error.
+    fn provider_catalog_tolerant(&self, tolerate_stale: bool) -> Result<ProviderCatalog> {
         let source = SettingsSource::from_options(self.options)?;
         let file = source.read()?;
-        validate_provider_profiles(&file)?;
+        if !tolerate_stale {
+            validate_provider_profiles(&file)?;
+        }
         // Imported keys live in the native sidecar, not the settings document
         // (`legacy_config::write_secure_sidecar`). `has_api_key` must see them
         // or the picker reports an imported provider as unusable.
@@ -1257,18 +1347,34 @@ impl<'a> SettingsResolver<'a> {
             });
         }
         if let Some(id) = file.current_provider_id.as_ref() {
-            if !file.providers.iter().any(|entry| &entry.id == id) {
+            if !file.providers.iter().any(|entry| &entry.id == id) && !tolerate_stale {
                 bail!("unknown current_provider_id: {id}");
             }
         }
         let mut entries = Vec::with_capacity(file.providers.len());
         for entry in &file.providers {
-            let provider = entry
+            // In tolerant mode a malformed `provider` string is the same
+            // stale-document class as duplicate ids: skip the row (its
+            // `api_format` still lets `/provider` render it) instead of
+            // failing the whole catalog the TUI is about to open on.
+            let provider = match entry
                 .provider
                 .as_deref()
                 .or(file.provider.as_deref())
                 .map(|raw| native_provider_kind(raw, Some(entry.api_format)))
-                .transpose()?;
+                .transpose()
+            {
+                Ok(kind) => kind,
+                Err(error) if tolerate_stale => {
+                    eprintln!(
+                        "claudex: ignoring provider '{}' in settings ({error:#}); \
+                         repair it with /provider",
+                        entry.id
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            };
             entries.push(ProviderCatalogEntry {
                 id: entry.id.clone(),
                 name: entry
@@ -1447,8 +1553,13 @@ impl Settings {
     ) -> Result<(Self, ProviderCatalog)> {
         let resolver = SettingsResolver::new(options);
         let mut active_id = None;
-        let settings = resolver.resolve_selection(None, None, interactive, Some(&mut active_id))?;
-        let mut catalog = resolver.provider_catalog()?;
+        let settings =
+            resolver.resolve_selection(None, None, interactive, Some(&mut active_id))?;
+        // `interactive` is the same tolerance `resolve_selection` used above:
+        // the catalog is what `/provider` will open on, so a stale profile row
+        // must render rather than abort the TUI. Headless keeps the strict
+        // catalog, where a half-read document is a real error.
+        let mut catalog = resolver.provider_catalog_tolerant(interactive)?;
         catalog.current_provider_id = active_id;
         Ok((settings, catalog))
     }
@@ -9811,6 +9922,158 @@ mod tests {
         assert_eq!(settings.api_key, "");
     }
 
+    /// A JSON-valid but STALE `current_provider_id` (a provider renamed or
+    /// deleted since the id was persisted) must not hard-exit an interactive
+    /// start: the TUI opens on the default route and `/provider` repairs the
+    /// document. Headless has no repair surface, so it keeps the error. Driven
+    /// through `load_for_session`, the startup entry point, so both the
+    /// resolved settings AND the catalog the TUI opens on are exercised.
+    #[test]
+    fn stale_current_provider_id_falls_back_interactively_but_errors_headless() {
+        let _serial = process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let legacy = dir.path().join("legacy");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        let _guard = HomeGuard::pin(&home, &legacy);
+        // The document names a row it does not define; the generic API key from
+        // `HomeGuard` still lets the default Anthropic route resolve.
+        fs::write(
+            home.join("config.json"),
+            serde_json::json!({
+                "current_provider_id": "renamed-away",
+                "providers": [
+                    {"id": "survivor", "api_format": "openai",
+                     "base_url": "http://127.0.0.1:9/v1", "model": "fixture"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let options = Options::try_parse_from(["claudex"]).unwrap();
+
+        // Headless: the stale id stays fatal.
+        let error = Settings::load_for_session(&options, false)
+            .expect_err("headless must keep refusing a stale current_provider_id")
+            .to_string();
+        assert!(error.contains("unknown current_provider_id"), "{error}");
+
+        // Interactive: it resolves to the default route instead, and the
+        // catalog reports NO active row so nothing keeps naming the dead id.
+        let (settings, catalog) = Settings::load_for_session(&options, true)
+            .expect("interactive must reach the TUI despite a stale provider id");
+        assert_eq!(settings.api_format, ApiFormat::Anthropic);
+        assert!(settings.provider.is_none());
+        assert_eq!(catalog.current_provider_id, None);
+        assert_eq!(
+            settings.state_dir(),
+            home.as_path(),
+            "state root is the claudex home"
+        );
+    }
+
+    /// Duplicate profile ids are the other stale-document shape: a JSON-valid
+    /// file `validate_provider_profiles` rejects. Interactive startup tolerates
+    /// it; headless keeps the error.
+    #[test]
+    fn duplicate_provider_ids_fall_back_interactively_but_error_headless() {
+        let _serial = process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let legacy = dir.path().join("legacy");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        let _guard = HomeGuard::pin(&home, &legacy);
+        fs::write(
+            home.join("config.json"),
+            serde_json::json!({
+                "providers": [
+                    {"id": "dup", "api_format": "openai", "model": "a"},
+                    {"id": "dup", "api_format": "openai", "model": "b"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let options = Options::try_parse_from(["claudex"]).unwrap();
+
+        let error = Settings::load_for_session(&options, false)
+            .expect_err("headless must keep refusing duplicate provider ids")
+            .to_string();
+        assert!(error.contains("provider ids must be nonempty and unique"), "{error}");
+
+        let (settings, catalog) = Settings::load_for_session(&options, true)
+            .expect("interactive must reach the TUI despite duplicate provider ids");
+        assert!(settings.provider.is_none());
+        // Both rows still render; `/provider` is the repair surface.
+        assert_eq!(catalog.providers.len(), 2);
+    }
+
+    /// The two-root split: for a `--settings` file the settings DOCUMENT root
+    /// (`Settings::config_dir`, read-only) is the file's parent, while the
+    /// WRITABLE state root (`Settings::state_dir`) is the claudex home — never
+    /// the file's parent nor the process cwd. This is what keeps OAuth refreshes,
+    /// `file-history/` and `plans/` inside `$CLAUDEX_CONFIG_DIR`.
+    #[test]
+    fn explicit_settings_file_writes_state_to_the_claudex_home_not_the_document_dir() {
+        let _serial = process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let legacy = dir.path().join("legacy");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        let _guard = HomeGuard::pin(&home, &legacy);
+        let settings_path = elsewhere.join("mine.json");
+        fs::write(
+            &settings_path,
+            r#"{"api_format":"anthropic","model":"fixture-model"}"#,
+        )
+        .unwrap();
+        let options = Options::try_parse_from([
+            "claudex",
+            "--settings",
+            settings_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let settings = Settings::load_for_interactive(&options).unwrap();
+        // The document root follows `--settings` (read side unchanged).
+        assert_eq!(settings.config_dir, elsewhere);
+        // The state root does NOT: it is the claudex home.
+        assert_eq!(settings.state_dir(), home.as_path());
+        assert_ne!(settings.state_dir(), settings.config_dir.as_path());
+    }
+
+    /// The same split for an inline `--settings '{…}'` document, whose document
+    /// root is the process cwd. The state root must still be the home, so an
+    /// inline document never scatters `file-history/` into the working tree.
+    #[test]
+    fn inline_settings_writes_state_to_the_claudex_home_not_the_cwd() {
+        let _serial = process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let legacy = dir.path().join("legacy");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        let _guard = HomeGuard::pin(&home, &legacy);
+        let options = Options::try_parse_from([
+            "claudex",
+            "--settings",
+            r#"{"api_format":"anthropic","model":"fixture-model"}"#,
+        ])
+        .unwrap();
+        let settings = Settings::load_for_interactive(&options).unwrap();
+        assert_eq!(
+            settings.config_dir,
+            env::current_dir().unwrap(),
+            "an inline document still reads relative to the cwd"
+        );
+        assert_eq!(settings.state_dir(), home.as_path());
+        assert_ne!(settings.state_dir(), settings.config_dir.as_path());
+    }
+
     /// R3: `model` must flow from the whole merged user chain, at the precedence
     /// the audit measured — legacy `~/.doge/settings.json` < native
     /// `~/.claudex/config.json` < native `~/.claudex/settings.json`. Legacy reads
@@ -12669,6 +12932,7 @@ mod tests {
             bearer_auth: false,
             headers: BTreeMap::new(),
             config_dir: PathBuf::from("."),
+            state_dir: PathBuf::from("."),
             data_dir: PathBuf::from("."),
         };
         let env_override = std::env::var("CLAUDE_CODE_MAX_OUTPUT_TOKENS").is_ok();

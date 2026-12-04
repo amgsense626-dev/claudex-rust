@@ -495,6 +495,7 @@ mod tests {
             bearer_auth: false,
             headers: Default::default(),
             config_dir: std::env::temp_dir(),
+            state_dir: std::env::temp_dir(),
             data_dir: std::env::temp_dir(),
         })
         .unwrap();

@@ -103,6 +103,23 @@ impl RequestUsage {
             usage.final_rate = Some(rate);
         }
     }
+
+    /// Carry another tracker's measured context and output rate into this one.
+    ///
+    /// The band's chrome owns a *clone* of the idle footer, so the turn's
+    /// `Usage` events land there; `restore` alone only knows the context (it
+    /// has no timing) and would leave the idle `Output avg` at `—`. `finish`
+    /// pins the turn's rate first, then this copies the pair across.
+    pub(super) fn commit(&self, from: &Self, now: Instant) {
+        let (used, rate) = from.snapshot(now);
+        let mut usage = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if used.is_some() {
+            usage.used = used;
+        }
+        if let Some(rate) = rate {
+            usage.final_rate = Some(rate);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -170,6 +187,47 @@ mod tests {
             usage.snapshot(second + std::time::Duration::from_secs(13)),
             (Some(42), Some(4.0))
         );
+    }
+
+    #[test]
+    fn a_finished_turn_commits_its_rate_and_context_into_the_idle_footer() {
+        // The idle footer the prompt reads, and the band's clone of it.
+        let mut identity = crate::tty::identity::Identity::default();
+        let band = RequestFooter::new("Balance", ProviderKind::Anthropic);
+        let start = Instant::now();
+        band.usage.begin_request(start);
+        band.usage.observe(
+            &json!({"input_tokens":7,"output_tokens":6}),
+            ProviderKind::Anthropic,
+            start,
+        );
+        let finished = start + std::time::Duration::from_secs(2);
+        band.usage.finish(finished);
+
+        // Before the commit the idle footer is the untouched default: `—`.
+        let theme = Theme::from_name("dark");
+        let effort = EffortReport::Auto;
+        let before = identity
+            .request_footer()
+            .rows(&effort, finished, 80, 4, &theme)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(before.contains("Output avg — tok/s"), "{before}");
+
+        identity.commit_turn_usage(&band, finished);
+        let after = identity
+            .request_footer()
+            .rows(&effort, finished, 80, 4, &theme)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(after.contains("Output avg 3.0 tok/s"), "{after}");
+        // `rows` collapses to the value-only form at a small row budget; both
+        // spellings carry `input + output` for the same 13.
+        assert!(after.contains("Context 13/"), "{after}");
     }
 
     #[test]

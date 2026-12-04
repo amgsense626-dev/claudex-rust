@@ -4016,6 +4016,8 @@ pub fn strip_excess_media_items(messages: &mut [Value], limit: usize) -> usize {
 ///
 /// `betaHeaders` is empty for every provider but Bedrock (`:1556-1563`), so an
 /// operator's own `anthropic_beta` reaches the body untouched outside Bedrock.
+/// (Bedrock's `betaHeaders` are read back from the body itself at the merge
+/// point in [`ApiClient::request`], after the adapter and the split have run.)
 ///
 /// Merge rules, exactly as legacy spells them:
 ///
@@ -4892,7 +4894,7 @@ impl ApiClient {
     /// stored `oauth.json` in this client's config dir, so a 401 (and a 403
     /// "token revoked") recovers instead of failing the run.
     pub fn enable_oauth_refresh(&mut self) {
-        self.enable_oauth_refresh_with(oauth_refresher_for(&self.settings.config_dir));
+        self.enable_oauth_refresh_with(oauth_refresher_for(&self.settings.state_dir));
     }
 
     /// [`Self::enable_oauth_refresh`] with an explicit refresher — the seam the
@@ -6927,12 +6929,17 @@ impl ApiClient {
         // Read the live credential, not `settings`: a refresh swaps it mid-run.
         let credential = self.credential();
         let mut request = self.http.post(endpoint.clone());
-        // The Anthropic and Vertex wires carry the model's beta list as one
-        // comma-joined `anthropic-beta` header, exactly as the legacy SDK does
-        // with the `betas` option (`claude.ts:1719`). Bedrock is excluded:
-        // legacy moves its extra-params betas into the request body
-        // (`getBedrockExtraBodyParamsBetas`) and this transport does not build
-        // that body field yet.
+        // All three Anthropic-family wires compute the same model beta list, but
+        // Bedrock splits it: legacy's `getMergedBetas` (`KR`) takes the computed
+        // list and REMOVES a small set ([`BEDROCK_BODY_BETA_HEADERS`]) from the
+        // `anthropic-beta` header, while `getBedrockExtraBodyParamsBetas`
+        // (`fR1`) re-emits exactly that set in the request BODY's
+        // `anthropic_beta` array. The Bedrock runtime ignores beta headers, so
+        // the body array is the only channel those betas have; the rest of the
+        // list still rides the header. This is the real legacy split — an
+        // earlier audit read it as "the whole list goes in the body" and that is
+        // wrong (see [`BEDROCK_BODY_BETA_HEADERS`] for the shipped-bundle
+        // evidence).
         //
         // The gates and the advisor decision are resolved OUTSIDE the branch
         // because legacy hoists them too (`claude.ts:1071-1084`) and the strip
@@ -6946,7 +6953,10 @@ impl ApiClient {
             agentic_query,
         );
         let mut betas: Vec<String> = Vec::new();
-        if matches!(self.kind, ProviderKind::Anthropic | ProviderKind::Vertex) {
+        if matches!(
+            self.kind,
+            ProviderKind::Anthropic | ProviderKind::Vertex | ProviderKind::Bedrock
+        ) {
             betas = model_betas(
                 &self.model_owned(),
                 self.kind,
@@ -6962,7 +6972,17 @@ impl ApiClient {
             if advisor.header && !betas.iter().any(|beta| beta == ADVISOR_BETA_HEADER) {
                 betas.push(ADVISOR_BETA_HEADER.to_owned());
             }
-            if providers::model_supports_effort_for_provider(&self.model_owned(), self.kind)
+            // First-party and Vertex keep the effort beta in the HEADER; Bedrock
+            // is the exception. Legacy `configureEffortParams` (`c6A`) pushes
+            // `effort-2025-11-24` into the betas list for every provider, and
+            // the Anthropic/Vertex SDK turns that list into the header. Bedrock
+            // writes the same beta into the BODY instead (`providers.rs`,
+            // `configureEffortParams`), and `getMergedBetas` never adds it to
+            // the Bedrock header — so this is gated off for Bedrock only, which
+            // leaves Anthropic and Vertex exactly as they were before Bedrock
+            // entered this branch.
+            if self.kind != ProviderKind::Bedrock
+                && providers::model_supports_effort_for_provider(&self.model_owned(), self.kind)
                 && !betas.iter().any(|beta| beta == "effort-2025-11-24")
             {
                 betas.push("effort-2025-11-24".to_owned());
@@ -6992,12 +7012,21 @@ impl ApiClient {
                     .and_then(Value::as_array)
                     .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "ToolSearch"))
             {
-                let beta = if self.kind == ProviderKind::Vertex {
-                    "tool-search-tool-2025-10-19"
-                } else {
-                    "advanced-tool-use-2025-11-20"
+                // Legacy `getToolSearchBetaHeader` (`dgq`): Vertex gets
+                // `tool-search-tool-2025-10-19`, first-party Anthropic gets
+                // `advanced-tool-use-2025-11-20`, and Bedrock gets NOTHING in
+                // the header — its request builder pushes the same
+                // `tool-search-tool` value into the body instead
+                // (`if(D&&W!=="bedrock")`), which the Bedrock adapter here
+                // already does from the serialized tool array.
+                let beta = match self.kind {
+                    ProviderKind::Vertex => Some(TOOL_SEARCH_BETA_HEADER),
+                    ProviderKind::Anthropic => Some("advanced-tool-use-2025-11-20"),
+                    _ => None,
                 };
-                if !betas.iter().any(|value| value == beta) {
+                if let Some(beta) = beta
+                    && !betas.iter().any(|value| value == beta)
+                {
                     betas.push(beta.to_owned());
                 }
             }
@@ -7048,6 +7077,17 @@ impl ApiClient {
             {
                 betas.push(FAST_MODE_BETA_HEADER.to_owned());
             }
+            // Bedrock's split (`getMergedBetas` / `getBedrockExtraBodyParamsBetas`):
+            // the body-array members leave the header and are written into the
+            // body's `anthropic_beta`, where the Bedrock runtime reads them.
+            // `context-management` is NOT among them: it is first-party-only in
+            // legacy (`$Q()` excludes Bedrock), so `model_betas` never computed
+            // it here in the first place.
+            if self.kind == ProviderKind::Bedrock {
+                let (body_betas, header_betas) = split_bedrock_body_betas(betas);
+                betas = header_betas;
+                merge_bedrock_body_betas(&mut wire_body, body_betas);
+            }
             if !betas.is_empty() {
                 request = request.header("anthropic-beta", betas.join(","));
             }
@@ -7086,9 +7126,11 @@ impl ApiClient {
         }
         // Legacy's `...getExtraBodyParams(bedrockBetas)` spread (`:1729`), the
         // last body write on its side. Only Bedrock is handed beta headers
-        // (`:1556-1563`), and the list it merges is the set its body already
-        // carries (`getBedrockExtraBodyParamsBetas`, `betas.ts:369-374`), read
-        // back here from the adapter's own `anthropic_beta` field.
+        // (`:1556-1563`), and the list it merges is `getBedrockExtraBodyParamsBetas`
+        // (`fR1`). This transport already wrote that set into the body above
+        // (the split in the beta branch) — plus the effort beta the adapter
+        // wrote — so it is read back here from the body's own `anthropic_beta`
+        // field and merged, exactly as legacy reads its `bedrockBetas`.
         let extra_beta_headers: Vec<String> = if self.kind == ProviderKind::Bedrock {
             wire_body
                 .get("anthropic_beta")
@@ -7705,6 +7747,36 @@ const STRUCTURED_OUTPUTS_BETA_HEADER: &str = "structured-outputs-2025-12-15";
 /// GrowthBook-gated by `getFeatureValue_CACHED_MAY_BE_STALE('tengu_amber_json_tools', false)`
 /// (`src/utils/betas.ts:315`).
 const TOKEN_EFFICIENT_TOOLS_BETA_HEADER: &str = "token-efficient-tools-2026-03-28";
+/// The cloud-wire spelling of the tool-search beta (`tool-search-tool-2025-10-19`,
+/// legacy `getToolSearchBetaHeader`): Vertex and Bedrock use it, first-party
+/// Anthropic uses `advanced-tool-use-2025-11-20`. Also a member of
+/// [`BEDROCK_BODY_BETA_HEADERS`].
+const TOOL_SEARCH_BETA_HEADER: &str = "tool-search-tool-2025-10-19";
+
+/// Legacy `BEDROCK_EXTRA_BODY_PARAMS_BETAS` (`iv1`, shipped bundle
+/// `getAllModelBetas` / `getBedrockExtraBodyParamsBetas`): the betas legacy
+/// REMOVES from the Bedrock `anthropic-beta` header (`getMergedBetas`) and
+/// re-emits in the request BODY's `anthropic_beta` array
+/// (`getBedrockExtraBodyParamsBetas` → `getExtraBodyParams`).
+///
+/// This is the correction to an earlier audit that read the legacy behaviour as
+/// "the full computed beta list goes into the Bedrock body". It does not. The
+/// header keeps the rest (`claude-code`, `oauth`, `context-management`,
+/// `ANTHROPIC_BETAS` extras, …); only this small set moves into the body, and
+/// the header is filtered by exactly this set. Verified against the last
+/// readable legacy package (npm `@anthropic-ai/claude-code@2.1.112`):
+/// `iv1=new Set(["interleaved-thinking-2025-05-14","context-1m-2025-08-07",
+/// "tool-search-tool-2025-10-19"])`, `KR(q){let K=ZR1(q);if(bedrock)return
+/// K.filter(_=>!iv1.has(_))}` and `fR1(q){return ZR1(q).filter(_=>iv1.has(_))}`.
+///
+/// Notably `context-management-2025-06-27` is NOT here: it is first-party-only
+/// in legacy (`shouldIncludeFirstPartyOnlyBetas`, the `$Q()` predicate excludes
+/// Bedrock), so it never reaches a Bedrock body or header.
+const BEDROCK_BODY_BETA_HEADERS: &[&str] = &[
+    INTERLEAVED_THINKING_BETA_HEADER,
+    CONTEXT_1M_BETA_HEADER,
+    TOOL_SEARCH_BETA_HEADER,
+];
 /// Legacy `ADVISOR_BETA_HEADER` (`src/constants/betas.ts:31`), request-scoped by
 /// `isAdvisorEnabled()` (`src/services/api/claude.ts:1082-1084`) rather than part
 /// of `getAllModelBetas`: it is pushed by [`ApiClient::request`] for every query
@@ -7714,6 +7786,54 @@ const ADVISOR_BETA_HEADER: &str = "advisor-tool-2026-03-01";
 /// carry (`src/services/api/claude.ts:1392-1399`, `src/utils/advisor.ts:7-13`).
 const ADVISOR_TOOL_TYPE: &str = "advisor_20260301";
 const ADVISOR_TOOL_NAME: &str = "advisor";
+
+/// Split a computed beta list into (body-array betas, header betas) for Bedrock,
+/// legacy's `getMergedBetas` (`KR`, header = list minus `iv1`) plus
+/// `getBedrockExtraBodyParamsBetas` (`fR1`, body = list intersected with `iv1`).
+/// Order inside each half is the model list's own order, which is what both
+/// legacy implementations preserve.
+fn split_bedrock_body_betas(betas: Vec<String>) -> (Vec<String>, Vec<String>) {
+    betas.into_iter().partition(|beta| {
+        BEDROCK_BODY_BETA_HEADERS
+            .iter()
+            .any(|known| known == beta)
+    })
+}
+
+/// Write Bedrock's body-array betas into the serialized body, duplicate-free,
+/// in legacy's order. Legacy builds the body array as
+/// `[...fR1(model), ...(effortValue ? [effort] : [])]` (`u6 = ct(s6)` with
+/// `s6 = [...fR1(model), ...D?[D]:[]]`), i.e. the model's body-beta set comes
+/// FIRST and the effort beta LAST. The adapter has already written `effort`
+/// (and, for a `ToolSearch` tool, `tool-search-tool-2025-10-19`) into the body
+/// array, so this PREPENDS the split betas that are missing, preserving both
+/// their model-list order and every existing entry.
+fn merge_bedrock_body_betas(wire_body: &mut Value, body_betas: Vec<String>) {
+    if body_betas.is_empty() {
+        return;
+    }
+    match wire_body
+        .get_mut("anthropic_beta")
+        .and_then(Value::as_array_mut)
+    {
+        Some(list) => {
+            let mut leading: Vec<Value> = Vec::new();
+            for beta in body_betas {
+                if !list.iter().any(|value| value.as_str() == Some(&beta))
+                    && !leading.iter().any(|value| value.as_str() == Some(&beta))
+                {
+                    leading.push(Value::String(beta));
+                }
+            }
+            leading.append(list);
+            *list = leading;
+        }
+        None => {
+            wire_body["anthropic_beta"] =
+                Value::Array(body_betas.into_iter().map(Value::String).collect());
+        }
+    }
+}
 
 /// The environment-driven gates of legacy `getAllModelBetas`
 /// (`src/utils/betas.ts:234-359`), resolved explicitly so the exact list can
@@ -7743,11 +7863,25 @@ struct BetaGates {
     /// production resolution is always `false` — the offline default the
     /// legacy call passes as its 3P default. The field is injected so the
     /// wire decision is testable without a live GrowthBook.
+    ///
+    /// VERIFIED against the last readable legacy package
+    /// (`@anthropic-ai/claude-code@2.1.112`): `structured-outputs-2025-12-15`
+    /// is emitted by `getAllModelBetas` only under `Tw("tengu_tool_pear")`, for
+    /// a `$Q()` (first-party) provider and a capable model (`R26`). There is NO
+    /// env killswitch for it in legacy — a default-ON toggle would put bytes on
+    /// the wire legacy never sends, so the offline `false` stays.
     strict_tools_enabled: bool,
     /// `getFeatureValue_CACHED_MAY_BE_STALE('tengu_amber_json_tools', false)`
     /// (`src/utils/betas.ts:315`): the token-efficient-tools GrowthBook flag.
     /// Legacy makes it mutually exclusive with `strict_tools_enabled`
     /// (`!strictToolsEnabled && …`), so strict wins when both are set.
+    ///
+    /// VERIFIED: in `2.1.112` the flag is read (`u8("tengu_amber_json_tools",
+    /// !1)`) but the resulting `$` is never pushed — the constant
+    /// `token-efficient-tools-2026-03-28` does not exist in that bundle at all
+    /// (only the unrelated doc string `token-efficient-tools-2025-02-19`), and
+    /// there is no `CLAUDE_CODE_DISABLE_TOKEN_EFFICIENT_TOOLS` var. Enabling it
+    /// by default would invent wire bytes, so it stays injectable and off.
     token_efficient_tools_enabled: bool,
 }
 
@@ -8263,13 +8397,13 @@ fn apply_tool_schema_gates(body: &mut Value, kind: ProviderKind, first_party_bas
 /// `configureTaskBudgetParams` (`claude.ts:504-506`). Both are appended where
 /// the request is assembled — `ApiClient::request` for the header and
 /// `apply_task_budget` for the body — so the model list below stays unchanged.
-/// The Bedrock extra-params betas
-/// (`getBedrockExtraBodyParamsBetas`, `betas.ts:369-374`) are body fields, not
-/// a header, and this transport does not build them yet. Foundry has no Rust
-/// provider kind — a Foundry base URL is an `Anthropic` client — so its
-/// unconditional `web-search-2025-03-05` (`betas.ts:339-342`) and its
-/// always-true capability answers are not reproduced; `Anthropic` keeps the
-/// `firstParty` arm.
+/// Bedrock's body-array betas (`getBedrockExtraBodyParamsBetas`, `fR1`) are NOT
+/// part of this list either — they are the header list INTERSECTED with
+/// [`BEDROCK_BODY_BETA_HEADERS`], split out by [`ApiClient::request`] so the
+/// body gets them and the header does not. Foundry has no Rust provider kind — a
+/// Foundry base URL is an `Anthropic` client — so its unconditional
+/// `web-search-2025-03-05` (`betas.ts:339-342`) and its always-true capability
+/// answers are not reproduced; `Anthropic` keeps the `firstParty` arm.
 fn model_betas(
     model: &str,
     kind: ProviderKind,
@@ -13855,6 +13989,183 @@ mod tests {
         );
     }
 
+    /// Legacy's Bedrock split, verified against `@anthropic-ai/claude-code@2.1.112`
+    /// (`KR`/`fR1` and `iv1`): the header keeps the computed list MINUS the
+    /// body-array set, the body gets exactly that set, and context-management is
+    /// never computed for Bedrock because it is first-party-only. This is the
+    /// pure half; the wire half below proves the header/body split on a real
+    /// signed Bedrock request.
+    #[test]
+    fn bedrock_body_betas_are_split_out_of_the_header() {
+        // A capable model: interleaved-thinking and context-1m are in the
+        // computed list, context-management is NOT (first-party-only), and the
+        // 1M marker is what puts context-1m in.
+        let betas = model_betas(
+            "claude-sonnet-4-6[1m]",
+            ProviderKind::Bedrock,
+            false,
+            false,
+            &BetaGates::default(),
+        );
+        assert!(
+            betas.iter().any(|b| b == "interleaved-thinking-2025-05-14"),
+            "interleaved-thinking is computed: {betas:?}"
+        );
+        assert!(
+            betas.iter().any(|b| b == "context-1m-2025-08-07"),
+            "context-1m is computed for a [1m] model: {betas:?}"
+        );
+        assert!(
+            !betas.iter().any(|b| b == "context-management-2025-06-27"),
+            "context-management is first-party-only and never computed for Bedrock: {betas:?}"
+        );
+
+        let (body, header) = split_bedrock_body_betas(betas.clone());
+        assert_eq!(
+            body,
+            vec![
+                "context-1m-2025-08-07".to_owned(),
+                "interleaved-thinking-2025-05-14".to_owned(),
+            ],
+            "the body-array set is iv1, in model-list order"
+        );
+        assert!(
+            !header.iter().any(|b| BEDROCK_BODY_BETA_HEADERS.contains(&b.as_str())),
+            "no body-array beta remains in the header: {header:?}"
+        );
+        assert_eq!(
+            header,
+            vec![
+                "claude-code-20250219".to_owned(),
+            ],
+            "the header keeps the rest of the computed list: {header:?}"
+        );
+    }
+
+    /// The merge half: append-only and duplicate-free into an existing
+    /// `anthropic_beta` (the effort beta the adapter already wrote), otherwise
+    /// set the array. Mirrors legacy `getExtraBodyParams` (`claude.ts:323-333`).
+    #[test]
+    fn bedrock_body_beta_merge_keeps_existing_and_dedupes() {
+        // Legacy order `[...fR1(model), ...(effort?[effort]:[])]`: the model's
+        // body betas come FIRST, existing entries (the effort beta) follow, and
+        // an entry already present is not duplicated.
+        let mut body = json!({"anthropic_beta":["effort-2025-11-24","interleaved-thinking-2025-05-14"]});
+        merge_bedrock_body_betas(
+            &mut body,
+            vec![
+                "interleaved-thinking-2025-05-14".to_owned(),
+                "context-1m-2025-08-07".to_owned(),
+            ],
+        );
+        assert_eq!(
+            body["anthropic_beta"],
+            json!([
+                "context-1m-2025-08-07",
+                "effort-2025-11-24",
+                "interleaved-thinking-2025-05-14"
+            ])
+        );
+
+        // Absent array: set it.
+        let mut body = json!({});
+        merge_bedrock_body_betas(&mut body, vec!["context-1m-2025-08-07".to_owned()]);
+        assert_eq!(body["anthropic_beta"], json!(["context-1m-2025-08-07"]));
+
+        // Empty list: leave the body untouched.
+        let mut body = json!({"anthropic_beta":["effort-2025-11-24"]});
+        merge_bedrock_body_betas(&mut body, Vec::new());
+        assert_eq!(body["anthropic_beta"], json!(["effort-2025-11-24"]));
+    }
+
+    /// End-to-end on a signed Bedrock request that is built but never sent: the
+    /// body carries the interleaved-thinking beta (and any adapter-written beta)
+    /// while the `anthropic-beta` header does NOT, and context-management is
+    /// absent from both. This is the wire shape legacy's `KR`/`fR1` split
+    /// produces; the audit that read the body as "the whole list" is refuted.
+    #[test]
+    fn bedrock_wire_splits_body_betas_out_of_the_header() {
+        // `BetaGates::from_env` reads the process environment; hold the shared
+        // lock and clear the vars that would drop one of the asserted betas.
+        let _lock = crate::test_support::process_env_guard();
+        let _env = crate::test_support::EnvGuard::remove(&[
+            "DISABLE_INTERLEAVED_THINKING",
+            "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+            "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
+            "USER_TYPE",
+            "ANTHROPIC_BETAS",
+        ]);
+        // A [1m] capable model so `context-1m` is computed for the body; the
+        // model list never carries context-management on Bedrock.
+        let settings = local_client(
+            ApiFormat::Anthropic,
+            "https://bedrock-runtime.us-east-1.amazonaws.com".into(),
+        )
+        .settings;
+        let mut client = ApiClient::new_for_provider(settings, ProviderKind::Bedrock).unwrap();
+        client.set_model("claude-sonnet-4-6[1m]").unwrap();
+        let body = json!({
+            "model": "claude-sonnet-4-6[1m]",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        // A signer is needed only if the test ever sent; built-only requests do
+        // not dial, but `request` still runs `authorize`, which the signer
+        // satisfies when present. Install one so the build path is the
+        // production one.
+        client.set_request_signer(Arc::new(StaticTokenSigner::new("bedrock-token").unwrap()));
+        let request = client.request(&body, false, false, None, None).unwrap();
+        // Read the header off the same builder the body is read from, before it
+        // is consumed.
+        let builder = request.build().unwrap();
+        let header = builder
+            .headers()
+            .get("anthropic-beta")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = builder.body().and_then(|b| b.as_bytes()).unwrap().to_vec();
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+
+        let body_betas: Vec<&str> = wire["anthropic_beta"]
+            .as_array()
+            .expect("Bedrock body carries anthropic_beta")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            body_betas.contains(&"interleaved-thinking-2025-05-14"),
+            "the body carries interleaved-thinking for a capable model: {body_betas:?}"
+        );
+        assert!(
+            body_betas.contains(&"context-1m-2025-08-07"),
+            "the body carries context-1m for a [1m] model: {body_betas:?}"
+        );
+        assert!(
+            !body_betas.contains(&"context-management-2025-06-27"),
+            "context-management is first-party-only: {body_betas:?}"
+        );
+        assert!(
+            !body_betas.contains(&"claude-code-20250219"),
+            "claude-code stays in the header, not the body: {body_betas:?}"
+        );
+
+        // The header keeps the rest of the list but NOT the body-array members.
+        let header_betas: Vec<&str> = header.split(',').filter(|b| !b.is_empty()).collect();
+        assert!(
+            header_betas.contains(&"claude-code-20250219"),
+            "claude-code rides the header: {header_betas:?}"
+        );
+        assert!(
+            !header_betas.contains(&"interleaved-thinking-2025-05-14"),
+            "interleaved-thinking moved to the body: {header_betas:?}"
+        );
+        assert!(
+            !header_betas.contains(&"context-1m-2025-08-07"),
+            "context-1m moved to the body: {header_betas:?}"
+        );
+    }
+
     /// Legacy `configureTaskBudgetParams` (`src/services/api/claude.ts:484-507`):
     /// the wire shape and all three early-return gates. `BetaGates` is injected
     /// so the env gate is asserted without mutating process-global state.
@@ -15759,6 +16070,7 @@ mod tests {
             bearer_auth: false,
             headers: Default::default(),
             config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
             data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
         })
         .unwrap()
@@ -18895,6 +19207,7 @@ mod tests {
                 bearer_auth: false,
                 headers: Default::default(),
                 config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+                state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
                 data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
             })
             .unwrap();
@@ -18939,6 +19252,7 @@ mod tests {
             bearer_auth: true,
             headers: Default::default(),
             config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
             data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
         })
         .unwrap();
@@ -18960,6 +19274,7 @@ mod tests {
             bearer_auth: true,
             headers: Default::default(),
             config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
             data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
         })
         .unwrap();
@@ -19236,6 +19551,7 @@ mod tests {
             bearer_auth: true,
             headers: Default::default(),
             config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
             data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
         })
         .unwrap();
@@ -20750,6 +21066,7 @@ mod tests {
                     bearer_auth: false,
                     headers: Default::default(),
                     config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+                    state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
                     data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
                 },
                 kind,

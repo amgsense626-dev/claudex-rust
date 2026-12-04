@@ -3,7 +3,8 @@ use std::{fs, path::Path, process::Command, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use time::OffsetDateTime;
+// `time::OffsetDateTime` was only used for the UTC context date; the local
+// session-start date now comes from `prompt_environment`.
 
 use crate::{
     agents::{self, MemoryFile, MemoryLoadOptions},
@@ -76,13 +77,12 @@ impl ConversationContext {
             bail!("conversation context loading cancelled");
         }
         let memory = agents::render_memory_files(&files);
-        let now = OffsetDateTime::now_utc();
-        let date = format!(
-            "{:04}-{:02}-{:02}",
-            now.year(),
-            now.month() as u8,
-            now.day()
-        );
+        // The session-start LOCAL date, exactly what the prompt's `Date:` line
+        // uses (`prompt_environment::get_session_start_date`). This used
+        // `now_utc()`, so any user not on UTC was told the wrong day near
+        // midnight, and the context date could disagree with the `--bare`
+        // prompt's date.
+        let date = crate::prompt_environment::get_session_start_date().to_owned();
         let user = user_context(&memory, &date);
         let include_git = should_include_git_instructions(
             std::env::var("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS")
@@ -142,13 +142,9 @@ impl ConversationContext {
         } else {
             format!("{memory}\n\n{auto}")
         };
-        let now = OffsetDateTime::now_utc();
-        let date = format!(
-            "{:04}-{:02}-{:02}",
-            now.year(),
-            now.month() as u8,
-            now.day()
-        );
+        // Same local session-start date as the main context (`get_session_start_date`),
+        // not UTC — see `ConversationContext::load`.
+        let date = crate::prompt_environment::get_session_start_date().to_owned();
         self.user = Some(user_context(&combined, &date));
     }
 

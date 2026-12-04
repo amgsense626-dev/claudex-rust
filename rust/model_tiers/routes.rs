@@ -282,6 +282,7 @@ mod tests {
             bearer_auth: false,
             headers: Default::default(),
             config_dir: std::path::PathBuf::new(),
+            state_dir: std::path::PathBuf::new(),
             data_dir: std::path::PathBuf::new(),
         }
     }

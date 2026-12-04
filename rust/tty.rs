@@ -20029,7 +20029,14 @@ impl LiveBand {
                 self.finish_thinking(out)?;
                 let now = Instant::now();
                 if let Some(chrome) = self.turn_chrome.as_ref() {
+                    // Pin the rate *and* park the snapshot before the chrome is
+                    // dropped: the idle footer reads `state.identity`, which is
+                    // a different object from this clone (see
+                    // [`apply_pending_turn_usage`]).
                     chrome.footer.usage.finish(now);
+                    if let Ok(mut slot) = finished_usage_slot().lock() {
+                        *slot = Some(chrome.footer.clone());
+                    }
                 }
                 self.review = None;
                 self.draft_multiline = false;
@@ -20971,6 +20978,38 @@ fn band_slot() -> &'static std::sync::Mutex<Option<LiveBand>> {
     static STREAM_BAND: std::sync::OnceLock<std::sync::Mutex<Option<LiveBand>>> =
         std::sync::OnceLock::new();
     STREAM_BAND.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// The just-finished turn's measured usage, waiting to be folded into the idle
+/// [`InteractiveState`].
+///
+/// The band owns a *clone* of `state.identity`'s request footer, and the event
+/// loop that owns the state is parked inside the handler while that band runs.
+/// `TurnFinished` therefore cannot write the measurement back itself; it parks
+/// the snapshot here and the loop applies it at [`apply_pending_turn_usage`]
+/// on its next pass, before it renders the idle prompt.
+fn finished_usage_slot() -> &'static Mutex<Option<request_footer::RequestFooter>> {
+    static FINISHED_USAGE: OnceLock<Mutex<Option<request_footer::RequestFooter>>> = OnceLock::new();
+    FINISHED_USAGE.get_or_init(|| Mutex::new(None))
+}
+
+/// Fold a finished turn's context and output rate into `state`'s idle footer.
+///
+/// Called once per loop pass and drains the slot, so applying it twice is
+/// harmless. Last writer wins: a turn that finishes before the loop reaches
+/// this line parks its own snapshot, replacing any older one, which is exactly
+/// the turn the idle prompt should describe.
+fn apply_pending_turn_usage(state: &mut InteractiveState) {
+    let Ok(mut slot) = finished_usage_slot().lock() else {
+        return;
+    };
+    let Some(footer) = slot.take() else {
+        return;
+    };
+    drop(slot);
+    state
+        .identity
+        .commit_turn_usage(&footer, Instant::now());
 }
 
 /// Report one streamed-turn event to the TUI's live band.
@@ -22359,6 +22398,10 @@ fn run_tui(
             // ([`record_transcript`]). The clone only happens when the sink's
             // revision moved, i.e. once per turn, not once per frame.
             state.pull_transcript_from_sink();
+            // And fold a finished turn's measured usage into the idle footer,
+            // so the prompt shows the rate/context of the turn just completed
+            // rather than the `—` the initial client left there.
+            apply_pending_turn_usage(&mut state);
             let now = Instant::now();
             // Drain the voice worker before the paint: an interim preview, a
             // final dictation or a voice error must be in `state` by the time
@@ -34343,6 +34386,57 @@ mod interactive_tests {
             band.block_rows().is_empty(),
             "the band still painted a block after finishing"
         );
+    }
+
+    #[test]
+    fn a_finished_turn_hands_its_rate_to_the_idle_prompt_footer() {
+        let _guard = TRANSCRIPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Start from a clean handoff slot: another test may have parked one.
+        *finished_usage_slot()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("fixture", None),
+            (80, 24),
+        );
+        state.identity.apply_client(ClientIdentity::fixture("model"));
+        {
+            let _armed = StreamBandGuard::arm(80, STREAM_BAND_ROWS);
+            // Two observations two seconds apart: six output tokens over two
+            // seconds is 3 tok/s. `next_request` takes the clock as an
+            // argument, so the "two seconds" is injected rather than slept.
+            let finished = Instant::now();
+            let started = finished - Duration::from_secs(2);
+            let mut chrome = turn_chrome::TurnChrome::new(&state, started);
+            chrome.next_request(started);
+            chrome.usage(
+                &serde_json::json!({"input_tokens": 7, "output_tokens": 6}),
+                started,
+            );
+            chrome.usage(&serde_json::json!({"output_tokens": 6}), finished);
+            band_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+                .unwrap()
+                .turn_chrome = Some(chrome);
+            report_turn_event(TurnEvent::TurnFinished);
+        }
+        apply_pending_turn_usage(&mut state);
+
+        let theme = theme::Theme::from_name("dark");
+        let rows = state
+            .identity
+            .request_footer()
+            .rows(&state.identity.effort, Instant::now(), 80, 4, &theme)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rows.contains("Output avg 3.0 tok/s"), "{rows}");
+        assert!(rows.contains("Context 13/"), "{rows}");
     }
 
     #[test]
