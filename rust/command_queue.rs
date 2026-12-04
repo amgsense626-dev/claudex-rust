@@ -74,6 +74,7 @@ pub enum QueuePriority {
     Later,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl QueuePriority {
     /// `PRIORITY_ORDER[p]`.
     pub fn rank(self) -> u8 {
@@ -361,6 +362,7 @@ pub struct CommandQueue {
     audit_sink: Option<Arc<dyn QueueAuditSink>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CommandQueue {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -576,6 +578,7 @@ pub struct TurnQueue {
     inner: Arc<Mutex<CommandQueue>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TurnQueue {
     pub fn new() -> Self {
         Self::default()

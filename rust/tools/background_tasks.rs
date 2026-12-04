@@ -618,6 +618,7 @@ impl std::fmt::Debug for BackgroundTasks {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BackgroundTasks {
     /// `tasks_dir` is the same directory `TaskStore` uses, so task records and
     /// their output files sit together as they do in legacy.

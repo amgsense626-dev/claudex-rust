@@ -47,6 +47,7 @@ impl ViewportClass {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(super) enum MessageRole {
     User,
     Assistant,

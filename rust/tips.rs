@@ -597,6 +597,7 @@ pub enum Platform {
 
 /// The `switch (env.terminal)` in `vscode-command-install`'s relevance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum IdeInstall {
     #[default]
     None,

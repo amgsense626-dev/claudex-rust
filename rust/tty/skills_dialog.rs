@@ -37,6 +37,7 @@ pub struct SkillsDialogState {
     project: PathBuf,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SkillsDialogState {
     pub fn load(project: &Path, plugin_dirs: &[PathBuf]) -> Self {
         Self {

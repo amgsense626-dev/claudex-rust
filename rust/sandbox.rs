@@ -942,6 +942,7 @@ pub struct SettingsView {
     value: Value,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SettingsView {
     pub fn new(value: Value) -> Self {
         Self { value }

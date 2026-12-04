@@ -1273,6 +1273,7 @@ pub struct OutputTransaction<'a, W: Write> {
     stats: RunStats,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<'a, W: Write> OutputTransaction<'a, W> {
     pub fn new(writer: &'a OutputWriter, out: &'a mut W) -> Self {
         Self {
@@ -1596,6 +1597,7 @@ impl<'a, W: Write> OutputTransaction<'a, W> {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl OutputWriter {
     pub fn new(options: &Options) -> Self {
         Self {

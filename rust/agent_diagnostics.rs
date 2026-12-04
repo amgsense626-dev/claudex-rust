@@ -20,6 +20,7 @@ use crate::agent_metrics::{AgentSystemSummary, MetricsCollector, MetricsSnapshot
 
 /// Export format for diagnostics
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ExportFormat {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Json,
@@ -435,6 +436,7 @@ pub struct AgentRuntimeMonitor {
 /// settles; only this text report survives for `last_diagnostics`.
 const MAX_RETAINED_DIAGNOSTICS: usize = 256;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AgentRuntimeMonitor {
     pub fn new() -> Self {
         Self {

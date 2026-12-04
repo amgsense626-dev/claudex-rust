@@ -494,6 +494,7 @@ pub struct SwarmStore {
     teams: crate::tools::TeamStore,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SwarmStore {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(home: impl Into<PathBuf>) -> Self {

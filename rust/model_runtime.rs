@@ -2157,6 +2157,7 @@ fn fallback_suggestion(model: &str, provider: ModelProvider, settings: &Value) -
 /// distinguishes. The transport classifies its own error; the enum carries the
 /// class so the print-ready text stays in one place.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) enum ModelProbeError {
     /// `NotFoundError` (HTTP 404) — legacy offers a 3P fallback (`:100-107`).
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)

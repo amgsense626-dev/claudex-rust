@@ -16,6 +16,7 @@ pub struct LocaleFormatter {
     locale: Arc<RwLock<Locale>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LocaleFormatter {
     pub fn new(locale: Locale) -> Self {
         Self {

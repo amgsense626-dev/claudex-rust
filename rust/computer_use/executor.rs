@@ -230,6 +230,7 @@ impl ExecutorEnv {
 /// Fluent builder, so a test states only what it varies.
 pub struct ExecutorEnvBuilder(Option<ExecutorEnv>);
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ExecutorEnvBuilder {
     fn env(&mut self) -> &mut ExecutorEnv {
         self.0.as_mut().expect("builder not consumed")
@@ -319,6 +320,7 @@ pub struct ComputerExecutor {
     surrogate_host: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ComputerExecutor {
     /// `createCliExecutor` (`executor.ts:296-397`) on the Windows-only
     /// build, including the terminal-detection log line. Any non-Windows

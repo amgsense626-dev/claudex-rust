@@ -189,6 +189,7 @@ pub struct I18n {
     formatter: Arc<LocaleFormatter>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl I18n {
     /// Create a new i18n instance with the system default locale
     pub fn new() -> Result<Self> {

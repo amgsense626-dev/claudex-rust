@@ -224,6 +224,7 @@ impl Clone for Workspace {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Workspace {
     pub fn new(root: &Path, additional: &[PathBuf]) -> Result<Self> {
         let primary = root

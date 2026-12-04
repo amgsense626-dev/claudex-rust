@@ -229,6 +229,7 @@ pub struct CcrInitError {
     pub reason: CcrInitFailReason,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CcrInitError {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(reason: CcrInitFailReason) -> Self {
@@ -370,6 +371,7 @@ pub enum HttpMethod {
     Put,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HttpMethod {
     /// Lowercase spelling used in diagnostics (`method` field, `:619`).
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -1098,6 +1100,7 @@ pub struct CcrClient<H: CcrHttp, C: CcrClock> {
     fatal_events: Vec<CcrFatalKind>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<H: CcrHttp, C: CcrClock> CcrClient<H, C> {
     /// `new CCRClient(transport, sessionUrl, opts)` (`ccrClient.ts:310-446`),
     /// minus the transport (see [`CcrClient::on_stream_client_event`]).

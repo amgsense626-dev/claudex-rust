@@ -67,6 +67,7 @@ pub enum DispatchStatus {
     Cancelled,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl DispatchStatus {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {

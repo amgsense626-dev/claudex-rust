@@ -469,6 +469,7 @@ pub struct MemoizedToken {
     slot: Option<Option<String>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl MemoizedToken {
     pub fn new() -> Self {
         Self::default()

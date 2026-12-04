@@ -1188,6 +1188,7 @@ pub struct EventQueue {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_QUEUED_EVENTS: usize = 1024;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl EventQueue {
     /// Returns `true` when the event was retained. At the cap the oldest event
     /// is evicted, preserving drain order for everything still in the queue.
@@ -1259,6 +1260,7 @@ pub struct SinkSlot<T> {
     sink: Option<T>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<T> SinkSlot<T> {
     /// Attach `new_sink`. Returns `false` — without touching the slot — if a
     /// sink is already attached.

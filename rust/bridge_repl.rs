@@ -162,6 +162,7 @@ impl Default for PollIntervalConfig {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PollIntervalConfig {
     /// `pollConfigDefaults.ts:55-82` — `DEFAULT_POLL_CONFIG`.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -326,6 +327,7 @@ pub enum BridgeError {
     Other(String),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BridgeError {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn other(msg: impl Into<String>) -> Self {
@@ -1169,6 +1171,7 @@ pub struct BoundedUuidSet {
     write_idx: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BoundedUuidSet {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(capacity: usize) -> Self {
@@ -1238,6 +1241,7 @@ impl<T> Default for FlushGate<T> {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<T> FlushGate<T> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -1628,6 +1632,7 @@ pub struct PollErrorBudget {
     last_error_ms: Option<u64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PollErrorBudget {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -1975,6 +1980,7 @@ fn wall_clock_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> CcrSseTransport<H, C> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn assemble(opts: V2TransportOptions, http: H, clock: C, epoch: i64) -> Result<Self, String> {
@@ -2749,6 +2755,7 @@ pub struct BridgeHandle {
     state: Mutex<HandleState>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BridgeHandle {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(init: BridgeHandleInit) -> Self {
@@ -3904,6 +3911,7 @@ impl Default for CapacityWake {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CapacityWake {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -3954,6 +3962,7 @@ pub struct BridgeDriverDeps {
     pub log_event: Box<dyn FnMut(&str, Value)>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BridgeDriverDeps {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn debug(&mut self, message: impl AsRef<str>) {
@@ -5033,6 +5042,7 @@ pub struct EnvBasedBridgeDriver {
     pointer_refresh_next_ms: Option<u64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl EnvBasedBridgeDriver {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn handle(&self) -> &BridgeHandle {
@@ -6170,6 +6180,7 @@ pub struct EnvLessBridgeDriver {
     refresh_at_ms: Option<u64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl EnvLessBridgeDriver {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn handle(&self) -> &BridgeHandle {

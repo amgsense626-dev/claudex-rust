@@ -11386,6 +11386,7 @@ pub struct PluginStartupGate {
     plan: Option<StartupPluginPlan>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PluginStartupGate {
     #[must_use]
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -12781,6 +12782,7 @@ impl Default for MarketplaceGcsFetch {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl MarketplaceGcsFetch {
     /// The trait's contract: `Some(sha)` on success (including the no-op
     /// sentinel hit), `None` on any failure.

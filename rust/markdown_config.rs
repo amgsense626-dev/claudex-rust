@@ -570,6 +570,7 @@ pub struct MarkdownSourceGates {
     pub project: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl MarkdownSourceGates {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const ALL: Self = Self {

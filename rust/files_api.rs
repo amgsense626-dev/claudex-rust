@@ -86,6 +86,7 @@ pub enum UploadResult {
     },
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl UploadResult {
     /// The relative path this result reports, mirroring legacy `UploadResult.path`.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)

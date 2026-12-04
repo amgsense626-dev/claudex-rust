@@ -447,6 +447,7 @@ pub struct ClaudeAiMcpConfigsCache {
     cached: Option<BTreeMap<String, Value>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ClaudeAiMcpConfigsCache {
     pub fn new() -> Self {
         Self::default()

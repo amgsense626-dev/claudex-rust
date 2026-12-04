@@ -72,6 +72,7 @@ pub struct AnalysisMessage {
     pub content: AnalysisContent,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AnalysisMessage {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn user_text(text: impl Into<String>) -> Self {

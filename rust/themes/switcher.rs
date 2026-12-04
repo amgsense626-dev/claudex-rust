@@ -9,6 +9,7 @@ pub struct ThemeSwitcher {
     original: Option<ThemeConfig>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ThemeSwitcher {
     /// Create new theme switcher
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)

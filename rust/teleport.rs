@@ -1025,6 +1025,7 @@ pub fn fetch_code_sessions_result(
 /// `api.ts:301-324` -- `fetchSession`'s mapping. `validateStatus: < 500`
 /// means 4xx responses reach this code and 5xx reject as axios errors.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SessionFetchOutcome {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Ok(Box<SessionResource>),

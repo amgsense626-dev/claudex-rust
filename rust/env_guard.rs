@@ -29,6 +29,7 @@ pub struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl EnvGuard {
     /// Set an environment variable and return a guard that will restore it.
     ///

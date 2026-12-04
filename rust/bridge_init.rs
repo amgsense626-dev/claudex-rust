@@ -121,6 +121,7 @@ const SYNTHETIC_MESSAGES: [&str; 5] = [
 
 /// `BridgeState` — `src/bridge/replBridge.ts:83`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum BridgeState {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Ready,
@@ -150,6 +151,7 @@ impl BridgeWorkerType {
 /// `{ ok: true } | { ok: false; error: string }` — the
 /// `onSetPermissionMode` verdict (`initReplBridge.ts:73-75`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SetPermissionModeResult {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Ok,
@@ -314,6 +316,7 @@ pub struct BridgeSkip {
 }
 
 /// Pass-through callbacks. Legacy hands these to the core unchanged.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeCallbacks {
     /// `onInboundMessage?: (msg: SDKMessage) => void | Promise<void>`
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -403,6 +406,7 @@ impl InitBridgeOptions {
 /// computes. Service closures (`createSession`, `archiveSession`,
 /// `getAccessToken`, `onAuth401`, `toSDKMessages`, `getPollIntervalConfig`)
 /// are assembled by the wiring lane from [`BridgeDeps`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgeCoreParams {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub dir: String,
@@ -425,6 +429,7 @@ pub struct BridgeCoreParams {
 /// Parameters legacy passes to `initEnvLessBridgeCore` (v2 path) —
 /// `initReplBridge.ts:445-475`. Note that `previouslyFlushedUUIDs` is
 /// deliberately absent (comment at `initReplBridge.ts:455-462`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvLessBridgeParams {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub base_url: String,
@@ -449,6 +454,7 @@ pub enum InitBridgeOutcome {
 
 /// Every external service `initReplBridge` touches. All methods are
 /// synchronous; the legacy `await`s are represented by the sync return.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait BridgeDeps {
     fn now_ms(&mut self) -> i64;
     /// `isBridgeEnabledBlocking()` — `src/bridge/bridgeEnabled.ts:46`.
@@ -1187,6 +1193,7 @@ fn emit_skip<D: BridgeDeps>(
 /// The transport calls [`TitleDeriver::on_user_message`] for every real user
 /// message and stops when it returns `true`. `getCurrentTitle` is
 /// [`TitleDeriver::current_title`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TitleDeriver {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     title: String,
@@ -1210,6 +1217,7 @@ pub struct TitleGeneration {
     pub input: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TitleDeriver {
     /// Construction for the transport-pairing lane (`bridge_repl`): the
     /// wrapper computes the title outside this module, so the pairing layer

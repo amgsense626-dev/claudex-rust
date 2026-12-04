@@ -437,6 +437,7 @@ struct DeliveredLru {
     max: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl DeliveredLru {
     fn new(max: usize) -> Self {
         DeliveredLru {
@@ -523,6 +524,7 @@ impl Default for LspDiagnosticRegistry {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LspDiagnosticRegistry {
     /// Registry with the production limits (`MAX_DELIVERED_FILES` LRU cap) and a
     /// real wall-clock timestamp source.

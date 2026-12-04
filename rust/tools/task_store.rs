@@ -749,6 +749,7 @@ pub struct AgentStatus {
     pub current_tasks: Vec<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TaskStore {
     /// `claimTask` (`src/utils/tasks.ts:541-612` + `:618-692`): try to take
     /// `task_id` for `claimant_agent_id`, under the same two lock regimes

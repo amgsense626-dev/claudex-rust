@@ -913,6 +913,7 @@ pub enum WireBlock {
     CacheEdits(CacheEditsBlock),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl WireBlock {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {

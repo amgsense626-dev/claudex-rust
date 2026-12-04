@@ -436,6 +436,7 @@ pub struct CancellationToken {
     shutdown_state: Option<Arc<AtomicU8>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CancellationToken {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -534,6 +535,7 @@ fn daemon_lease_reclaim(first: Option<&str>, second: Option<&str>, changes: u32)
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl DaemonLease {
     pub fn acquire(path: impl Into<PathBuf>, kind: impl Into<String>) -> Result<Self> {
         Self::acquire_observing(path, kind, |path| fs::read_to_string(path).ok())
@@ -2577,6 +2579,7 @@ impl Default for BackgroundHousekeeping {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BackgroundHousekeeping {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -2708,6 +2711,7 @@ pub struct SdkEvent {
     pub state: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SdkEvent {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn task_started(task_id: impl Into<String>, description: impl Into<String>) -> Self {
@@ -2818,6 +2822,7 @@ pub struct SdkEventQueue {
     events: VecDeque<SdkEvent>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SdkEventQueue {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(non_interactive: bool) -> Self {
@@ -3904,6 +3909,7 @@ pub enum RefreshAttempt {
     GiveUp,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TokenRefreshState {
     /// `nextGeneration` — invalidates any in-flight refresh for the session.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -4146,6 +4152,7 @@ impl<T> Default for FlushGate<T> {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<T> FlushGate<T> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

@@ -810,6 +810,7 @@ impl Default for MultiLineInput {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl MultiLineInput {
     pub fn new() -> Self {
         Self {
@@ -1497,6 +1498,7 @@ pub struct HistoryStore {
     session_id: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HistoryStore {
     /// No backing file: used by tests and by callers that disable persistence.
     pub fn in_memory(project: impl Into<String>, session_id: Option<String>) -> Self {
@@ -1763,6 +1765,7 @@ impl DoublePress {
 
 /// One in-flight tool call shown in the viewport.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ToolProgress {
     pub tool_use_id: String,
     pub tool_name: String,
@@ -1772,6 +1775,7 @@ pub struct ToolProgress {
     pub started_at: Instant,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ToolProgress {
     pub fn elapsed(&self, now: Instant) -> f64 {
         self.elapsed_seconds
@@ -1791,6 +1795,7 @@ pub struct ToolProgressState {
     emitted: VecDeque<(String, Instant)>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ToolProgressState {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn begin(
@@ -9278,6 +9283,7 @@ pub fn acknowledge_cost_threshold(home: &Path) -> Result<()> {
     Ok(cost_threshold_dialog::acknowledge_at_home(home)?)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ApprovalAnswer {
     /// Fold the answer into the policy's own answer type, so a caller can hand
     /// it straight to [`crate::tool_loop::dispatch_call_with_approval`].
@@ -9423,6 +9429,7 @@ mod approval_dialog {
         destructive_warnings: Vec<String>,
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     impl ApprovalDialog {
         pub fn new(request: ApprovalRequest) -> Self {
             let destructive_warnings = drain_destructive_warnings(&request);
@@ -11090,6 +11097,7 @@ pub struct TranscriptEntry {
     pub model: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TranscriptEntry {
     pub fn new(kind: TranscriptKind, text: impl Into<String>) -> Self {
         Self {
@@ -12180,6 +12188,7 @@ impl Default for InputBuffer {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl InputBuffer {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(max_size: usize) -> Self {
@@ -12288,6 +12297,7 @@ impl InputBuffer {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl InteractiveState {
     /// Production constructor: reads `<config_dir>/config.json` for the editor
     /// mode and `<config_dir>/keybindings.json` for the binding table, so the
@@ -17412,6 +17422,7 @@ pub struct InlineRenderer<W: Write> {
     )>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<W: Write> InlineRenderer<W> {
     pub fn new(out: W) -> Self {
         Self {
@@ -19674,6 +19685,7 @@ pub(crate) const TURN_TICK_INTERVAL: Duration = Duration::from_millis(200);
 /// cannot disagree about how many running tools are worth listing.
 pub(crate) const BAND_PROGRESS_ROWS: usize = TOOL_PROGRESS_LINE_BUDGET;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LiveBand {
     /// A band allowed at most `rows` screen rows — what the caller knows is
     /// free below the last row of the viewport it just erased. `0` means inert:
@@ -20952,6 +20964,7 @@ fn write_band_line<W: Write>(
 /// tool published on its thread (`crate::tools::progress::take_thread_payload`)
 /// and hands it here; the SDK frame is untouched because legacy's
 /// `tool_progress` mapper drops `data` (`queryHelpers.ts:186-203`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn report_tool_progress(id: &str, payload: crate::tools::progress::Payload) {
     let Ok(mut slot) = band_slot().lock() else {
         return;

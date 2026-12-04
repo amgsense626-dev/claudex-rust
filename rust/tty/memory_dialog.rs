@@ -82,6 +82,7 @@ pub struct MemoryDialogState {
     focus: Focus,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl MemoryDialogState {
     pub fn load(project: &Path, config_home: Option<&Path>) -> Self {
         let project = project.to_path_buf();

@@ -447,6 +447,7 @@ pub struct SyntheticCapture {
     stopped: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SyntheticCapture {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(chunks: Vec<Vec<u8>>) -> Self {

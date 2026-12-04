@@ -193,6 +193,7 @@ pub struct ElicitationDialog {
     kind: DialogKind,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ElicitationDialog {
     pub fn new(server: &str, request: &ElicitationRequest) -> Self {
         match request {

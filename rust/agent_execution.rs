@@ -28,6 +28,7 @@ pub struct ResourceLimits {
     pub tool_timeout: Duration,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ResourceLimits {
     pub fn default() -> Self {
         Self {
@@ -115,6 +116,7 @@ pub struct ResourceUsage {
     pub peak_memory_mb: u64,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ResourceUsage {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn total_tokens(&self) -> u64 {
@@ -137,6 +139,7 @@ pub enum ResourceLimitExceeded {
     MaxMemory { limit: u64, used: u64 },
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ResourceLimitExceeded {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_critical(&self) -> bool {
@@ -295,6 +298,7 @@ fn remaining_percent(used: f64) -> u32 {
 
 /// Resource limit check result
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LimitCheck {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub passed: bool,
@@ -303,6 +307,7 @@ pub struct LimitCheck {
     pub headroom: BTreeMap<String, u32>, // percentage of limit remaining
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LimitCheck {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_ok(&self) -> bool {
@@ -320,6 +325,7 @@ impl LimitCheck {
 
 /// Tool execution strategy
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ToolExecutionStrategy {
     /// Execute tools sequentially
     Sequential,
@@ -360,6 +366,7 @@ pub struct AgentExecutionContext {
 
 /// Metrics tracked during execution
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ExecutionMetrics {
     pub turns_completed: u32,
     pub total_turn_duration: Duration,
@@ -373,6 +380,7 @@ pub struct ExecutionMetrics {
     pub recoveries_succeeded: u32,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AgentExecutionContext {
     pub fn new(
         agent_id: String,
@@ -682,6 +690,7 @@ pub struct AgentExecutor {
     contexts: BTreeMap<String, Arc<Mutex<AgentExecutionContext>>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AgentExecutor {
     pub fn new() -> Self {
         Self {

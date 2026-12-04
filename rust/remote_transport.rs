@@ -327,6 +327,7 @@ impl Default for SseByteDecoder {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SseByteDecoder {
     pub fn new() -> Self {
         Self::default()
@@ -468,6 +469,7 @@ pub struct SequenceTracker {
     seen: HashSet<i64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SequenceTracker {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(initial_sequence_num: i64) -> Self {
@@ -1120,6 +1122,7 @@ struct SseShared {
     last_error: Mutex<Option<(io::ErrorKind, String)>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SseShared {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(initial_sequence_num: i64) -> Self {
@@ -1229,6 +1232,7 @@ pub struct SseTransport {
     read_timeout_ms: u64,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SseTransport {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(config: SseConfig, auth: HeaderSource, refresh: Option<HeaderSource>) -> Self {
@@ -1855,6 +1859,7 @@ pub struct UploadError {
     pub retry_after_ms: Option<u64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl UploadError {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn retryable() -> Self {
@@ -1941,6 +1946,7 @@ pub struct SerialBatchEventUploader<T> {
     on_batch_dropped: Option<Box<dyn FnMut(usize, u32)>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<T: serde::Serialize> SerialBatchEventUploader<T> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
@@ -2176,6 +2182,7 @@ pub struct WorkerStateUploader {
     dropped_patches: u64,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl WorkerStateUploader {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(config: WorkerUploaderConfig, send: Box<dyn FnMut(&Value) -> bool>) -> Self {
@@ -2417,6 +2424,7 @@ pub struct WsConnection {
     read_timeout_ms: u64,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl WsConnection {
     pub fn new(
         url: String,
@@ -2820,6 +2828,7 @@ pub struct WebSocketTransport {
     closed_notified: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl WebSocketTransport {
     pub fn new(
         url: String,
@@ -2963,6 +2972,7 @@ pub struct HybridTransport {
     closed_notified: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HybridTransport {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(

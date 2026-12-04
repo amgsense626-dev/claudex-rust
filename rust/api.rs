@@ -1241,6 +1241,7 @@ impl ModelUsage {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ProviderAccounting {
     /// The process-wide accumulator. `OnceLock` so the first use initialises it
     /// without a lazy-static crate.
@@ -2163,6 +2164,7 @@ pub enum ProtocolErrorKind {
     Other,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ProviderErrorKind {
     /// Only [`Self::Retryable`] failures may be re-sent by the ordinary retry
     /// budget. The stateful branches (529 counting, overflow downgrade,
@@ -2465,6 +2467,7 @@ fn exhausted_reasoning_limit(message: &str) -> Option<u32> {
     tokens.parse::<u32>().ok().filter(|limit| *limit > 0)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ProviderError {
     /// The typed verdict every retry/display decision reads. The legacy
     /// `class` field is kept for layout compatibility with existing
@@ -4330,6 +4333,7 @@ fn max_thinking_tokens_from_env() -> Option<i64> {
         .and_then(|raw| crate::compact::js_parse_int_radix10(&raw))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ApiClient {
     fn request_budget_intent(&self, options: &RichOptions) -> bool {
         chat_effort::requested_budget(options, max_thinking_tokens_from_env()).is_some()
@@ -9835,6 +9839,7 @@ struct StreamState {
     emitted: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl StreamState {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn is_complete_at_eof(&self) -> bool {
@@ -10348,6 +10353,7 @@ pub struct SessionIngressState {
     last_uuid: BTreeMap<String, String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionIngressState {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

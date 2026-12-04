@@ -854,6 +854,7 @@ impl Default for SessionMemoryState {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionMemoryState {
     pub fn new() -> Self {
         Self {
@@ -1425,6 +1426,7 @@ pub struct SessionMemoryRuntime {
     state: SessionMemoryState,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionMemoryRuntime {
     pub fn new(
         registered: bool,

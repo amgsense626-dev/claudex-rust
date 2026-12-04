@@ -763,6 +763,7 @@ pub struct SessionContext {
     pub clipboard_stash: Mutex<Option<String>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionContext {
     /// A context over every injectable piece. The general constructor.
     #[allow(clippy::too_many_arguments)]

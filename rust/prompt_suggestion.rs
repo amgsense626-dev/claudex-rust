@@ -2122,6 +2122,7 @@ pub enum SpeculationBoundaryStamp {
     DeniedTool { tool_name: String, detail: String },
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SpeculationToolDecision {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_deny(&self) -> bool {

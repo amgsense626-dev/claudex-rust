@@ -63,6 +63,7 @@ pub struct AlertingSystem {
     last_alerts: parking_lot::Mutex<HashMap<String, AlertLevel>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AlertingSystem {
     /// Create a new alerting system
     pub fn new(config: AlertingConfig) -> Self {

@@ -612,6 +612,7 @@ pub struct CachingDomainGate {
     cache: Mutex<HostCache>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CachingDomainGate {
     pub fn new(inner: Arc<dyn DomainGate>, ttl: Duration, max_entries: usize) -> Self {
         let clock: Clock = Arc::new(Instant::now);
@@ -1006,6 +1007,7 @@ pub struct WebFetcher {
     cache: Arc<Mutex<UrlCache>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl WebFetcher {
     pub fn new(config: WebConfig, gate: Arc<dyn DomainGate>) -> Result<Self> {
         Ok(Self {

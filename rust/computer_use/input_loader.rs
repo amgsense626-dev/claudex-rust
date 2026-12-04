@@ -44,6 +44,7 @@ pub struct InputLoader {
     inner: OnceLock<Result<Arc<dyn InputSink>, String>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl InputLoader {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

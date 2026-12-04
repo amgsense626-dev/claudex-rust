@@ -133,6 +133,7 @@ impl LazySettings {
 }
 
 /// What one post-tool batch of lazy instruction loads produced.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LazyBatch {
     /// The files actually injected, in legacy load order. The caller appends
     /// them *after* the whole tool-result batch: `getAttachments` runs after

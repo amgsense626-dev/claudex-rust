@@ -253,6 +253,7 @@ pub struct PermissionsDialogState {
     load_error: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PermissionsDialogState {
     /// Load the dialog from the enabled settings chain.
     ///

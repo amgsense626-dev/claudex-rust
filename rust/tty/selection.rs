@@ -1677,6 +1677,7 @@ impl Default for TranscriptFollow {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TranscriptFollow {
     pub fn new() -> Self {
         Self::default()
@@ -1931,6 +1932,7 @@ pub struct DragScrollView {
     pending_delta: i32,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl DragScrollView {
     /// `max_scroll` is derived from `content_rows` the way legacy derives it
     /// (`:694`), so a caller cannot pass a max that disagrees with its content.
@@ -2035,6 +2037,7 @@ pub struct DragAutoScroll {
     ticks: u32,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl DragAutoScroll {
     pub fn new() -> Self {
         Self::default()

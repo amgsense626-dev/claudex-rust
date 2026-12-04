@@ -1008,6 +1008,7 @@ pub struct CronStore {
     session: Arc<Mutex<Vec<CronTask>>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CronStore {
     /// `<project root>/.claude|claudex/scheduled_tasks.json` — legacy's
     /// `getCronFilePath()` with `dir` defaulting to `getProjectRoot()`. The root
@@ -2300,6 +2301,7 @@ enum NextFire {
     Never,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CronScheduler {
     /// A scheduler over one store. `is_owner` starts false: legacy only processes
     /// file-backed tasks after `tryAcquireSchedulerLock()` succeeds, so the

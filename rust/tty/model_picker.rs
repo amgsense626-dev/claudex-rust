@@ -208,6 +208,7 @@ pub struct ModelPickerState {
     selected: Option<usize>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ModelPickerState {
     pub fn new(mut catalog: ModelPickerCatalog, origin: ModelPickerOrigin) -> Self {
         let mut selected = catalog.options.iter().position(|option| {

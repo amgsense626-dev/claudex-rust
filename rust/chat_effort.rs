@@ -53,6 +53,7 @@ impl EffortPlan {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl EffortReport {
     pub(crate) fn requested_level(&self) -> Option<&str> {
         match self {

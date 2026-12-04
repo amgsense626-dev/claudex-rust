@@ -1479,6 +1479,7 @@ pub struct JetBrainsPluginCache {
     installed: std::collections::HashMap<String, bool>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl JetBrainsPluginCache {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -1917,6 +1918,7 @@ pub struct ExecResult {
     pub error: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ExecResult {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn ok(stdout: &str) -> Self {
@@ -2169,6 +2171,7 @@ impl Sleeper for RealSleeper {
 
 /// Environment facts consumed by IDE helpers on Windows.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct IdeEnv {
     pub terminals: TerminalsEnv,
     /// `process.env.USER_TYPE === 'ant'` (module-load-time `EXTENSION_ID`).
@@ -3193,6 +3196,7 @@ pub struct IdeSearchHandle {
     aborted: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl IdeSearchHandle {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn abort(&self) {
@@ -3211,6 +3215,7 @@ pub struct IdeSearchState {
     current: Option<IdeSearchHandle>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl IdeSearchState {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -3294,6 +3299,7 @@ pub struct RunningIdesCache {
     cached: Option<Vec<IdeType>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl RunningIdesCache {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -3702,6 +3708,7 @@ pub fn extension_id(env: &IdeEnv) -> &'static str {
 /// fields the helpers here read: `name`, `type === 'connected'`, and the
 /// `config` discriminator with its `ideName`.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum McpClientConfigView {
     /// `type: 'sse-ide'` (carries `ideName`).
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -4473,6 +4480,7 @@ pub struct IdeDiagnosticTracker {
     last_processed_timestamps: HashMap<String, f64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl IdeDiagnosticTracker {
     pub fn new() -> Self {
         Self::default()

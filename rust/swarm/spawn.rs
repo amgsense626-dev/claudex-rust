@@ -230,6 +230,7 @@ pub struct RecordingBackend {
     fail_send_keys: Mutex<Option<String>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl RecordingBackend {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(backend: &str, inside_tmux: bool) -> Self {
@@ -460,6 +461,7 @@ pub struct SpawnContext {
     pub clock: Clock,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SpawnContext {
     /// The context production uses: the process-global colour pool. See
     /// [`SpawnContext::with_colors`] to own one.
@@ -1525,6 +1527,7 @@ pub struct TeammateSpawnedOutput {
     pub spawn: SpawnOutput,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TeammateSpawnedOutput {
     /// `status: 'teammate_spawned'`.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -1815,6 +1818,7 @@ impl TeammateSpawner for SessionTeammateSpawner {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SpawnerHandle(Option<Arc<dyn TeammateSpawner>>);
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SpawnerHandle {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(spawner: Arc<dyn TeammateSpawner>) -> Self {

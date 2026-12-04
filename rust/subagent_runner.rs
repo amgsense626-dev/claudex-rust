@@ -852,6 +852,7 @@ pub struct SubagentRunnerImpl {
     runtime_monitor: Arc<Mutex<crate::agent_diagnostics::AgentRuntimeMonitor>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SubagentRunnerImpl {
     pub fn new(settings: Settings, host: Arc<dyn SubagentToolHost>, data_dir: PathBuf) -> Self {
         Self {
@@ -2213,6 +2214,7 @@ fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
 /// when the run settles, the executor marks that entry terminal with the clean
 /// final answer, exactly like legacy's `completeAsyncAgent` /
 /// `failAsyncAgent` / `killAsyncAgent`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BackgroundAgentRun {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     agent_id: String,
@@ -2233,6 +2235,7 @@ impl BackgroundAgentRun {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BackgroundAgentRun {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn agent_id(&self) -> &str {

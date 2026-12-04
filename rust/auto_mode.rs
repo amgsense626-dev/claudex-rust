@@ -196,6 +196,7 @@ pub enum AutoModeGate {
     UnsupportedModel,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AutoModeGate {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn is_available(self) -> bool {
@@ -349,6 +350,7 @@ impl Default for AutoModeDenialLog {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AutoModeDenialLog {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const MAX_DENIALS: usize = 20;

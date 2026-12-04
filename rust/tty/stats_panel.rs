@@ -64,6 +64,7 @@ pub struct StatsDialogState {
     model_scroll: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl StatsDialogState {
     pub fn new(stats: ClaudeCodeStats) -> Self {
         Self {
@@ -322,6 +323,7 @@ pub fn load_legacy_stats_from(
 ///
 /// The caller owns date-range aggregation; this renderer draws the stats it is
 /// given. `date_range` is one of `All time`, `Last 7 days`, `Last 30 days`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn render(
     stats: &ClaudeCodeStats,
     tab: StatsTab,
@@ -332,6 +334,7 @@ pub fn render(
     render_with_all_time(stats, stats, tab, date_range, 0, width, theme)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn render_with_all_time(
     stats: &ClaudeCodeStats,
     all_time: &ClaudeCodeStats,

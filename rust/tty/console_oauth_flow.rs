@@ -690,6 +690,7 @@ pub struct ConsoleOAuthDriver {
     account_email: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ConsoleOAuthDriver {
     /// Mount the dialog (`:82-111`): initial status, the
     /// `loginWithClaudeAi` default, and the two render flags at their mount
@@ -1039,6 +1040,7 @@ pub enum BrowserLoginOutcome {
 /// What the host's pasted-code exchange ([`FlowCommand::SubmitManualCode`])
 /// reports back (`:331-346`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ManualCodeOutcome {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Succeeded { access_token: Option<String> },
@@ -1514,6 +1516,7 @@ pub struct OnboardingWizard {
     error: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl OnboardingWizard {
     /// Mount on the persisted theme (`onboarding` still runs when only
     /// `hasCompletedOnboarding` is absent, so the theme is normally `dark`).

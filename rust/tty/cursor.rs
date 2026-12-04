@@ -283,6 +283,7 @@ pub struct WrappedLine {
     ends_with_newline: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl WrappedLine {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn start(&self) -> usize {
@@ -333,6 +334,7 @@ pub struct MeasuredText {
     lines: Vec<WrappedLine>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl MeasuredText {
     /// Legacy's constructor: `text.normalize('NFC')`, then measure.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -670,6 +672,7 @@ pub struct Cursor<'a> {
     preferred_column: Option<usize>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<'a> Cursor<'a> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(measured: &'a MeasuredText, offset: usize) -> Self {

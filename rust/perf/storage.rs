@@ -36,6 +36,7 @@ pub struct MetricsStore {
     now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl MetricsStore {
     /// Create a new metrics store with the given configuration
     pub fn new(config: StorageConfig) -> Self {

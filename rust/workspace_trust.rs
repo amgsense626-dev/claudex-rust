@@ -80,6 +80,7 @@ pub enum WorkspaceTrust {
     Unknown,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl WorkspaceTrust {
     /// Fold one startup verdict into the three states.
     ///
@@ -169,6 +170,7 @@ pub enum TrustSensitiveAction {
     PluginCommand,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TrustSensitiveAction {
     /// The gate legacy applies to this action *when it is project-scoped*.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -249,6 +251,7 @@ pub enum TrustDecision {
     Deny(TrustDenyReason),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TrustDecision {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn is_allowed(self) -> bool {

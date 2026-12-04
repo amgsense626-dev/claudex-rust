@@ -618,6 +618,7 @@ pub struct TrackedTabs {
     ids: HashSet<i64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TrackedTabs {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -1855,6 +1856,7 @@ pub struct ChromeMessageReader {
     closed: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ChromeMessageReader {
     pub fn new() -> Self {
         Self::default()
@@ -2593,6 +2595,7 @@ pub struct ChromeHost {
     bound_socket: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ChromeHost {
     /// `new ChromeNativeHost()` (`:62`). `chrome_out` is the writer Chrome reads
     /// (production: `std::io::stdout()`), injected so a test can capture the
@@ -3268,6 +3271,7 @@ pub enum JsValue {
     Object(Vec<(Vec<u16>, JsValue)>),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl JsValue {
     /// A Rust `&str` as a JS string (surrogate pairs are split into units, the
     /// way V8 stores a non-BMP character).

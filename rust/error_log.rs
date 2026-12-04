@@ -351,6 +351,7 @@ impl ErrorLogEntry {
 }
 
 /// `ErrorLogSink` (`log.ts:88-96`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait ErrorLogSink: Send + Sync {
     fn log_error(&self, error: &str);
     fn log_mcp_error(&self, server_name: &str, error: &str);
@@ -849,6 +850,7 @@ pub struct BufferedWriter {
     state: Mutex<WriterState>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BufferedWriter {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(write_fn: impl Fn(&str) -> io::Result<()> + Send + Sync + 'static) -> Self {

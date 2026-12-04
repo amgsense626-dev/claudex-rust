@@ -182,6 +182,7 @@ pub struct QuestionDialog {
     submit_focus: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl QuestionDialog {
     pub fn new(questions: &[Question]) -> Self {
         Self {

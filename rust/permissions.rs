@@ -251,6 +251,7 @@ impl PartialEq for PermissionDecision {
 
 impl Eq for PermissionDecision {}
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PermissionDecision {
     #[allow(non_upper_case_globals)]
     pub const Allow: Self = Self {
@@ -1245,6 +1246,7 @@ pub fn detect_unreachable_rules(
 /// Why a call is being escalated to the user, for
 /// `createPermissionRequestMessage` (`permissions.ts:137-211`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PermissionRequestReason<'a> {
     /// A rule (already parsed into tool name + optional content) requires
     /// approval. Serialised with `permissionRuleValueToString`, so parentheses
@@ -3920,6 +3922,7 @@ fn windows_path_to_posix(path: &str) -> String {
     path.replace('\\', "/")
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Permissions {
     ///
     /// Denials are checked before explicit allow rules, so a plan-mode
@@ -5700,6 +5703,7 @@ pub struct PlanExit {
     pub first_exit: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PlanModeState {
     pub fn new(plans_directory: PathBuf) -> Self {
         Self {

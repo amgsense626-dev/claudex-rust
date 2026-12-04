@@ -854,6 +854,7 @@ pub struct VimBuffer {
     pub replaying: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl VimBuffer {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(text: &str) -> Self {
@@ -1888,6 +1889,7 @@ impl VimResponse {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl VimController {
     pub fn new(enabled: bool) -> Self {
         Self {

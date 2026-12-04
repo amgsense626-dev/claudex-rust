@@ -380,6 +380,7 @@ pub enum TaskStatus {
     Killed,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TaskStatus {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
@@ -406,6 +407,7 @@ impl TaskStatus {
 /// `messages` is the *capped UI mirror* (`appendCappedMessage`, `types.ts:88-101`),
 /// not the full transcript — the full one is the runner's local `allMessages`.
 #[derive(Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeammateRuntime {
     // TaskStateBase
     pub task_id: String,
@@ -485,6 +487,7 @@ impl PartialEq for TeammateRuntime {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TeammateRuntime {
     /// `createTeammateContext` (`teammateContext.ts`) as the plain record the
     /// runner installs around a turn.
