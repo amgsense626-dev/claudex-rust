@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use crate::provider_types::ApiFormat;
+use super::ApiFormat;
 use crate::provider_types::ProviderKind;
 
 /// Provider sidecars carry ids, provider metadata, and API keys. The shared
