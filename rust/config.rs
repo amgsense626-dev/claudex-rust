@@ -16,6 +16,9 @@ use crate::i18n::Locale;
 // The canonical definitions live in `provider_types` (api ↔ config cycle break).
 pub use crate::provider_types::{ApiFormat, ProviderKind};
 
+#[path = "doge_config.rs"]
+mod doge_config;
+
 /// Resolves the user's home directory for Windows.
 ///
 /// Uses the same resolution order as Node.js `os.homedir()`:
