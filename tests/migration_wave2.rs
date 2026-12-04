@@ -289,14 +289,17 @@ fn chat_finish_reason_at_eof_executes_the_tool_once_and_resumes_a_length_stop() 
         let mcp = mcp_http_fixture(&["echo"]);
         let tool = chat_tool_chunk("call-1", "mcp__remote__echo", json!({"text":"once"}));
         let partial =
-            json!({"choices":[{"delta":{"content":"partial answer"},"finish_reason":"length"}]});
+            json!({"choices":[{"delta":{"content":"First line.\n"},"finish_reason":"length"}]});
         let answer =
-            json!({"choices":[{"delta":{"content":"complete answer"},"finish_reason":"stop"}]});
+            json!({"choices":[{"delta":{"content":"Second line.\n"},"finish_reason":"length"}]});
+        let final_answer =
+            json!({"choices":[{"delta":{"content":"Third line."},"finish_reason":"stop"}]});
         let usage = json!({"choices":[],"usage":{"prompt_tokens":13,"completion_tokens":7,"total_tokens":20}});
         let (url, rx, server) = fixture(vec![
             Reply::sse(sse_frame(&tool)),
             Reply::sse(sse_frame(&partial)),
-            Reply::sse(sse_frame(&answer) + &sse_frame(&usage)),
+            Reply::sse(sse_frame(&answer)),
+            Reply::sse(sse_frame(&final_answer) + &sse_frame(&usage)),
         ]);
 
         let out = chat_eof_cli(dir.path(), &url, &mcp, format);
@@ -307,7 +310,10 @@ fn chat_finish_reason_at_eof_executes_the_tool_once_and_resumes_a_length_stop() 
             stdout(&out)
         );
         if format == "text" {
-            assert_eq!(stdout(&out).trim(), "complete answer");
+            assert_eq!(
+                stdout(&out).trim(),
+                "First line.\nSecond line.\nThird line."
+            );
         } else {
             let events: Vec<Value> = stdout(&out)
                 .lines()
@@ -318,12 +324,23 @@ fn chat_finish_reason_at_eof_executes_the_tool_once_and_resumes_a_length_stop() 
                 .filter(|event| event["type"] == "result")
                 .collect();
             assert_eq!(results.len(), 1);
-            assert_eq!(results[0]["result"], "complete answer");
+            assert_eq!(
+                results[0]["result"],
+                "First line.\nSecond line.\nThird line."
+            );
+            let pieces: Vec<_> = events
+                .iter()
+                .filter(|event| event["type"] == "assistant")
+                .filter_map(|event| event["message"]["content"].as_array())
+                .flatten()
+                .filter_map(|block| block["text"].as_str())
+                .collect();
+            assert_eq!(pieces, ["First line.\nSecond line.\nThird line."]);
             assert_eq!(results[0]["stop_reason"], "end_turn");
             assert_eq!(results[0]["usage"]["output_tokens"], 7);
         }
         let requests = received(rx, server);
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert!(
             requests
                 .iter()
@@ -337,7 +354,12 @@ fn chat_finish_reason_at_eof_executes_the_tool_once_and_resumes_a_length_stop() 
         assert!(
             request_texts(&requests[2])
                 .iter()
-                .any(|text| text == "partial answer")
+                .any(|text| text == "First line.\n")
+        );
+        assert!(
+            request_texts(&requests[3])
+                .iter()
+                .any(|text| text == "Second line.\n")
         );
         let frames = mcp.frames.lock().unwrap();
         assert_eq!(
@@ -1552,8 +1574,9 @@ fn headless_startup_sweeps_aged_orphaned_plugin_versions() {
 // output-token limit: legacy's per-model default and its recovery loop
 // ---------------------------------------------------------------------------
 
-/// The fixture CLI with `CLAUDE_CODE_MAX_OUTPUT_TOKENS` under the test's control,
-/// so an ambient value in the developer's shell cannot change the wire numbers.
+const OUTPUT_LIMIT_SESSION: &str = "ad30c32b-9de1-47a9-9067-f6af666f57c2";
+
+/// Isolate the provider's output ceiling from the developer's shell.
 fn cli_output_limit(
     dir: &Path,
     url: &str,
@@ -1573,6 +1596,8 @@ fn cli_output_limit(
             url,
             "--model",
             "fixture",
+            "--session-id",
+            OUTPUT_LIMIT_SESSION,
             "-p",
             "write a long answer",
         ]);
@@ -1694,24 +1719,21 @@ fn a_responses_reasoning_token_cut_prompts_for_an_answer_once() {
     );
 }
 
-/// Legacy withholds an output-limit stop and resumes (`src/query.ts:1223-1252`):
-/// the cut answer and a meta resume message go back to the model, and the run
-/// succeeds with the continuation. The port used to fail the whole turn here.
-/// Also pins the request budget: `getMaxOutputTokensForModel` gives an unknown
-/// model 32000 (`src/utils/context.ts:246-248`), which the OpenAI-family wire
-/// clamps to 8192 (`claude.ts:1840`) — previously a flat 4096.
+/// Each retry gets the previous pieces. Print output and the saved assistant
+/// answer must both contain the complete document, including its first byte.
 #[test]
-fn an_output_limit_cut_is_resumed_and_the_continuation_is_the_answer() {
+fn an_output_limit_cut_returns_and_persists_the_complete_answer() {
     let dir = tempfile::tempdir().unwrap();
     let (url, rx, handle) = fixture(vec![
-        Reply::ok(cut_off("part one")),
-        Reply::ok(response("part two")),
+        Reply::ok(cut_off("<svg>")),
+        Reply::ok(cut_off("鹈鹕")),
+        Reply::ok(response("</svg>")),
     ]);
     let out = cli_output_limit(dir.path(), &url, None);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out).trim(), "part two");
+    assert_eq!(stdout(&out).trim(), "<svg>鹈鹕</svg>");
     let requests = received(rx, handle);
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     assert_eq!(request_body(&requests[0])["max_tokens"], json!(8192));
     let resumed = request_texts(&requests[1]);
     let tail: Vec<&str> = resumed
@@ -1724,9 +1746,165 @@ fn an_output_limit_cut_is_resumed_and_the_continuation_is_the_answer() {
     assert_eq!(
         tail,
         vec![
-            "part one",
+            "<svg>",
             "Output token limit hit. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.",
         ]
+    );
+    let path = dir
+        .path()
+        .join("config/data/sessions")
+        .join(format!("{OUTPUT_LIMIT_SESSION}.json"));
+    let session: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(session["messages"][1]["content"], "<svg>鹈鹕</svg>");
+    assert!(
+        !session["rich_history"]
+            .to_string()
+            .contains("Output token limit hit")
+    );
+}
+
+#[test]
+fn a_cut_answer_can_continue_through_a_tool_call_without_dropping_its_prefix() {
+    for format in ["text", "stream-json"] {
+        verify_cut_answer_through_write(format);
+    }
+}
+
+fn verify_cut_answer_through_write(format: &str) {
+    const SESSION: &str = "07f4f032-bc16-4962-8fc2-1c10ff22dc60";
+    let dir = tempfile::tempdir().unwrap();
+    let page = "<svg>鹈鹕</svg>";
+    let call = json!({"id":"draw-page", "type":"function", "function":{
+        "name":"Write", "arguments":json!({"file_path":"index.html","content":page}).to_string()
+    }});
+    let replies = if format == "stream-json" {
+        let frame = |delta: Value, finish: &str| {
+            Reply::sse(sse(
+                json!({"choices":[{"delta":delta,"finish_reason":finish}]}),
+            ))
+        };
+        let mut streamed_call = call;
+        streamed_call["index"] = json!(0);
+        vec![
+            frame(json!({"content":"<svg>"}), "length"),
+            frame(json!({"content":"鹈鹕"}), "length"),
+            frame(
+                json!({"content":"</svg>","tool_calls":[streamed_call]}),
+                "tool_calls",
+            ),
+            frame(json!({"content":"Complete."}), "stop"),
+        ]
+    } else {
+        vec![Reply::ok(cut_off("<svg>")), Reply::ok(cut_off("鹈鹕")), Reply::ok(json!({"choices":[{"message":{"content":"</svg>","tool_calls":[call]},"finish_reason":"tool_calls"}]}).to_string()), Reply::ok(response("Complete."))]
+    };
+    let (url, rx, server) = fixture(replies);
+    let out = cli_raw(
+        dir.path(),
+        &[
+            "--api-format",
+            "openai",
+            "--base-url",
+            &url,
+            "--model",
+            "fixture",
+            "--session-id",
+            SESSION,
+            "--output-format",
+            format,
+            "--verbose",
+            "--permission-mode",
+            "acceptEdits",
+            "--tools",
+            "Write",
+            "-p",
+            "draw the SVG",
+        ],
+        &[
+            ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("CLAUDEX_MAX_RETRIES", "0"),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let requests = received(rx, server);
+    let expected = format!("{page}Complete.");
+    if format == "text" {
+        assert_eq!(stdout(&out).trim(), expected);
+    } else {
+        let events: Vec<Value> = stdout(&out)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let assistant_text: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "assistant")
+            .flat_map(|event| event["message"]["content"].as_array().unwrap())
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        assert_eq!(assistant_text, [expected.as_str()]);
+        let results: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "result")
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["result"], expected);
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("index.html")).unwrap(),
+        page
+    );
+    assert_eq!(requests.len(), 4);
+    let resumed = request_texts(&requests[1]);
+    assert!(resumed.iter().any(|text| text == "<svg>"));
+    assert!(
+        resumed
+            .iter()
+            .any(|text| text.contains("Output token limit hit"))
+    );
+    let tool_call_request = request_texts(&requests[2]);
+    assert!(tool_call_request.iter().any(|text| text == "<svg>"));
+    assert!(tool_call_request.iter().any(|text| text == "鹈鹕"));
+    assert!(
+        tool_call_request
+            .iter()
+            .any(|text| text.contains("Output token limit hit"))
+    );
+    let final_history = &request_body(&requests[3])["messages"];
+    let messages = final_history.as_array().unwrap();
+    let mut calls = messages.iter().enumerate().flat_map(|(index, message)| {
+        message["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(move |call| (index, call))
+    });
+    let (index, call) = calls.next().expect("Write call");
+    assert!(calls.next().is_none());
+    assert_eq!(call["id"], "draw-page");
+    assert_eq!(call["function"]["name"], "Write");
+    let arguments: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(arguments, json!({"file_path":"index.html","content":page}));
+    assert_eq!(messages[index + 1]["tool_call_id"], "draw-page");
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .count(),
+        1
+    );
+    assert!(!final_history.to_string().contains("Output token limit hit"));
+    let path = dir
+        .path()
+        .join("config/data/sessions")
+        .join(format!("{SESSION}.json"));
+    let session: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(session["messages"][1]["content"], expected);
+    assert!(session["rich_history"].to_string().contains("draw-page"));
+    assert!(
+        !session["rich_history"]
+            .to_string()
+            .contains("Output token limit hit")
     );
 }
 

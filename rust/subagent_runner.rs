@@ -1470,6 +1470,7 @@ impl SubagentRunnerImpl {
 
         let mut turns: u32 = 0;
         let mut output_limit_recoveries: usize = 0;
+        let mut continuation = crate::query_helpers::OutputContinuation::default();
         let mut final_answer = crate::query_helpers::FinalAnswerRecovery::default();
         let mut total_tool_use_count: u64 = 0;
         let mut usage = SubagentUsage::default();
@@ -1505,6 +1506,7 @@ impl SubagentRunnerImpl {
             );
             let mut request_messages =
                 crate::tool_discovery::request_history(&messages, search_enabled);
+            continuation.append_to_request(&mut request_messages);
             final_answer.prepare(&mut request_messages, &mut options, total_tool_use_count > 0);
             // `query.ts:381-392` for the child: apply the per-message budget to
             // the REQUEST copy. Never to `messages` (and therefore never to the
@@ -1568,7 +1570,7 @@ impl SubagentRunnerImpl {
                 .as_ref()
                 .map(usage_from_value)
                 .unwrap_or_default();
-            match final_answer.observe(&turn, &options) {
+            match final_answer.observe(&turn, &options, continuation.awaiting_fragment()) {
                 Ok(false) => {}
                 disposition => {
                     usage.add_assign(&turn_usage);
@@ -1609,7 +1611,6 @@ impl SubagentRunnerImpl {
                             .exhausted_recovery_message(client.output_token_limit(&options))
                     );
                 }
-                turn.status = TurnStatus::Completed;
                 if turn.tool_calls.is_empty() {
                     output_limit_recoveries += 1;
                     // The cut turn still billed its tokens, so account for them
@@ -1618,19 +1619,13 @@ impl SubagentRunnerImpl {
                     if let Some(parent) = &parent_tool_use_id {
                         crate::tty::note_agent_tokens(parent, usage.total_tokens());
                     }
-                    if !turn.content.is_empty() {
-                        transcript
-                            .append_turn(&turn, &request.cwd)
-                            .context("could not write a cut-off subagent turn to its transcript")?;
-                        assistant_texts.push(text_blocks(&turn));
-                        messages.push(turn.assistant_message());
-                    }
-                    messages.push(RichMessage::user(resume));
+                    continuation.retain_cut(&turn, resume);
                     // A recovery carries turnCount over (`query.ts:1231-1244`), so
                     // it must not consume one of the subagent's `max_turns`.
                     turns = turns.saturating_sub(1);
                     continue;
                 }
+                turn.status = TurnStatus::Completed;
             }
             match &turn.status {
                 TurnStatus::Completed => {
@@ -1674,6 +1669,11 @@ impl SubagentRunnerImpl {
                         crate::api::TRUNCATED_TOOL_BATCH
                     )
                 }
+            }
+            if turn.tool_calls.is_empty() {
+                continuation.finish(&mut turn);
+            } else {
+                turn.content = continuation.tool_message(&turn).content;
             }
             transcript
                 .append_turn(&turn, &request.cwd)
@@ -5634,12 +5634,17 @@ mod tests {
         let (base_url, server) = scripted_server(vec![
             // Cut mid-answer: text but `max_tokens`, no tool_use.
             json!({
-                "content": [{"type": "text", "text": "cut part"}],
+                "content": [{"type": "text", "text": "cut part and "}],
                 "stop_reason": "max_tokens",
                 "usage": {"input_tokens": 7, "output_tokens": 64}
             }),
             json!({
-                "content": [{"type": "text", "text": "the rest"}],
+                "content": [{"type":"text","text":"the rest"},{"type":"tool_use","id":"child-read","name":"Read","input":{"file_path":"x"}}],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 8, "output_tokens": 9}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "."}],
                 "stop_reason": "end_turn",
                 "usage": {"input_tokens": 8, "output_tokens": 9}
             }),
@@ -5651,21 +5656,29 @@ mod tests {
             dir.path().to_path_buf(),
         );
         let outcome = runner.run(&request("write a lot")).unwrap();
-        // finalizeAgentTool reports the LAST text-carrying assistant turn.
         assert_eq!(
             outcome.content,
             vec![SubagentTextBlock {
-                text: "the rest".into()
+                text: "cut part and the rest.".into()
             }]
         );
+        assert_eq!(
+            outcome.last_assistant_message.as_deref(),
+            Some("cut part and the rest.")
+        );
+        assert_eq!(outcome.total_tool_use_count, 1);
+        assert_eq!(host.calls.lock().unwrap()[0].id, "child-read");
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 2, "the cut is followed by one resume");
+        assert_eq!(requests.len(), 3, "resume, then the tool's result");
         // The resume request carries the cut answer plus legacy's meta message.
         assert!(requests[1].contains("cut part"), "the cut text replays");
         assert!(
             requests[1].contains("Output token limit hit. Resume directly"),
             "legacy's resume instruction is in the second request"
         );
+        assert!(requests[2].contains("cut part and the rest"));
+        assert!(requests[2].contains("child-read"));
+        assert!(!requests[2].contains("Output token limit hit"));
     }
 
     #[test]

@@ -21422,6 +21422,7 @@ fn ask_rich(
     let mut schema_retries: usize = 0;
     let max_schema_retries = structured_output_retry_limit();
     let mut output_limit_recoveries: usize = 0;
+    let mut continuation = query_helpers::OutputContinuation::default();
     let mut final_answer = query_helpers::FinalAnswerRecovery::default();
     // Legacy `AutoCompactTrackingState` (`query.ts:207`) and the
     // `hasAttemptedReactiveCompact` cell (`:209`). The decision layer lives in
@@ -21598,6 +21599,7 @@ fn ask_rich(
             );
             let mut request_history =
                 tool_discovery::request_history(&conversation, registry.search_enabled);
+            continuation.append_to_request(&mut request_history);
             final_answer.prepare(
                 &mut request_history,
                 &mut options,
@@ -21906,7 +21908,8 @@ fn ask_rich(
             prompt_usage.record(turn.usage.as_ref());
             registry.prompt_usage = prompt_usage;
             if let Some(live) = &registry.live_controls {
-                live.effort.record_usage(turn.usage.as_ref(), registry.prompt_usage);
+                live.effort
+                    .record_usage(turn.usage.as_ref(), registry.prompt_usage);
             }
             registry.sync_model_hooks(client);
             // A 529/model fallback can swap the client mid-turn; legacy's
@@ -21925,7 +21928,7 @@ fn ask_rich(
             // `Option` keeps legacy's literal `stop_reason: null` for a turn
             // that reported none.
             tx.stats_mut().stop_reason = Some(turn.stop_reason.clone());
-            if final_answer.observe(&turn, &options)? {
+            if final_answer.observe(&turn, &options, continuation.awaiting_fragment())? {
                 registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
                 registry.last_usage = turn.usage.clone();
                 turn_index = turn_index.saturating_sub(1);
@@ -21955,9 +21958,10 @@ fn ask_rich(
                 if turn.tool_calls.is_empty()
                     && output_limit_recoveries >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT
                 {
-                    bail!(turn.status.exhausted_recovery_message(
-                        client.output_token_limit(&options)
-                    ));
+                    bail!(
+                        turn.status
+                            .exhausted_recovery_message(client.output_token_limit(&options))
+                    );
                 }
                 if turn.status == TurnStatus::TruncatedToolBatch && tty::stream_band_live() {
                     let notice = format!(
@@ -21969,19 +21973,9 @@ fn ask_rich(
                     tty::report_turn_event(tty::TurnEvent::SystemNotice(notice.clone()));
                     tty::record_transcript(tty::TranscriptEntry::system(notice));
                 }
-                turn.status = TurnStatus::Completed;
                 if turn.tool_calls.is_empty() {
                     output_limit_recoveries += 1;
-                    // An empty cut (nothing rendered before the limit) has no
-                    // assistant content to replay, and an empty assistant turn
-                    // would be rejected by every wire format.
-                    if !turn.content.is_empty() {
-                        if registry.stream {
-                            tx.emit_turn(&turn, metadata.clone())?;
-                        }
-                        conversation.push(turn.assistant_message());
-                    }
-                    conversation.push(RichMessage::user(resume));
+                    continuation.retain_cut(&turn, resume);
                     registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
                     registry.last_usage = turn.usage.clone();
                     // A recovery transition carries `turnCount` over unchanged
@@ -21991,6 +21985,7 @@ fn ask_rich(
                     turn_index = turn_index.saturating_sub(1);
                     continue;
                 }
+                turn.status = TurnStatus::Completed;
             }
             // Legacy turns a provider failure into an assistant `api_error`
             // message whose content is `${API_ERROR_MESSAGE_PREFIX}:
@@ -22038,8 +22033,9 @@ fn ask_rich(
             // `maybe_run_session_memory` owns the gate and never fails a turn.
             maybe_run_session_memory(registry, state, &conversation, &turn);
             if turn.tool_calls.is_empty() {
-                // A final answer has no tool_result to retry. Check the same contract
-                // as finish_success before publishing the turn or committing the session.
+                if turn.status == TurnStatus::Completed {
+                    continuation.finish(&mut turn);
+                }
                 writer.validate_completed_turn(&turn)?;
                 let answer = turn.text();
                 if registry.stream {
@@ -22098,6 +22094,22 @@ fn ask_rich(
                 // (`toolExecution.ts:401`); tool_loop's denial path renders it.
             }
             let mut results = Vec::new();
+            let tool_message = continuation.tool_message(&turn);
+            let mut tool_event = std::borrow::Cow::Borrowed(&turn);
+            if registry.stream
+                && continuation.is_active()
+                && turn
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, api::ContentBlock::Text(_)))
+            {
+                // The final answer carries this text. The tool event retains
+                // the original calls, reasoning and usage while it is in flight.
+                tool_event
+                    .to_mut()
+                    .content
+                    .retain(|block| !matches!(block, api::ContentBlock::Text(_)));
+            }
             if let Some(raw) = &registry.schema {
                 if turn.tool_calls.len() == 1 && turn.tool_calls[0].name == "StructuredOutput" {
                     let call = &turn.tool_calls[0];
@@ -22111,9 +22123,9 @@ fn ask_rich(
                         Ok(value) => value,
                         Err(error) => {
                             if registry.stream {
-                                tx.emit_turn(&turn, metadata.clone())?;
+                                tx.emit_turn(&tool_event, metadata.clone())?;
                             }
-                            conversation.push(turn.assistant_message());
+                            conversation.push(tool_message);
                             // Legacy's retry counter has no output-format gate
                             // (`QueryEngine.ts:1005-1047` counts the synthetic
                             // tool's calls on the message stream itself): a
@@ -22153,7 +22165,7 @@ fn ask_rich(
                     // Validate every final output block before any success commit.
                     schema.validate_tool_call(call)?;
                     if registry.stream {
-                        tx.emit_turn(&turn, metadata.clone())?;
+                        tx.emit_turn(&tool_event, metadata.clone())?;
                     }
                     // Fourth position of the same tail-of-iteration check: this
                     // branch terminates the run through `finish_structured_tool`
@@ -22163,7 +22175,7 @@ fn ask_rich(
                     if let Some(message) = max_budget_usd_failure(registry) {
                         bail!("{message}");
                     }
-                    conversation.push(turn.assistant_message());
+                    conversation.push(tool_message);
                     messages.push(Message::assistant(answer));
                     let history = session::reconcile_rich_history(messages, &conversation);
                     if let Err(error) = state.update_with_provider(
@@ -22182,7 +22194,7 @@ fn ask_rich(
                 }
             }
             if registry.stream {
-                tx.emit_turn(&turn, metadata.clone())?;
+                tx.emit_turn(&tool_event, metadata.clone())?;
             }
             // The same tail-of-iteration check, on the branch that keeps going:
             // legacy's consumer sees the assistant message (with its `tool_use`
@@ -22404,7 +22416,7 @@ fn ask_rich(
                     streaming_tool_executor::ExecutorAction::Done => break,
                 }
             }
-            conversation.push(turn.assistant_message());
+            conversation.push(tool_message);
             // Drain the lazy (Read-triggered) instructions queued during this
             // tool batch and append them to the SAME user message, so the model
             // sees them immediately after the tool results — legacy runs

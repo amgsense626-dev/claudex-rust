@@ -4,6 +4,86 @@ use crate::api::{ContentBlock, ProviderTurn, RichMessage, RichOptions, TurnStatu
 const FINAL_ANSWER_REQUEST: &str = "Please give the user your final answer now, using the information and tool results already available.";
 const CONTINUE_TASK_REQUEST: &str = "Continue the user's task. If you need an available tool to do the work, call it now. Otherwise, give the user your final answer.";
 
+/// A provider can stop halfway through a sentence at its output limit. Keep
+/// the continuation exchange on the request side until the logical assistant
+/// message is complete. The user's transcript then has one answer and no
+/// fabricated user turn telling the assistant to continue.
+#[derive(Default)]
+pub(crate) struct OutputContinuation {
+    request_history: Vec<RichMessage>,
+    text: Option<String>,
+}
+
+impl OutputContinuation {
+    pub(crate) fn is_active(&self) -> bool {
+        self.text.is_some()
+    }
+
+    pub(crate) fn awaiting_fragment(&self) -> bool {
+        !self.request_history.is_empty()
+    }
+
+    pub(crate) fn append_to_request(&self, request: &mut Vec<RichMessage>) {
+        request.extend_from_slice(&self.request_history);
+    }
+
+    pub(crate) fn retain_cut(&mut self, turn: &ProviderTurn, instruction: &str) {
+        self.text
+            .get_or_insert_with(String::new)
+            .push_str(&turn.text());
+        if !turn.content.is_empty() {
+            self.request_history.push(turn.assistant_message());
+        }
+        self.request_history
+            .push(RichMessage::meta_user(instruction));
+    }
+
+    pub(crate) fn tool_message(&mut self, turn: &ProviderTurn) -> RichMessage {
+        let mut message = turn.assistant_message();
+        if let Some(text) = &mut self.text {
+            text.push_str(&turn.text());
+            // Fold the real fragments into the call that completed them. The
+            // synthetic resume prompts are local to the requests that needed them.
+            let prefix: String = self
+                .request_history
+                .drain(..)
+                .filter(|message| message.role == "assistant")
+                .flat_map(|message| message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            prepend_text(&mut message.content, prefix);
+        }
+        message
+    }
+
+    pub(crate) fn finish(&mut self, turn: &mut ProviderTurn) {
+        if let Some(prefix) = self.text.take() {
+            prepend_text(&mut turn.content, prefix);
+        }
+        self.request_history.clear();
+    }
+}
+
+fn prepend_text(blocks: &mut Vec<ContentBlock>, mut prefix: String) {
+    if prefix.is_empty() {
+        return;
+    }
+    // Keep the provider's signed thinking at the start of its original turn.
+    let position = blocks
+        .iter()
+        .position(|block| matches!(block, ContentBlock::Text(_) | ContentBlock::ToolUse(_)))
+        .unwrap_or(blocks.len());
+    if let Some(ContentBlock::Text(suffix)) = blocks.get_mut(position) {
+        prefix.push_str(suffix);
+        *suffix = prefix;
+    } else {
+        blocks.insert(position, ContentBlock::Text(prefix));
+    }
+}
+
 fn has_visible_answer(turn: &ProviderTurn) -> bool {
     turn.content
         .iter()
@@ -73,6 +153,7 @@ impl FinalAnswerRecovery {
         &mut self,
         turn: &ProviderTurn,
         options: &RichOptions,
+        continuation_pending: bool,
     ) -> anyhow::Result<bool> {
         let requested = matches!(self, Self::Requested);
         if turn
@@ -91,7 +172,10 @@ impl FinalAnswerRecovery {
         let completed = turn.status == TurnStatus::Completed
             && matches!(turn.stop_reason.as_deref(), Some("end_turn") | None);
         let output_limited = matches!(&turn.status, TurnStatus::Incomplete(reason) if crate::api::is_output_limit_stop(reason));
-        if !(completed || output_limited) || !(requested || has_reasoning(turn)) {
+        let empty_continuation = continuation_pending && completed;
+        if !(completed || output_limited)
+            || !(requested || has_reasoning(turn) || empty_continuation)
+        {
             return Ok(false);
         }
         if !matches!(self, Self::Available) {
@@ -157,6 +241,39 @@ mod tests {
     }
 
     #[test]
+    fn continuation_keeps_text_returned_with_a_tool_call_and_finishes_once() {
+        let mut continuation = OutputContinuation::default();
+        continuation.retain_cut(
+            &completed(vec![ContentBlock::Text("<svg>".into())], Some("max_tokens")),
+            "resume",
+        );
+        let tool_turn = completed(
+            vec![
+                ContentBlock::Text("鹈鹕</svg>".into()),
+                ContentBlock::ToolUse(crate::tools::ToolCall {
+                    id: "draw-page".into(),
+                    name: "Write".into(),
+                    input: serde_json::json!({"file_path":"index.html"}),
+                }),
+            ],
+            Some("tool_calls"),
+        );
+        let history = continuation.tool_message(&tool_turn);
+        assert!(
+            matches!(history.content.first(), Some(ContentBlock::Text(text)) if text == "<svg>鹈鹕</svg>")
+        );
+        assert_eq!(tool_turn.text(), "鹈鹕</svg>");
+        let mut final_turn = completed(
+            vec![ContentBlock::Text("Complete.".into())],
+            Some("end_turn"),
+        );
+        continuation.finish(&mut final_turn);
+        continuation.finish(&mut final_turn);
+        assert_eq!(final_turn.text(), "<svg>鹈鹕</svg>Complete.");
+        assert!(!continuation.is_active());
+    }
+
+    #[test]
     fn final_answer_recovery_recognizes_private_reasoning_and_rejects_a_second_empty_reply() {
         let stop = Some("end_turn");
         let mut hidden = completed(vec![ContentBlock::Text(" \n".into())], stop);
@@ -165,23 +282,27 @@ mod tests {
             assert!(!is_result_successful(&hidden));
             let options = RichOptions::default();
             let mut recovery = FinalAnswerRecovery::default();
-            assert!(recovery.observe(&hidden, &options).unwrap());
+            assert!(recovery.observe(&hidden, &options, false).unwrap());
             assert!(
                 recovery
-                    .observe(&completed(Vec::new(), stop), &options)
+                    .observe(&completed(Vec::new(), stop), &options, false)
                     .is_err()
             );
         }
         for reason in ["max_output_tokens", "max_tokens", "length"] {
             hidden.status = TurnStatus::Incomplete(reason.into());
             let mut recovery = FinalAnswerRecovery::default();
-            assert!(recovery.observe(&hidden, &RichOptions::default()).unwrap());
+            assert!(
+                recovery
+                    .observe(&hidden, &RichOptions::default(), false)
+                    .unwrap()
+            );
         }
         let drain = completed(Vec::new(), stop);
         assert!(is_result_successful(&drain));
         assert!(
             !FinalAnswerRecovery::default()
-                .observe(&drain, &RichOptions::default())
+                .observe(&drain, &RichOptions::default(), false)
                 .unwrap()
         );
     }
@@ -206,7 +327,7 @@ mod tests {
                 .into(),
             ..RichOptions::default()
         };
-        assert!(recovery.observe(&thinking, &options).unwrap());
+        assert!(recovery.observe(&thinking, &options, false).unwrap());
         let mut wire = vec![RichMessage::user("hi")];
         recovery.prepare(&mut wire, &mut options, true);
         assert_eq!(wire.len(), 2);
@@ -220,10 +341,10 @@ mod tests {
             name: "Read".into(),
             input: serde_json::json!({}),
         });
-        assert!(recovery.observe(&unexpected, &options).is_err());
+        assert!(recovery.observe(&unexpected, &options, false).is_err());
         assert!(
             !FinalAnswerRecovery::default()
-                .observe(&unexpected, &options)
+                .observe(&unexpected, &options, false)
                 .unwrap()
         );
     }
