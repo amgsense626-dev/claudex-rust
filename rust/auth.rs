@@ -2822,7 +2822,7 @@ fn read_stored_oauth(config_dir: &Path) -> Result<StoredOAuth> {
 }
 
 fn stored_oauth_is_usable(value: &StoredOAuth) -> bool {
-    !value.access_token.trim().is_empty() && !oauth_expired(value.expires_at)
+    !value.access_token.trim().is_empty() && !oauth_expired_with_buffer(value.expires_at)
 }
 
 /// Legacy `getBridgeAccessToken` (`src/bridge/bridgeConfig.ts:38-40`): the
@@ -2837,7 +2837,7 @@ pub(crate) fn stored_access_token(config_dir: &Path) -> Option<String> {
         return Some(token);
     }
     let stored = read_stored_oauth(config_dir).ok()?;
-    (!stored.access_token.trim().is_empty()).then_some(stored.access_token)
+    stored_oauth_is_usable(&stored).then_some(stored.access_token)
 }
 
 /// The Claude OAuth token that may be placed in a repository secret for CI.
@@ -2859,7 +2859,7 @@ pub(crate) fn claude_oauth_token_for_ci(config_dir: &Path) -> Result<String> {
          CLAUDE_CODE_OAUTH_TOKEN"
     })?;
     let token = validate_oauth_token_value(&stored.access_token, "stored access_token")?;
-    if oauth_expired(stored.expires_at) {
+    if oauth_expired_with_buffer(stored.expires_at) {
         bail!("the stored Claude OAuth token is expired; run `claudex auth login` again");
     }
     if !should_use_claude_ai_auth(&stored.scopes) {
@@ -2888,10 +2888,7 @@ pub(crate) fn settings_sync_oauth_tokens(config_dir: &Path) -> Option<(String, V
         return Some((token, vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()]));
     }
     let stored = read_stored_oauth(config_dir).ok()?;
-    if stored.access_token.trim().is_empty() {
-        return None;
-    }
-    Some((stored.access_token, stored.scopes))
+    stored_oauth_is_usable(&stored).then_some((stored.access_token, stored.scopes))
 }
 
 fn oauth_expired(expires_at: Option<u64>) -> bool {
