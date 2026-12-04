@@ -999,7 +999,7 @@ fn legacy_auth_status_lines(
     let logged_in =
         status.logged_in || provider != LegacyApiProvider::FirstParty || has_api_key_env_var;
     if !logged_in {
-        lines.push("Not logged in. Run claude auth login to authenticate.".to_owned());
+        lines.push("Not logged in. Run 'claudex auth login' to authenticate.".to_owned());
     }
     lines
 }
@@ -1038,7 +1038,7 @@ fn request_refresh_token_body(refresh_token: &str, scope: &str) -> Result<serde_
     let (status, body) = read_oauth_json_response(response)?;
     if !status.is_success() {
         let message = oauth_endpoint_error_message(&body, "token refresh failed");
-        bail!("OAuth token refresh failed ({status}): {message}");
+        bail!("OAuth token refresh failed (HTTP {}): {}. Check your network connection and verify your refresh token.", status, message);
     }
     Ok(body)
 }
@@ -1282,7 +1282,10 @@ fn fetch_and_store_user_roles_with_base(stored: &mut StoredOAuth, api_base: &str
         .send()
         .context("OAuth roles request failed")?;
     if !response.status().is_success() {
-        bail!("Failed to fetch user roles: {}", response.status().as_str());
+        bail!(
+            "Failed to fetch user roles (HTTP {}): the server rejected the request. Your login may have expired; run 'claudex auth login' again, or check your network connection.",
+            response.status().as_str()
+        );
     }
     let body: serde_json::Value = response
         .json()
@@ -1313,7 +1316,10 @@ fn create_api_key_with_base(access_token: &str, api_base: &str) -> Result<String
         .send()
         .context("OAuth API-key creation request failed")?;
     if !response.status().is_success() {
-        bail!("Failed to create API key: {}", response.status().as_str());
+        bail!(
+            "Failed to create API key (HTTP {}): the server rejected the request. Your login may have expired; run 'claudex auth login' again, or check your network connection.",
+            response.status().as_str()
+        );
     }
     let body: serde_json::Value = response
         .json()
@@ -2421,7 +2427,7 @@ mod dpapi {
         };
         if protected == 0 {
             bail!(
-                "Windows DPAPI encryption failed: {}",
+                "Windows DPAPI encryption failed: {}. Run 'claudex auth login' again to re-create the credential file.",
                 std::io::Error::last_os_error()
             );
         }
@@ -2450,7 +2456,7 @@ mod dpapi {
         };
         if plaintext == 0 {
             bail!(
-                "Windows DPAPI decryption failed: {}",
+                "Windows DPAPI decryption failed: {}. The credential file may belong to a different Windows user or machine; run 'claudex auth login' again to re-authenticate.",
                 std::io::Error::last_os_error()
             );
         }
@@ -5292,7 +5298,7 @@ pub fn anthropic_api_key_with_source(
         let oauth_present = js_truthy_env("CLAUDE_CODE_OAUTH_TOKEN").is_some()
             || js_truthy_env("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR").is_some();
         if api_key_env.is_none() && !oauth_present {
-            bail!("DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN env var is required");
+            bail!("Authentication required: set DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'claudex auth login' to authenticate");
         }
         if let Some(key) = effective {
             return Ok(AnthropicApiKey {
@@ -8300,7 +8306,7 @@ mod tests {
             lines,
             vec![
                 "Proxy: http://proxy.example.test:8080",
-                "Not logged in. Run claude auth login to authenticate.",
+                "Not logged in. Run 'claudex auth login' to authenticate.",
             ]
         );
     }
@@ -9315,7 +9321,7 @@ mod tests {
         let error = manual_login_capture(Some("code-1".to_owned()), false, false)
             .expect_err("legacy lets the createAndStoreApiKey throw escape login");
         assert!(
-            format!("{error:#}").contains("Failed to create API key: 500"),
+            format!("{error:#}").contains("Failed to create API key (HTTP 500)"),
             "mint error must propagate, got: {error:#}"
         );
         server.join().unwrap();
@@ -10553,7 +10559,7 @@ mod tests {
             .expect_err("legacy throws in this branch");
         assert_eq!(
             error.to_string(),
-            "DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN env var is required"
+            "Authentication required: set DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'claudex auth login' to authenticate"
         );
     }
 

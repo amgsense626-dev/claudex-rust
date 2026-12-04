@@ -3397,21 +3397,26 @@ pub fn update_enabled_plugins_in(
 }
 
 fn write_json_atomic(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
-    let parent = path.parent().context("JSON file has no parent")?;
-    std::fs::create_dir_all(parent)?;
+    let parent = path
+        .parent()
+        .with_context(|| format!("JSON file has no parent directory: {}", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
     let temporary = path.with_extension("json.tmp");
     std::fs::write(
         &temporary,
         crate::json::to_string_pretty_js(value, 2)?.into_bytes(),
-    )?;
-    std::fs::rename(&temporary, path).or_else(|error| {
+    )
+    .with_context(|| format!("failed to write {}", temporary.display()))?;
+    let rename_result = std::fs::rename(&temporary, path).or_else(|error| {
         if path.exists() {
             std::fs::remove_file(path)?;
             std::fs::rename(&temporary, path)
         } else {
             Err(error)
         }
-    })?;
+    });
+    rename_result.with_context(|| format!("failed to replace {}", path.display()))?;
     Ok(())
 }
 

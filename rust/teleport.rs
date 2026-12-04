@@ -6038,7 +6038,7 @@ mod tests {
         assert!(outcome.file_id.is_empty());
         assert_eq!(
             outcome.error.as_deref(),
-            Some("Authentication failed: invalid or missing API key")
+            Some("Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable.")
         );
         let _ = server.finish();
     }

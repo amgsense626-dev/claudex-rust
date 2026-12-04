@@ -56,7 +56,8 @@ pub fn export_history(entries: &[CommandEntry], path: impl AsRef<Path>) -> Resul
 
     let json = serde_json::to_string_pretty(&export).context("Failed to serialize history")?;
 
-    fs::write(path.as_ref(), json).context("Failed to write export file")?;
+    fs::write(path.as_ref(), json)
+        .with_context(|| format!("Failed to write export file {}", path.as_ref().display()))?;
 
     Ok(())
 }
@@ -64,7 +65,8 @@ pub fn export_history(entries: &[CommandEntry], path: impl AsRef<Path>) -> Resul
 /// Import command history from JSON file.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn import_history(path: impl AsRef<Path>) -> Result<Vec<ExportedCommand>> {
-    let json = fs::read_to_string(path.as_ref()).context("Failed to read import file")?;
+    let json = fs::read_to_string(path.as_ref())
+        .with_context(|| format!("Failed to read import file {}", path.as_ref().display()))?;
 
     let export: HistoryExport =
         serde_json::from_str(&json).context("Failed to parse history JSON")?;
