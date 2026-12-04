@@ -4191,6 +4191,46 @@ impl LocalTools {
         (result, fork)
     }
 
+    /// Async batch executor for concurrency-safe tools.
+    ///
+    /// Uses tokio::spawn_blocking to run multiple read-only tools concurrently
+    /// while keeping the synchronous tool implementations unchanged.
+    pub async fn execute_batch_concurrent_async(
+        &self,
+        calls: Vec<ToolCall>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Vec<(ToolResult, LocalTools)> {
+        let futures: Vec<_> = calls
+            .into_iter()
+            .filter(|call| is_parallel_batchable(&call.name))
+            .map(|call| {
+                let this = self.clone();
+                let cancelled = cancelled.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut fork = this;
+                    fork.workspace.set_cwd_updates_enabled(false);
+                    let result = fork.execute_with_cancel(&call, || {
+                        cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                    });
+                    (result, fork)
+                })
+            })
+            .collect();
+
+        let mut results = Vec::new();
+        for handle in futures {
+            match handle.await {
+                Ok(result) => results.push(result),
+                Err(_) => {
+                    // Panicked during execution - this shouldn't happen
+                    // in normal operation, but we continue processing
+                }
+            }
+        }
+        results
+    }
+
+
     fn try_execute(
         &mut self,
         call: &ToolCall,
