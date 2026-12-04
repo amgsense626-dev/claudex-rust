@@ -22,7 +22,12 @@ pub struct ResourceLimits {
     pub max_output_tokens: Option<u64>,
     /// Maximum total execution time
     pub max_duration: Option<Duration>,
-    /// Maximum memory usage in MB
+    /// Maximum memory usage in MB (process-global limit).
+    ///
+    /// **Important**: This measures the entire process working set via the system
+    /// collector, NOT per-agent memory. When multiple agents run concurrently
+    /// within the same process, they all observe the same total process memory.
+    /// Set thresholds high enough to accommodate concurrent execution.
     pub max_memory_mb: Option<u64>,
     /// Timeout for individual tool calls
     pub tool_timeout: Duration,
@@ -40,7 +45,7 @@ impl ResourceLimits {
             // before its tool calls run. Callers can still set an explicit cap.
             max_output_tokens: None,
             max_duration: Some(Duration::from_secs(3600)), // 1 hour
-            max_memory_mb: Some(2048),
+            max_memory_mb: Some(8192), // Raised for concurrent agent execution
             tool_timeout: Duration::from_secs(300), // 5 minutes
         }
     }
@@ -65,7 +70,7 @@ impl ResourceLimits {
             max_input_tokens: Some(100_000),
             max_output_tokens: Some(4_000),
             max_duration: Some(Duration::from_secs(300)),
-            max_memory_mb: Some(512),
+            max_memory_mb: Some(2048), // Raised for concurrent agent execution
             tool_timeout: Duration::from_secs(60),
         }
     }
@@ -677,7 +682,11 @@ impl AgentExecutionContext {
     }
 }
 
-/// Get current process memory usage in MB
+/// Get current process memory usage in MB.
+///
+/// **Important**: Returns the total process working set via system collector.
+/// This is a process-global measurement, NOT per-agent. All concurrent agents
+/// within the same process will observe the same value.
 fn get_current_memory_mb() -> u64 {
     #[cfg(windows)]
     {
