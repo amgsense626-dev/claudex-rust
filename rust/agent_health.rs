@@ -93,6 +93,7 @@ impl HealthCheckResult {
 
 /// Overall health status
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HealthStatus {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub healthy: bool,
@@ -101,6 +102,7 @@ pub struct HealthStatus {
     pub timestamp: Instant,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HealthStatus {
     pub fn new(checks: Vec<HealthCheckResult>) -> Self {
         let healthy = checks.iter().all(|c| c.passed);
@@ -501,6 +503,7 @@ pub struct HealthMonitor {
     max_history: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HealthMonitor {
     pub fn new(checker: CompositeHealthCheck) -> Self {
         Self {

@@ -193,6 +193,7 @@ pub struct SkillSources {
     detector: crate::skills::SkillChangeDetector,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SkillSources {
     pub fn new(dirs: Vec<PathBuf>) -> Self {
         Self {

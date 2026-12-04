@@ -596,6 +596,7 @@ pub struct ChildExit {
 /// A spawned child. The adapter decides how streams map onto the Node
 /// `ChildProcess` contract; this port only needs the pieces
 /// `sessionRunner.ts` uses.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait ChildProcess: Send + Sync {
     fn pid(&self) -> Option<u32>;
     fn take_stdout(&self) -> Option<Box<dyn BufRead + Send>>;
@@ -981,6 +982,7 @@ pub struct SessionMachine {
     done: Arc<DoneLatch>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionMachine {
     pub fn new(config: MachineConfig, done: Arc<DoneLatch>) -> Self {
         Self {
@@ -1338,6 +1340,7 @@ pub fn build_child_env(
 
 /// `SessionHandle` (`types.ts:178-190`). `done` is a promise in legacy; here
 /// it is a latch with `done_status`/`wait_for_done`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait SessionHandle: Send + Sync {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn session_id(&self) -> String;

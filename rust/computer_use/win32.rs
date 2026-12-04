@@ -1772,6 +1772,7 @@ pub struct Win32Office {
     shell: Arc<dyn Shell>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Win32Office {
     pub fn new(shell: Arc<dyn Shell>) -> Self {
         Self { shell }

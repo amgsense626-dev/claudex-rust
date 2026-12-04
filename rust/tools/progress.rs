@@ -156,6 +156,7 @@ pub struct SearchProgress {
     pub result_count: Option<u64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SearchProgress {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn query_update(query: impl Into<String>) -> Self {
@@ -234,6 +235,7 @@ impl AgentProgress {
 
 /// Any producer's payload, in the one slot the host drains per tick.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum Payload {
     Shell(Box<ShellProgressData>),
     WaitingForTask(WaitingForTask),

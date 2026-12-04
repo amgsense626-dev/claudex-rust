@@ -669,6 +669,7 @@ pub struct RecordingTransport {
     fail_with: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl RecordingTransport {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -725,6 +726,7 @@ pub struct PendingExport {
     dropped: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PendingExport {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn push(&mut self, batch: TelemetryBatch) {
@@ -1066,6 +1068,7 @@ pub fn install(
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl InstalledTelemetry {
     /// A session whose export gate is open. Test-only on purpose: the only
     /// production route to a gate decision is [`install`] -> [`export_gate`],
@@ -1955,6 +1958,7 @@ pub struct BetaTracingState {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_BETA_TRACING_HASHES: usize = 4096;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BetaTracingState {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -2755,6 +2759,7 @@ pub struct TraceEvent {
     pub scope: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TraceEvent {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(name: &str, cat: &str, ph: TraceEventPhase, ts: i64, pid: i64, tid: i64) -> Self {
@@ -2968,6 +2973,7 @@ pub struct PerfettoTracer {
     pub trace_written: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PerfettoTracer {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(start_time_ms: i64) -> Self {
@@ -4098,6 +4104,7 @@ pub struct UserInputEnd {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Args(Vec<(String, Value)>);
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Args {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -4246,6 +4253,7 @@ impl<V: Clone> Default for IdMap<V> {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<V: Clone> IdMap<V> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

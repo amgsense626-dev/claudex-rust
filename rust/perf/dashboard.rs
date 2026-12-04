@@ -4,6 +4,7 @@ use crate::perf::{MetricsStore, PerformanceMetrics, PerformanceSnapshot};
 use std::io::{self, Write};
 
 /// Dashboard for visualizing performance metrics
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Dashboard {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     width: usize,

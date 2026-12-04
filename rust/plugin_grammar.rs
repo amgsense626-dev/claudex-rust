@@ -1028,6 +1028,7 @@ pub mod plugin_verb {
         pub values: BTreeMap<String, Option<String>>,
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     impl Invocation {
         #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
         pub fn value(&self, long: &str) -> Option<&str> {

@@ -158,6 +158,7 @@ pub struct FileHistory {
     loaded: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl FileHistory {
     /// Open a history, loading its manifest if one exists.
     pub fn open(

@@ -470,6 +470,7 @@ pub type SharedTokenSource = Rc<RefCell<Box<dyn AccessTokenSource>>>;
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SharedLog(pub Rc<RefCell<Box<dyn RemoteLog>>>);
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SharedLog {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(log: Box<dyn RemoteLog>) -> Self {
@@ -926,6 +927,7 @@ pub struct SessionsWebSocketCallbacks {
     pub on_reconnecting: Option<Box<dyn FnMut()>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionsWebSocketCallbacks {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn emit_message(&mut self, message: Value) {
@@ -1041,6 +1043,7 @@ pub struct SessionsWebSocket {
     reconnect_timer: Option<u64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionsWebSocket {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(config: SessionsWebSocketConfig) -> Self {
@@ -1509,6 +1512,7 @@ pub struct RemoteSessionManager {
     inbox: Rc<RefCell<Vec<Value>>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl RemoteSessionManager {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
@@ -1871,6 +1875,7 @@ pub struct ToolStub {
     pub name: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ToolStub {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(name: impl Into<String>) -> Self {

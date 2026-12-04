@@ -15,6 +15,7 @@ pub struct CommandStats {
     pub first_run: i64,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CommandStats {
     /// Percentage of known exit codes that were zero; 0.0 if none were recorded.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)

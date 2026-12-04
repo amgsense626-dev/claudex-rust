@@ -658,6 +658,7 @@ enum StyleOp {
     White,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl StyleOp {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn open(self) -> &'static str {
@@ -693,6 +694,7 @@ pub struct Style {
     ops: Vec<StyleOp>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Style {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(mode: ColorMode) -> Self {
@@ -1004,6 +1006,7 @@ pub fn create_bridge_logger(options: BridgeUiOptions) -> BridgeUiLogger {
     BridgeUiLogger::new(options)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BridgeUiLogger {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(options: BridgeUiOptions) -> Self {

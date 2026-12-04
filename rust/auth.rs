@@ -4102,6 +4102,7 @@ pub struct AwsAuthStatusManager {
     status: AwsAuthStatus,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AwsAuthStatusManager {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

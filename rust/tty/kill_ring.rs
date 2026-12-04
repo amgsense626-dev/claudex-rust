@@ -79,6 +79,7 @@ pub struct KillRing {
     last_action_was_yank: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl KillRing {
     pub fn new() -> Self {
         Self::default()

@@ -997,6 +997,7 @@ impl<'a> BashPermissionSeams<'a> {
 /// that can exist today are caller-supplied (tests, and a future provider
 /// seam); a provider-backed build must give these owned carriers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum AutoModeVerdict {
     /// `shouldBlock === false`: the action may proceed
     /// (`permissions.ts:914-926`). `reason` is the classifier's own reason.
@@ -2131,6 +2132,7 @@ pub fn searchable_tool(definition: &ToolDefinition, deferred: bool) -> tool_sear
 /// `auto:N` edge cases (`0`→`tst`, `100`→`standard`, `1..99`→`tst-auto`), the
 /// `auto`/`auto:N` mode, and the `isEnvTruthy` / `isEnvDefinedFalsy` fallbacks
 /// with `tst` as the unset default.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn tool_search_mode_for(
     disable_betas_env: Option<&str>,
     enable_tool_search_env: Option<&str>,
@@ -2950,6 +2952,7 @@ fn input_fields(name: &str) -> Option<(&'static [&'static str], &'static [&'stat
 }
 
 /// Whether a tool name is one of the built-in tools this executor handles.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_builtin_tool(name: &str) -> bool {
     name == lsp_tool::LSP_TOOL_NAME
         // Same reason as `ToolSearch` below: the cron trio is gated at
@@ -2982,6 +2985,7 @@ pub const HOOK_TIMING_DISPLAY_THRESHOLD_MS: u64 = 500;
 /// Node errno codes are recovered from the [`std::io::Error`] in the chain; the
 /// remaining types share legacy's generic `Error` name because a Rust type
 /// name is not telemetry-safe.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_tool_error(error: Option<&anyhow::Error>) -> String {
     let Some(error) = error else {
         return "UnknownError".to_owned();
@@ -3228,6 +3232,7 @@ pub struct LocalTools {
     lsp_pool: Option<Arc<Mutex<lsp_tool::LspServerPool>>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LocalTools {
     pub fn new(root: &Path) -> Result<Self> {
         Self::new_with_roots(root, &[])
@@ -4784,6 +4789,7 @@ pub mod orphan_audit {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const LEGACY_GATED_PARK: &[&str] = &["bash_sandbox_gate"];
     /// Registered via `#[path]` elsewhere; recorded, not re-registered.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const WIRED_VIA_PATH: &[&str] = &["powershell_readonly_corpus"];
     /// No file in the tree at all; gated off in legacy (`src/tools.ts`).
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)

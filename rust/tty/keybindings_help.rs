@@ -23,6 +23,7 @@ pub struct KeybindingsHelpPanel {
     pub preset_name: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl KeybindingsHelpPanel {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(bindings: Vec<Binding>, preset_name: Option<String>) -> Self {
@@ -395,6 +396,7 @@ pub enum HelpPanelAction {
 }
 
 /// Render a compact keybindings summary (for inline help hints).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn render_quick_reference(bindings: &[Binding], context: &str) -> Vec<String> {
     let context_bindings: Vec<&Binding> = bindings
         .iter()

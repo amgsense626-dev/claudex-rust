@@ -266,6 +266,7 @@ pub struct HooksDialogState {
     load_error: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HooksDialogState {
     pub fn load(project: &Path) -> Self {
         match hook_menu_details(project) {

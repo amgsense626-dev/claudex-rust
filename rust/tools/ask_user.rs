@@ -208,6 +208,7 @@ pub enum PreviewFormat {
     Html,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PreviewFormat {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn parse(raw: Option<&str>) -> Result<Self> {

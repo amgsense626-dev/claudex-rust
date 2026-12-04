@@ -363,6 +363,7 @@ pub(crate) struct Screen {
     damage: Option<Rect>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Screen {
     pub(crate) fn new(width: i32, height: i32) -> Self {
         let width = width.max(0);
@@ -600,6 +601,7 @@ pub(crate) struct Output {
     ops: Vec<Op>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Output {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub(crate) fn new(width: i32, height: i32) -> Self {
@@ -1022,6 +1024,7 @@ fn diff_each(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) enum Patch {
     Stdout(String),
     Clear(i32),

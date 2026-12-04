@@ -427,6 +427,7 @@ fn send_failure(error: RequestError) -> RequestFailure {
 /// The subset of zod schemas `sendRequest` is called with in
 /// `structuredIO.ts`. Each variant names the legacy call site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum Expectation {
     /// No schema: legacy resolves `{}` (`:305-307`, `:422-424`).
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -819,6 +820,7 @@ pub struct StructuredIo<T: IoTransport> {
     write_observer: Option<Box<dyn FnMut(&Value) + Send>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<T: IoTransport> StructuredIo<T> {
     pub fn new(transport: T, replay_user_messages: bool) -> Self {
         Self {
@@ -1829,6 +1831,7 @@ pub struct RemoteUrl {
     fragment: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl RemoteUrl {
     pub fn parse(raw: &str) -> Result<Self, RemoteIoError> {
         let invalid = || RemoteIoError::InvalidUrl(raw.to_string());
@@ -2032,6 +2035,7 @@ pub struct TransportSelection {
     env: Arc<dyn RemoteIoEnvironment>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TransportSelection {
     pub fn kind(&self) -> TransportKind {
         self.kind
@@ -2234,6 +2238,7 @@ impl DeliveryStatus {
 /// The CCR v2 contract RemoteIO registers against (`ccrClient.ts:262-998`).
 /// The concrete client (heartbeats, epoch handling, uploaders) is a seam; see
 /// the module header for what an adapter must guarantee.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait CcrClient: Send {
     /// `initialize(epoch?)` (`ccrClient.ts:459-521`); the value is the
     /// restored external metadata or `None`.
@@ -2386,6 +2391,7 @@ pub struct RemoteRouteTransport<T: RemoteTransport> {
     input: Arc<Mutex<RemoteInputState>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<T: RemoteTransport> RemoteRouteTransport<T> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn inner(&self) -> &T {
@@ -2456,6 +2462,7 @@ impl CommandLifecycleState {
 /// [`RemoteIo::structured`], while this type owns the transport wiring, the
 /// CCR client, the keep-alive timer, the stdout echo and the recorded
 /// process-global side effects.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RemoteIo<T: RemoteTransport> {
     structured: StructuredIo<RemoteRouteTransport<T>>,
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -2473,6 +2480,7 @@ pub struct RemoteIo<T: RemoteTransport> {
     closed: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<T: RemoteTransport> RemoteIo<T> {
     /// `constructor(streamUrl, initialPrompt?, replayUserMessages?)`
     /// (`remoteIO.ts:44-215`). Ordering mirrors legacy:

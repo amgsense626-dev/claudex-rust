@@ -12375,6 +12375,7 @@ pub struct HookMenuEntry {
 
 /// Where a configured hook was loaded from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum HookMenuSource {
     UserSettings,
     ProjectSettings,
@@ -12428,6 +12429,7 @@ pub struct HookMenuDetail {
     pub path: std::path::PathBuf,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HookMenuDetail {
     /// The label doge's `getContentFieldLabel` assigns to this hook type.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -17924,6 +17926,7 @@ pub fn resolve_deep_link_cwd(
     DeepLinkCwd::Home(home.to_owned())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SlashState {
     /// `getKnownPathsForRepo` over the global config this state's settings
     /// resolve to. A missing or corrupt config reads as the defaults, which

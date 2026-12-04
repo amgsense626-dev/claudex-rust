@@ -85,6 +85,7 @@ pub struct TrustDialog {
     interrupt_armed_at: Option<Instant>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TrustDialog {
     pub fn new(cwd: impl Into<String>) -> Self {
         Self {

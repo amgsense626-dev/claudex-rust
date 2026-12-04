@@ -105,6 +105,7 @@ pub const QUERY_SOURCE: &str = "tool_use_summary_generation";
 /// Legacy types both as `unknown` and runs `JSON.stringify` (`:104`); the
 /// variants distinguish parsed values from verbatim provider JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum Serialized<'a> {
     /// Re-serialize a parsed value using JS property ordering.
     Value(&'a Value),

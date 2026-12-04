@@ -303,6 +303,7 @@ pub fn is_env_truthy(raw: Option<&str>) -> bool {
 /// explicit so the decision logic is deterministic. `Default` is the state of
 /// a legacy API-key session with an empty environment.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RetryEnv {
     /// Legacy `isFastModeEnabled()` (`src/utils/fastMode.ts:38-40`) =
     /// `!isEnvTruthy(CLAUDE_CODE_DISABLE_FAST_MODE)`.
@@ -444,6 +445,7 @@ pub struct ApiFailure {
     pub headers: BTreeMap<String, String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ApiFailure {
     /// An `APIError` with a status and message.
     pub fn api(status: u16, message: impl Into<String>) -> Self {
@@ -1397,6 +1399,7 @@ pub struct FastModeState {
     pub cooldown_until_ms: Option<i64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl FastModeState {
     /// Legacy `isFastModeCooldown()`: `getFastModeRuntimeState()` expires a
     /// cooldown once `Date.now() >= resetAt`.

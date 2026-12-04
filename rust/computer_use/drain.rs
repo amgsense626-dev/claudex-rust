@@ -42,6 +42,7 @@ struct PumpInner {
     ticks: u64,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PumpState {
     pub fn new() -> Self {
         Self::default()
@@ -214,6 +215,7 @@ pub struct SystemDrainEnv {
     ticks: AtomicUsize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SystemDrainEnv {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

@@ -536,6 +536,7 @@ pub enum FetchOutcome {
     },
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl FetchOutcome {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn success(&self) -> bool {
@@ -1952,6 +1953,7 @@ pub struct TeamMemoryWatcher {
     pub push_requested_during_push: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TeamMemoryWatcher {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

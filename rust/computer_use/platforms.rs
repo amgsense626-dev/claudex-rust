@@ -53,6 +53,7 @@ pub struct PlatformDisplayInfo {
 
 /// `platforms/types.ts:59-74` — Mode A global input, plus Mode B window-bound
 /// input (Windows only, optional).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait InputPlatform: Send + Sync {
     fn move_mouse(&self, x: f64, y: f64) -> Result<(), String>;
     fn click(&self, x: f64, y: f64, button: MouseButton) -> Result<(), String>;
@@ -125,6 +126,7 @@ pub struct FrontmostApp {
 }
 
 /// `platforms/index.ts:10-15` — the four groups one backend implements.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Platform {
     pub input: Arc<dyn InputPlatform>,
     pub screenshot: Arc<dyn ScreenshotPlatform>,

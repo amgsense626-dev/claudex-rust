@@ -80,6 +80,7 @@ pub enum EntryKind {
     Other(String),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl EntryKind {
     /// Parse a legacy `"type"` string. Never fails: unknown values round-trip
     /// through [`EntryKind::Other`].
@@ -1259,6 +1260,7 @@ pub struct LiteSessionMetadata {
     pub created_at: Option<u64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LiteSessionMetadata {
     /// Legacy `extractFirstPrompt` fallback for a chain whose first message is
     /// not usable text (`'No prompt'` in `sessionStorage.ts:1785`).
@@ -2638,6 +2640,7 @@ fn resolve_removed_parent(
     cursor
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LegacyTranscript {
     /// Build the effective chain state. Mirrors the legacy sequence exactly:
     /// the progress bridge is applied while the map is built, then

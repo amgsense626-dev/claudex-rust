@@ -35,6 +35,7 @@ pub enum AuthScheme {
 }
 
 /// Everything a signer needs to authorize one provider request.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SigningRequest<'a> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub method: &'a str,

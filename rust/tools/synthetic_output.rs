@@ -93,6 +93,7 @@ pub const ERROR_MESSAGE: &str = "Structured output error";
 
 /// `isSyntheticOutputToolEnabled` (`:22-26`): this tool exists only in a
 /// non-interactive session.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_synthetic_output_tool_enabled(is_non_interactive_session: bool) -> bool {
     is_non_interactive_session
 }
@@ -124,6 +125,7 @@ pub fn base_definition() -> crate::tools::ToolDefinition {
 /// The `jsonStringify` at `:78` is `JSON.stringify`
 /// (`src/utils/slowOperations.ts`), so string values arrive quoted and numbers
 /// bare. The ellipsis is the single U+2026 character, not three dots.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn render_tool_use_message(input: &Value) -> Option<String> {
     let object = input.as_object()?;
     let keys: Vec<&String> = object.keys().collect();
@@ -272,6 +274,7 @@ impl std::fmt::Debug for SyntheticOutputTool {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SyntheticOutputTool {
     /// The schema advertised to the model. Identical to the factory input
     /// (`:141`), which is the point: the model must see exactly what it is
@@ -406,6 +409,7 @@ fn build_validator(
 }
 
 /// The static tool: accepts any object and echoes it back (`:28-101`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn static_tool() -> SyntheticOutputTool {
     // `base_input_schema` is trivially compilable; a failure here would be a
     // bug in this file's own constant, so it is a programming error, not a
@@ -1423,6 +1427,7 @@ pub fn input_fields() -> Option<(&'static [&'static str], &'static [&'static str
 /// Assemble the schema object a provider sees for one created tool. Public so a
 /// caller can put the *unchanged* schema on the wire without cloning through
 /// [`SyntheticOutputTool::definition`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn wire_input_schema(json_schema: &Value) -> Value {
     match json_schema.as_object() {
         Some(object) => Value::Object(object.clone()),

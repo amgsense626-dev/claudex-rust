@@ -47,6 +47,7 @@ pub enum McpScope {
     Other,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpScope {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const ALL: [Self; 8] = [
@@ -202,6 +203,7 @@ pub struct McpDialogRow {
     pub transport: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpDialogRow {
     pub fn new(name: impl Into<String>, scope: McpScope, status: McpStatus) -> Self {
         Self {
@@ -305,6 +307,7 @@ pub struct McpDialogState {
     detail: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpDialogState {
     pub fn load(mut rows: Vec<McpDialogRow>) -> Self {
         rows.sort_by(|left, right| {

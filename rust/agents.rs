@@ -353,6 +353,7 @@ pub struct AgentDefinition {
     pub hooks: Option<Value>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AgentDefinition {
     fn new(agent_type: &str, when_to_use: &str, system_prompt: String) -> Self {
         Self {
@@ -5055,6 +5056,7 @@ pub struct ForkedAgentParams<'a> {
 /// boundary plus the runner's final reply, because the runner does not stream
 /// intermediate turns; `outcome` keeps the transcript path and usage detail.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ForkedAgentResult {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fork_label: String,

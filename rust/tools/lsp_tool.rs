@@ -911,6 +911,7 @@ fn resolve_drive_relative_folder(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LspClient {
     /// `start()` followed by the `initialize`/`initialized` handshake.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -1686,6 +1687,7 @@ pub struct LspServerInstance {
     read_timeout: Option<Duration>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LspServerInstance {
     pub fn new(name: &str, config: LspServerConfig, workspace_root: &Path) -> Self {
         LspServerInstance {
@@ -1996,6 +1998,7 @@ impl Default for LspServerPool {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LspServerPool {
     /// `initialize()`: validate and register each config, collecting per-server
     /// failures the way legacy does — a bad server is reported and skipped, it

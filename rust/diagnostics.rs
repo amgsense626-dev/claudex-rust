@@ -640,6 +640,7 @@ pub struct DebugLogWriter {
     log_path: Option<PathBuf>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl DebugLogWriter {
     /// `getDebugWriter` (`debug.ts:155-189`): `flushIntervalMs: 1000`,
     /// `maxBufferSize: 100` and `immediateMode: isDebugMode()`. A `--debug`

@@ -16,6 +16,7 @@ pub enum PresetScheme {
     VsCode,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PresetScheme {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn all() -> &'static [PresetScheme] {

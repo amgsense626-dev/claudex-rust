@@ -342,6 +342,7 @@ pub struct PtySize {
     pub rows: u16,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PtySize {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(columns: u16, rows: u16) -> Result<Self> {
@@ -411,6 +412,7 @@ pub struct PtySession {
 // The session owns raw handles.  It is not marked Send/Sync: every method
 // takes `&mut self` or consumes the owner, and no reader thread is stored.
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PtySession {
     /// Create the console, the pipe pair, and the child process.
     ///

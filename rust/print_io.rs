@@ -108,6 +108,7 @@ pub struct PrintIoRefusal {
     pub exit_code: i32,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PrintIoRefusal {
     /// `src/cli/print.ts:779-785` - `!inputPrompt && !hasValidResumeSessionId
     /// && !isUsingSdkUrl`.
@@ -262,6 +263,7 @@ pub enum PrintIoPlan {
     Remote { url: String },
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PrintIoPlan {
     /// The truthy sdk URL, if this plan is remote. Used by
     /// [`effective_permission_prompt_tool_name`], which keys off the same
@@ -348,6 +350,7 @@ pub enum PrintIoDecision {
     Ready(PrintIoPlan),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PrintIoDecision {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn plan(&self) -> Option<&PrintIoPlan> {
@@ -586,6 +589,7 @@ pub struct StdioIoTransport<R: BufRead, W: Write> {
     write_failed: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<R: BufRead, W: Write> StdioIoTransport<R, W> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(reader: R, writer: W) -> Self {
@@ -958,6 +962,7 @@ pub struct PrintIo<T: IoTransport> {
     initial_prompt: Option<Vec<String>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<T: IoTransport> PrintIo<T> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(transport: T, plan: PrintIoPlan) -> Self {

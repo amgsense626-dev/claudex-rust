@@ -714,6 +714,7 @@ pub struct TrackedPolicyLoad {
     pub state: PolicyState,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TrackedPolicyLoad {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

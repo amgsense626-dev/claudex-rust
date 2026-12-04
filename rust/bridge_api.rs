@@ -140,6 +140,7 @@ pub enum BridgeApiError {
     Plain(PlainError),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BridgeApiError {
     pub fn plain(message: impl Into<String>) -> Self {
         Self::Plain(PlainError {
@@ -574,6 +575,7 @@ fn handle_error_status(status: u16, data: &Value, context: &str) -> Result<(), B
 #[derive(Clone, Debug, Default)]
 pub struct CancelHandle(Arc<AtomicBool>);
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CancelHandle {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

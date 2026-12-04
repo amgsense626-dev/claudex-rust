@@ -83,6 +83,7 @@ pub struct OrderedMap<T> {
     entries: Vec<(String, T)>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<T> OrderedMap<T> {
     pub fn new() -> Self {
         Self {

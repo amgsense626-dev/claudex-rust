@@ -116,6 +116,7 @@ pub struct ReplayBuffer {
     overflowed: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ReplayBuffer {
     /// Keep one captured chunk. Empty chunks are not kept, matching the
     /// `if !chunk.is_empty()` gate the send path already applies.

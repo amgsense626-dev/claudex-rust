@@ -866,6 +866,7 @@ pub struct SkillInvocation {
     pub skill_root: Option<PathBuf>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SkillInvocation {
     /// Return whether a tool is explicitly permitted by this skill's metadata.
     /// An empty list permits no tools. Matching is exact, except for a terminal
@@ -2609,6 +2610,7 @@ pub struct SkillChangeDetector {
     subscribers: Vec<Sender<SkillReloadBatch>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SkillChangeDetector {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         let mut unique: Vec<PathBuf> = Vec::new();

@@ -44,6 +44,7 @@ pub enum Locale {
     Spanish,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Locale {
     /// Get language code (e.g., "en", "zh-CN")
     pub fn code(&self) -> &'static str {

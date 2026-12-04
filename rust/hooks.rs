@@ -1216,6 +1216,7 @@ pub struct HookCommand {
     fired: Arc<AtomicBool>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HookCommand {
     pub fn new(program: impl Into<String>, args: impl IntoIterator<Item = String>) -> Self {
         Self {
@@ -1638,6 +1639,7 @@ pub struct HookBaseInput {
     pub agent_type: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HookBaseInput {
     /// Populate the fields the legacy CLI always provides.
     ///
@@ -1948,6 +1950,7 @@ impl SessionEnvConfig {
 /// The tri-state of legacy's session-environment cache variable, whose shape is
 /// documented verbatim at `src/utils/sessionEnvironment.ts:9-13`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum CachedSessionEnv {
     /// Legacy `undefined` — not yet loaded, so the disk has to be checked.
     #[default]
@@ -2099,6 +2102,7 @@ impl HookProcessTree {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ProcessHooks {
     pub fn new() -> Self {
         Self {
@@ -5199,6 +5203,7 @@ pub struct HookProgressTracker {
     last_emitted_output: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HookProgressTracker {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -5233,6 +5238,7 @@ impl HookProgressTracker {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HookExecutionEvent {
     /// The event name this execution event belongs to.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -5268,6 +5274,7 @@ pub struct HookEventBroadcaster {
     delivered: Vec<HookExecutionEvent>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HookEventBroadcaster {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
@@ -5948,6 +5955,7 @@ pub struct SessionHooks {
     sessions: BTreeMap<String, BTreeMap<HookEvent, Vec<SessionHookMatcher>>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionHooks {
     pub fn new() -> Self {
         Self::default()
@@ -6953,6 +6961,7 @@ pub struct AsyncHookRegistry {
     order: Vec<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AsyncHookRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -7176,6 +7185,7 @@ pub struct PostSamplingHooks {
     hooks: Vec<Arc<dyn PostSamplingHook>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PostSamplingHooks {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

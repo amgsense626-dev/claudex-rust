@@ -41,6 +41,7 @@ pub struct Database {
     conn: Connection,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Database {
     /// Open or create database at the given path.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {

@@ -53,6 +53,7 @@ pub struct WorkspaceConfig {
     pub template: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl WorkspaceConfig {
     /// Create a new workspace configuration
     pub fn new(id: String, name: String, path: PathBuf) -> Result<Self> {
@@ -126,6 +127,7 @@ pub struct WorkspaceSessionState {
     pub context: BTreeMap<String, serde_json::Value>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl WorkspaceSessionState {
     /// Add a session ID to the workspace
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -218,6 +220,7 @@ pub struct WorkspaceManager {
     current_workspace: Arc<Mutex<Option<String>>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl WorkspaceManager {
     /// Create a new workspace manager
     pub fn new(config_dir: PathBuf) -> Result<Self> {

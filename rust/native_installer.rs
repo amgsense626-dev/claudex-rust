@@ -1387,6 +1387,7 @@ pub fn version_cleanup_protected(
 
 /// `installer.ts:81` -- `SetupMessage.type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SetupMessageType {
     Path,
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -2159,6 +2160,7 @@ pub struct PackageManagerDetector<'a> {
     cached: std::cell::RefCell<Option<PackageManager>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<'a> PackageManagerDetector<'a> {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(env: &'a DetectionEnv<'a>) -> Self {

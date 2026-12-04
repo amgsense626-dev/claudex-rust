@@ -57,6 +57,7 @@ pub struct AttributionTexts {
 /// (`src/utils/commitAttribution.ts:89-108`). `null` (check not yet run) is
 /// modelled as [`RepoClass::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum RepoClass {
     Internal,
     /// A remote exists but is not on the `INTERNAL_MODEL_REPOS` allowlist.

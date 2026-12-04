@@ -179,6 +179,7 @@ pub struct PromptToolDescriptor {
     pub is_mcp_tool: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PromptToolDescriptor {
     /// A connected MCP tool (the normal case).
     pub fn mcp(name: impl Into<String>) -> Self {
@@ -230,6 +231,7 @@ pub enum CanUseToolError {
     Stdio(RequestFailure),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CanUseToolError {
     /// The user-visible text. For the two fatal resolution errors this is
     /// byte-identical to the legacy template; [`Self::stderr_line`] adds the
@@ -326,6 +328,7 @@ pub struct LazyMcpPromptTool {
     resolved: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LazyMcpPromptTool {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(requested: impl Into<String>) -> Self {
@@ -696,6 +699,7 @@ pub enum CanUseToolAnswer {
     Aborted { prompt_tool: String },
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CanUseToolAnswer {
     /// The decision to record. Prompt-tool denials use the host's message, so
     /// render [`Self::message`] instead of `PermissionDecision::message`.

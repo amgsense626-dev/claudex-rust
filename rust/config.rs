@@ -1927,6 +1927,7 @@ pub enum SettingSource {
     Policy,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SettingSource {
     pub const ALL: [SettingSource; 5] = [
         Self::User,
@@ -2046,6 +2047,7 @@ pub enum RuleSourceLabel {
     Session,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl RuleSourceLabel {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn display_name_lowercase(self) -> &'static str {
@@ -3301,6 +3303,7 @@ pub struct SettingsPaths {
     pub flag: Option<FlagSettings>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SettingsPaths {
     pub fn resolve() -> Result<Self> {
         let home = home_dir().context("cannot locate the home directory")?;
@@ -3783,6 +3786,7 @@ pub struct SettingsWatcher {
     last_mtimes: BTreeMap<PathBuf, Option<FileFingerprint>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SettingsWatcher {
     /// Record the (path, mtime) snapshot of every watched file. A file that is
     /// absent (or whose metadata cannot be read) is recorded as `None`, so
@@ -5629,6 +5633,7 @@ pub struct SettingsWithErrors {
     pub errors: Vec<ValidationError>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SettingsWithErrors {
     pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
         self.settings.get(key)

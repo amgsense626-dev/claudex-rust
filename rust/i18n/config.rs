@@ -12,6 +12,7 @@ pub struct I18nConfig {
     pub include_seconds: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl I18nConfig {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(locale: Locale) -> Self {

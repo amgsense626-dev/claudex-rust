@@ -50,6 +50,7 @@ pub struct ClientIdentity {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Identity {
     pub model: String,
     footer: Option<super::request_footer::RequestFooter>,
@@ -191,6 +192,7 @@ pub(super) fn footer_logged_in(status: &AuthStatus) -> bool {
     status.persistent_credentials || status.auth_method == "claude.ai"
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Identity {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn resolve() -> Self {

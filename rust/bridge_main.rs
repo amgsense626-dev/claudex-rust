@@ -451,6 +451,7 @@ pub struct HeartbeatWorkResponse {
 /// surface; only `stop_work` is exercised by the ported core today. The
 /// `AbortSignal` parameters legacy accepts are represented by dropping the
 /// returned future: a cancelled poll is a dropped `poll_for_work` future.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait BridgeApiClient: Send + Sync {
     fn register_bridge_environment<'a>(
         &'a self,
@@ -511,6 +512,7 @@ pub trait BridgeApiClient: Send + Sync {
 }
 
 /// `SessionHandle` (`types.ts`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait SessionHandle: Send + Sync {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn session_id(&self) -> String;
@@ -564,6 +566,7 @@ pub trait SessionSpawner: Send + Sync {
 
 /// `BridgeLogger` (`types.ts`), with the full method list so an implementation
 /// compiled against this module satisfies every call site.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait BridgeLogger: Send + Sync {
     fn print_banner(&self, config: &BridgeConfig, environment_id: &str);
     fn log_session_start(&self, session_id: &str, prompt: &str);
@@ -613,6 +616,7 @@ pub trait BridgeEventSink: Send + Sync {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum EventValue {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Str(String),
@@ -2128,6 +2132,7 @@ pub struct BackoffTracker {
     last_poll_error_time: Option<u64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BackoffTracker {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {

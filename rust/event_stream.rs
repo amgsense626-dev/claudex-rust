@@ -159,6 +159,7 @@ const MIN_TRAILER_BYTES: usize = 4;
 /// down, so a bogus length field surfaces as this error instead.
 pub const MAX_EVENT_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl EventStreamDecoder {
     pub fn new() -> Self {
         Self {

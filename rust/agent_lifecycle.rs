@@ -67,6 +67,7 @@ impl AgentLifecycleState {
 
 /// Lifecycle event record
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LifecycleEvent {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub agent_id: String,
@@ -84,6 +85,7 @@ pub struct PauseToken {
     state_before_pause: AgentLifecycleState,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PauseToken {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(agent_id: String, state: AgentLifecycleState) -> Self {
@@ -119,6 +121,7 @@ pub struct AgentLifecycle {
     cleanup_completed: Vec<bool>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AgentLifecycle {
     pub fn new(agent_id: String) -> Self {
         let now = Instant::now();
@@ -323,6 +326,7 @@ pub struct AgentLifecycleManager {
     max_event_log_size: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AgentLifecycleManager {
     pub fn new() -> Self {
         Self {

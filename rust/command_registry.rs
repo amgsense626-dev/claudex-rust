@@ -112,6 +112,7 @@ impl Default for CommandContext {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CommandContext {
     pub fn external_console() -> Self {
         let mut gates = SlashGates::default();
@@ -713,6 +714,7 @@ pub struct McpPromptCommand {
     pub arg_names: Vec<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpPromptCommand {
     /// Legacy `userFacingName()` / the name the user types: `{server}:{prompt} (MCP)`.
     pub fn slash_name(&self) -> String {

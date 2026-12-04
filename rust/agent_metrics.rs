@@ -187,6 +187,7 @@ pub struct AgentMetrics {
     max_error_history: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl AgentMetrics {
     pub fn new(agent_id: String, agent_type: String, session_id: String) -> Self {
         Self {
@@ -434,6 +435,7 @@ pub struct MetricsCollector {
     agents: BTreeMap<String, Arc<std::sync::Mutex<AgentMetrics>>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl MetricsCollector {
     pub fn new() -> Self {
         Self {

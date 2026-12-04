@@ -227,6 +227,7 @@ pub enum AgentRun {
 /// guards (`:272`, `:278`), the teammate-spawn branch (`:284`), the fork route
 /// (`:329`), the roster filter and lookup (`:338-355`), the definition-level
 /// background guard (`:361`), `requiredMcpServers` (`:367-409`), then the run.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_agent_tool(
     input: &Value,
     context: &AgentRunContext,
@@ -973,6 +974,7 @@ pub fn agent_prompt_description_default() -> String {
 pub const AGENT_TOOL_DESCRIPTION: &str = "Launch a new agent";
 
 /// The advertised definition: short legacy description, swarm-filtered schema.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn agent_tool_definition() -> ToolDefinition {
     agent_tool_definition_for(AGENT_TOOL_DESCRIPTION, false)
 }
@@ -1173,6 +1175,7 @@ pub type RunnerHandle = Arc<dyn SubagentRunner + Send + Sync>;
 
 /// `aliases: [LEGACY_AGENT_TOOL_NAME]` (`AgentTool.tsx:228`): a call named
 /// `Task` routes here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TOOL_ALIASES: &[&str] = &[crate::agents::LEGACY_AGENT_TOOL_NAME];
 
 /// `maxResultSizeChars: 100_000` (`AgentTool.tsx:229`).

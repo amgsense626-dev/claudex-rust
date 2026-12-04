@@ -236,6 +236,7 @@ pub struct ConfigStore {
     path: PathBuf,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ConfigStore {
     /// `~/.claudex/config-tool.json` unless `CLAUDEX_CONFIG_TOOL_FILE` says
     /// otherwise. A missing home directory is an error at the call site, matching

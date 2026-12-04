@@ -18,6 +18,7 @@ pub struct LanguageSelector {
     is_visible: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LanguageSelector {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(i18n: I18n) -> Self {

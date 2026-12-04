@@ -100,6 +100,7 @@ pub enum ScrollDirection {
     Horizontal,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ScrollDirection {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
@@ -345,6 +346,7 @@ pub trait ScreenCapture: Send + Sync {
 
 /// The rest of the Swift module's surface: display info, app management, TCC,
 /// the run-loop pump, and the Escape hotkey.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait NativeSurface: Send + Sync {
     /// `drainRunLoop.ts:21` — `_drainMainRunLoop()`, i.e. `RunLoop.main.run`.
     fn drain_main_run_loop(&self);
@@ -451,6 +453,7 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ExecOutput {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn ok(stdout: impl Into<String>) -> Self {
@@ -559,6 +562,7 @@ pub struct Call {
     pub note: String,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Call {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(name: &str, args: Vec<String>) -> Self {
@@ -597,6 +601,7 @@ pub struct Recorder {
     ticks: std::sync::atomic::AtomicUsize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Recorder {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Arc<Self> {

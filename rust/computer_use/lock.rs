@@ -360,6 +360,7 @@ impl Clone for LockHandle {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LockHandle {
     pub fn new(env: Arc<dyn LockEnv>) -> Self {
         Self {
@@ -431,6 +432,7 @@ pub struct SystemLockEnv {
     next_token: Mutex<u64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SystemLockEnv {
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {

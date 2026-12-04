@@ -84,6 +84,7 @@ pub struct SessionStartInitialMessage {
     pending: Option<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionStartInitialMessage {
     /// The assignment in legacy's hook loop: an empty message is falsy there
     /// (`if (hookResult.initialUserMessage)`), so it does not overwrite.
@@ -1080,6 +1081,7 @@ pub enum WorktreeResume {
 /// The outcome of [`Session::fork_for_branch`]: the new branch session plus the
 /// legacy `LogOption` fields `/branch` reports back (`src/commands/branch/branch.ts:238-272`).
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BranchFork {
     pub session: Session,
     /// Effective custom title (`<arg ?? firstPrompt> (Branch[ N])`), also
@@ -1096,6 +1098,7 @@ pub struct BranchFork {
     pub content_replacements: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl Session {
     pub fn new(name: Option<String>) -> Self {
         let now = timestamp();
@@ -3506,6 +3509,7 @@ pub fn legacy_resume_new_user_blocks(skills: Option<&str>, prompt: &str) -> Vec<
 /// turn already carrying [`legacy_resume_new_user_blocks`]'s reminders. The
 /// result is what `normalizeMessagesForAPI` leaves: same-role turns merged, tool
 /// results hoisted, system-reminder siblings folded into the last tool_result.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn legacy_resume_wire(
     history: &[RichMessage],
     new_user_blocks: Vec<ContentBlock>,
@@ -4345,6 +4349,7 @@ pub struct SessionLocator {
     current: SessionStore,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionLocator {
     pub fn new(config_dir: impl Into<PathBuf>) -> Result<Self> {
         Ok(Self {
@@ -4596,6 +4601,7 @@ fn default_legacy_mirror_home() -> Option<PathBuf> {
     legacy_config_home().ok()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SessionStore {
     pub fn new(config_dir: impl Into<PathBuf>) -> Result<Self> {
         Self::new_with_legacy_home(config_dir.into(), default_legacy_mirror_home())

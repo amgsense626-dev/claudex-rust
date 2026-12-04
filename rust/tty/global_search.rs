@@ -642,6 +642,7 @@ pub struct GlobalSearchState {
     pub preview_for: Option<(String, u64)>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl GlobalSearchState {
     pub fn new(origin: GlobalSearchOrigin) -> Self {
         Self {

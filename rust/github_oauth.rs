@@ -228,6 +228,7 @@ pub struct DeviceFlow {
     expires_at: std::time::Instant,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl DeviceFlow {
     /// Initiate the device authorization flow with GitHub.
     /// Returns a DeviceFlow instance ready to poll for the token.

@@ -395,6 +395,7 @@ pub(crate) struct BashToolRunner {
     powershell_enabled: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl BashToolRunner {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub(crate) fn new(root: &Path) -> Self {

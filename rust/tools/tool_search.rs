@@ -52,6 +52,7 @@ use serde_json::{Value, json};
 pub const TOOL_SEARCH_TOOL_NAME: &str = "ToolSearch";
 
 /// `maxResultSizeChars: 100_000` (`ToolSearchTool.ts:315`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TOOL_SEARCH_MAX_RESULT_SIZE_CHARS: usize = 100_000;
 /// Upper bound on a single search query. The provider-facing schema has no
 /// length limit, so a malformed model call could otherwise force lowercasing,
@@ -140,6 +141,7 @@ pub struct ToolSearchOutput {
     pub pending_mcp_servers: Vec<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ToolSearchOutput {
     /// The `{ data: ... }` payload as JSON, in the shape `outputSchema`
     /// describes.
@@ -826,6 +828,7 @@ pub fn tool_search_enabled_optimistic(
 /// A leaf here in `tool_search` so both `main.rs` (via the `tools` re-exports)
 /// and `mcp.rs` can call it; it is an env read, so it must never run inside the
 /// pure `definitions_with_swarms` table builder.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn tool_search_advertised_from_env() -> bool {
     tool_search_enabled_optimistic(
         std::env::var(DISABLE_EXPERIMENTAL_BETAS_ENV)

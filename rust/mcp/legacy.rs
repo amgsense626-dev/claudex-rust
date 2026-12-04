@@ -936,6 +936,7 @@ pub fn get_mcp_display_name(full_name: &str, server: &str) -> String {
 /// socket, and none of them hold `Rc`/`RefCell`), so moving a client between
 /// threads is sound; concurrent access still needs the caller's lock, which is
 /// why the registry's methods take `&mut self`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait McpClient: Send {
     fn list_tools(&mut self) -> Result<Vec<Value>>;
     fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value>;
@@ -4879,6 +4880,7 @@ pub struct McpOAuthStore {
     pub exists: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpOAuthStore {
     /// Parse a secure-storage document body (`plainTextStorage.read()` +
     /// `jsonParse`). A payload that is not an object is the same as no file at
@@ -7460,6 +7462,7 @@ pub struct McpConnectionConfig<'a> {
     pub url: Option<&'a str>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl<'a> McpConnectionConfig<'a> {
     /// A config whose `type` was absent, which legacy defaults to `stdio` via
     /// `serverConnection.config.type ?? 'stdio'`.
@@ -7890,6 +7893,7 @@ pub enum McpServerEntry {
     ClaudeAiProxy(crate::mcp_claudeai::ClaudeAiProxyServerConfig),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpServerEntry {
     pub fn name(&self) -> &str {
         match self {
@@ -9768,6 +9772,7 @@ pub struct HttpMcpClient {
     progress: ProgressSink,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl HttpMcpClient {
     /// Static headers only. Used by tests and by callers that have already
     /// resolved dynamic headers; the production path is
@@ -11644,6 +11649,7 @@ pub struct McpAuthCache {
     entries: BTreeMap<String, i64>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpAuthCache {
     pub fn new() -> Self {
         Self::default()
@@ -12399,6 +12405,7 @@ impl Default for McpRegistry {
         Self::new()
     }
 }
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpRegistry {
     pub fn new() -> Self {
         Self {
@@ -16212,6 +16219,7 @@ pub struct McpGateOutcome {
 /// plugin servers", `config.ts:1098-1099`), while an enterprise config drops
 /// everything but itself (`config.ts:1084-1096`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum McpSourceKind {
     /// `managed-mcp.json` — the enterprise file itself.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -18084,6 +18092,7 @@ pub struct RegistryPromptSource {
     cache: std::sync::Mutex<Vec<(String, Vec<crate::command_registry::McpPromptCommand>)>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl RegistryPromptSource {
     /// Wrap a registry this source owns outright. The caller must give up every
     /// other handle to it: a second owner reaching the same transports without
@@ -45260,6 +45269,7 @@ pub fn register_oauth_client(
 
 /// One non-2xx OAuth endpoint answer (`parseErrorResponse`, `client/auth.js:170-190`).
 #[derive(Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct OAuthEndpointError {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub status: u16,

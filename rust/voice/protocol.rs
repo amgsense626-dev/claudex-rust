@@ -209,6 +209,7 @@ pub struct TranscriptAccumulator {
     truncated: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TranscriptAccumulator {
     /// `nova3` is intentionally never `true` in production: legacy reads it from
     /// GrowthBook's `tengu_cobalt_frost`, which this CLI cannot read, so every

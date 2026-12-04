@@ -40,6 +40,7 @@ pub enum LogLevel {
     Error = 4,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LogLevel {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(&self) -> &'static str {
@@ -218,6 +219,7 @@ pub struct LoggingSystem {
     state: Arc<Mutex<LoggingState>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl LoggingSystem {
     /// Create a new logging system.
     pub fn new(min_level: LogLevel) -> Self {

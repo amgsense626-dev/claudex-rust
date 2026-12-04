@@ -178,6 +178,7 @@ pub struct McpMultiselectDialog {
     interrupt_pending: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpMultiselectDialog {
     /// A dialog over `server_names` with every row checked and focus on the
     /// first row, matching `SelectMulti`'s mount state.
@@ -405,6 +406,7 @@ pub enum McpChoice {
     },
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl McpChoice {
     /// The reject-all outcome over `server_names`.
     ///

@@ -351,6 +351,7 @@ pub(crate) fn render_hunk(hunk: &PatchHunk, options: &DiffRenderOptions) -> Vec<
 /// `...` separator row. Legacy passes *one hunk per `StructuredDiff`* and puts a
 /// `<Text dimColor>...</Text>` row between them, so the separator carries no
 /// gutter padding.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn render_diff(
     old_content: &str,
     new_content: &str,
@@ -447,6 +448,7 @@ pub(crate) fn render_hunks_styled(
 
 /// [`render_diff`] for a caller that owns a palette: the same bytes and layout, now painted
 /// with [`render_hunks_styled`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn render_diff_styled(
     old_content: &str,
     new_content: &str,

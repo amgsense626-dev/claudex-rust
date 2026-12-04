@@ -1569,6 +1569,7 @@ pub struct FileStateCache {
     entries: VecDeque<(String, FileState)>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl FileStateCache {
     /// `createFileStateCacheWithSizeLimit(READ_FILE_STATE_CACHE_SIZE)` —
     /// 100 entries, 25 MB.
@@ -1998,6 +1999,7 @@ pub struct TurnMessage {
     pub attachment: Option<Attachment>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl TurnMessage {
     /// `isHumanTurn` (`src/utils/messagePredicates.ts:6-8`):
     /// `m.type === 'user' && !m.isMeta && m.toolUseResult === undefined`.
@@ -2360,6 +2362,7 @@ pub struct PromptTurnHistory {
     batches: Vec<Vec<TurnMessage>>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl PromptTurnHistory {
     pub fn new() -> Self {
         Self::default()
@@ -4996,6 +4999,7 @@ pub struct SkillListingState {
     suppress_next: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl SkillListingState {
     /// `resetSentSkillNames` (attachments.ts:2610-2613). Called when the skill set
     /// genuinely changes (plugin reload, file watch). **Not** called on compaction:

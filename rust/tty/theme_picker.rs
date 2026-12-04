@@ -646,6 +646,7 @@ pub struct ThemePickerState {
     syntax: SyntaxHighlightingState,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ThemePickerState {
     /// Build the picker as `ThemePicker` renders it: the rows for the
     /// `AUTO_THEME` gate, the focus on the persisted setting
