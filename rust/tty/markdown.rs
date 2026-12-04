@@ -807,7 +807,19 @@ fn parse_rows(
         // `code_no_lang` pins the two-space hard-break trailing whitespace
         // surviving inside code).
         if let Some((marker, length)) = fence_marker(line) {
-            let ink = theme.and_then(|t| CodeInk::new(&line.trim_start()[length..], t));
+            let lang = line.trim_start()[length..].trim();
+            let ink = theme.and_then(|t| CodeInk::new(lang, t));
+            // Chat path: show language label as a separate row for discoverability
+            if theme.is_some() && !lang.is_empty() {
+                let label_style = theme
+                    .and_then(|t| t.style("subtle"))
+                    .unwrap_or_default()
+                    .add_modifier(Modifier::ITALIC);
+                rows.push(StyledRow {
+                    block: Block::Plain,
+                    spans: vec![Span::styled(format!("┌─ {}", lang), label_style)],
+                });
+            }
             index = fenced_body(&lines, index + 1, marker, length, ink.as_ref(), &mut rows);
             previous_blank = true;
             continue;
