@@ -40,7 +40,6 @@
 //!   ratios possible here; [`js_round`] spells that out.
 //! * Tool and attachment tallies are listed in first-encounter order, which is
 //!   JS `Map` iteration order.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 

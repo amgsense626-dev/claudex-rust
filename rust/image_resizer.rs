@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Image analysis and the resize/re-encode policy for the
 //! `src/utils/imageResizer.ts` subsystem.

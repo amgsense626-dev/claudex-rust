@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 // Pure context-window / compaction decision math + the byte-exact summary
 // prompt, ported from `src/services/compact/`.

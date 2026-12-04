@@ -12,7 +12,6 @@
 //! Nothing below is wired into `main.rs` yet — the orchestrator declares
 //! modules. `#![allow(dead_code)]` keeps an unwired build warning-free; remove
 //! it when `mod session_runner;` lands.
-#![allow(dead_code)]
 
 #[cfg(test)]
 #[path = "session_runner/tests.rs"]

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Blocking `voice_stream` WebSocket client (`src/services/voiceStreamSTT.ts`).
 //!

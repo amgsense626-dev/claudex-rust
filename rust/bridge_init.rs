@@ -48,7 +48,6 @@
 // the transport delegation (`initBridgeCore` / `initEnvLessBridgeCore`) is not
 // ported, so declaring the module here exposes only its pure surface. Remove
 // this suppression when the transport is wired.
-#![allow(dead_code)]
 
 use std::collections::HashSet;
 

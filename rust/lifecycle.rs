@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Process, daemon, background-session, and shutdown lifecycle primitives.
 //!

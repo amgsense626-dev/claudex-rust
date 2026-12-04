@@ -110,7 +110,6 @@
 // deliberately unwired until a caller exists. Same signal as
 // `auto_dream.rs`/`ccr_client.rs`: keep the build warning-free without
 // pretending the call sites exist.
-#![allow(dead_code)]
 
 use std::{
     fs,

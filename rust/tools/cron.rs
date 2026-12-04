@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! `CronCreate` / `CronList` / `CronDelete`: scheduled prompts.
 //!

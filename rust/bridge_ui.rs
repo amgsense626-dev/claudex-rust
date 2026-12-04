@@ -66,7 +66,6 @@
 //! `tests::legacy_bridge_ui_consumer_is_gated`; restoring the gate reddens it
 //! instead of quietly making this reachable.
 
-#![allow(dead_code)] // awaits the main.rs wiring through a live bridge gate
 
 use std::io::IsTerminal;
 use std::sync::{Arc, Mutex, MutexGuard};

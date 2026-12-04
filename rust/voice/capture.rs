@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Windows microphone capture for `/voice` push-to-talk.
 //!

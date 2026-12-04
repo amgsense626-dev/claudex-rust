@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Rust port of `src/utils/collapseReadSearch.ts`.
 //!

@@ -26,7 +26,6 @@
 //! dedupe ([`file_identity`]), the worktree main-repo fallback inside
 //! [`project_subdir_groups`], and the Markdown walk behind
 //! [`config_markdown_files`].
-#![allow(dead_code)]
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};

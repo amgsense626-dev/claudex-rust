@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Team and mailbox state for `TeamCreate`, `TeamDelete` and `SendMessage`.
 //!

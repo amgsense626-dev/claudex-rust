@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Default external auto-memory from `src/memdir/{paths,memdir,memoryTypes}.ts`,
 //! plus the private+team combined prompt from `src/memdir/teamMemPrompts.ts`.

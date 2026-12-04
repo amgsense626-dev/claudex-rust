@@ -81,7 +81,6 @@
 //!   (`upstreamproxy.ts:161-184`): a child CLI process cannot re-initialize the
 //!   relay (the parent unlinked the token), so when `HTTPS_PROXY` and
 //!   `SSL_CERT_FILE` are both set it forwards those vars to its own children.
-#![allow(dead_code)] // Parked: no production caller until the startup patch lands; see `rust/main.rs` `mod upstream_proxy;`
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};

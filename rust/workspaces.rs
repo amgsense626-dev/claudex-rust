@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Workspace management system for handling multiple projects and contexts.
 //!

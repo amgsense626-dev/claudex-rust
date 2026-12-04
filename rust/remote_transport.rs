@@ -1,4 +1,3 @@
-#![allow(dead_code)] // No production caller yet: attachable to structured_io::RemoteTransport; see LANE-NOTE.
 //! Concrete CLI transports - port of `src/cli/transports/`.
 //!
 //! # What is ported here

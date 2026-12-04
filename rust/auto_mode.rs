@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Auto-mode rule inspection and gate reporting.
 //!

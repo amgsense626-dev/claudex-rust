@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Port of `src/services/api/bootstrap.ts` (129 lines) — the startup bootstrap
 //! cache warm: `GET {BASE_API_URL}/api/claude_cli/bootstrap`, persisting

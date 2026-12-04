@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Session-list data core for the legacy `/resume` LogSelector
 //! (`src/components/LogSelector.tsx`) and the underlying log-list

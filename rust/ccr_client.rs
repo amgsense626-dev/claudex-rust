@@ -111,7 +111,6 @@
 //!   `preserve_order`), so JSON field order differs from `JSON.stringify`
 //!   insertion order. The wire meaning is identical; tests compare parsed
 //!   values plus the exact bytes this serializer emits.
-#![allow(dead_code)] // Parked: no production caller; see rust/main.rs `mod ccr_client;`
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;

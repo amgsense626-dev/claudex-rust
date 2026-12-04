@@ -1,4 +1,3 @@
-#![allow(dead_code)] // no production caller until the bridge transport lanes land
 
 //! Remote-control bridge HTTP/API surface.
 //!

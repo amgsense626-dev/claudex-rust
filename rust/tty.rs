@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Line-oriented interactive terminal built on crossterm.
 //!

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! TodoWrite: the session task checklist.
 //!

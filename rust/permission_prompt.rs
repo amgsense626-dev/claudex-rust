@@ -91,7 +91,6 @@
 //!   `structured_io`'s header already documents. Round 144 supplied the
 //!   turn-loop caller: `tool_loop::dispatch_call_via_sdk_permission` builds the
 //!   payload and honours the host's allow/deny under `--sdk-url`.
-#![allow(dead_code)] // resolution/registry helpers still have caller-side edges
 
 use crate::permissions::{PermissionDecision, PermissionOutcome};
 use crate::structured_io::{

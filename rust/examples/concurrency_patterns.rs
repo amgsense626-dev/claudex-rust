@@ -3,7 +3,6 @@
 //! This file demonstrates the concrete transformations for the patterns found
 //! in bridge_repl.rs (9,967 lines, 80 .lock().unwrap() calls).
 
-#![allow(dead_code)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

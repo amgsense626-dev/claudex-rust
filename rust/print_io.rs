@@ -81,7 +81,6 @@
 //! * On reconnect, [`TransportSelection::refresh_source`] re-reads the
 //!   environment, so the WebSocket adapter's refresher sees a rotated session
 //!   token instead of replaying the construction-time snapshot.
-#![allow(dead_code)] // The sink helpers keep unit tests reachable off the print path.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::Arc;

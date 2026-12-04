@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Legacy tool-progress payloads (D7).
 //!

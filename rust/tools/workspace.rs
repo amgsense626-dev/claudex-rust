@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Workspace roots, path resolution and read-snapshot bookkeeping.
 //!

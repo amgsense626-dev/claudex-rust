@@ -77,7 +77,6 @@
 // The drivers and both transport adapters are implemented and tested; the
 // remaining gap is the `main.rs` pairing for an eligible bridge outcome (the
 // production `BRIDGE_MODE` gate is statically false in this build).
-#![allow(dead_code)]
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;

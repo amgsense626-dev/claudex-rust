@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! The pure display formatters of `src/utils/format.ts` (and the one function
 //! of `src/utils/formatBriefTimestamp.ts`), gathered under one named owner.

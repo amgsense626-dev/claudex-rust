@@ -38,7 +38,6 @@
 //! does not retain. Legacy caps the three facet lists it quotes at 50 / 20 /
 //! 15 (`:1617-1632`); the caps are repeated here.
 
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 

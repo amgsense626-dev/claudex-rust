@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! `/insights` — the whole of `src/commands/insights.ts`, model calls included.
 //!

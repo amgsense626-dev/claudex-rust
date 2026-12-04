@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Skill: load a skill (or slash command) from disk and expand its prompt.
 //!

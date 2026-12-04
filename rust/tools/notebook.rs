@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! NotebookEdit: replace, insert and delete cells in a `.ipynb` file.
 //!

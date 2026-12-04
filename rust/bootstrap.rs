@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Early dispatch and lifecycle bootstrap helpers.
 //!

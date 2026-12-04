@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Port of `src/utils/computerUse/inputLoader.ts`.
 //!

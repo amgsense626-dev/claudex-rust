@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Turn-end memory extraction — the `src/services/extractMemories/` lifecycle.
 //!

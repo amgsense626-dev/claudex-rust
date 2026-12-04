@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! MCP JSON-RPC transport, tool registry, and resource access.
 //!

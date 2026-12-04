@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! `src/utils/log.ts`'s in-memory error ring and error-log sink contract.
 //!

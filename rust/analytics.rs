@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Analytics service — event metadata types, sink routing and gating.
 //!

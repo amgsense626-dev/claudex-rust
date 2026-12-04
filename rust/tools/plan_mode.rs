@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! EnterPlanMode and ExitPlanMode: the plan-mode lifecycle tools.
 //!

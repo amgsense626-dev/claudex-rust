@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! The background-task store behind `TaskOutput` and `TaskStop`.
 //!

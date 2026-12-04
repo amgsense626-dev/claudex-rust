@@ -52,7 +52,6 @@
 //! that pinned predicate compiling without pretending it is wired — deleting
 //! it would remove the contract a later RE/`QueryEngine`-shaped consumer
 //! needs.
-#![allow(dead_code)]
 
 use crate::bridge_init::{BridgeMessage, MessageContent, is_synthetic_message};
 

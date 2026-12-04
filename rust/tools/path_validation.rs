@@ -8,7 +8,6 @@
 //! argv-level wrapper strippers are ported here because the path checker is
 //! their only production consumer inside this module set; the differential
 //! corpus in the tests was captured from the legacy tree under bun 1.4.0.
-#![allow(dead_code)] // the ported surface is wired up by later migration waves.
 
 use super::bash_semantics::{
     BashInput, PermissionBehavior, PermissionDecisionReason, PermissionResult, ShellToken,

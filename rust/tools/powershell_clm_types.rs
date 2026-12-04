@@ -12,7 +12,6 @@
 //! Corpus: the probe dumped `CLM_ALLOWED_TYPES` itself (`kind: clmList`) plus a
 //! `(typeName → normalizeTypeName, isClmAllowedType)` row for every member and
 //! a battery of non-members.
-#![allow(dead_code)] // wired by powershell_security; exercised by tests.
 
 /// `CLM_ALLOWED_TYPES` (`clmTypes.ts:18`) — every entry lowercase, as the
 /// legacy `.map(t => t.toLowerCase())` leaves it.

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Swarm permission coordination: `src/utils/swarm/permissionSync.ts` (833),
 //! `leaderPermissionBridge.ts` (44) and `reconnection.ts` (105).

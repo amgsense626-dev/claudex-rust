@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! The provider-free HTML half of `/insights`.
 //!

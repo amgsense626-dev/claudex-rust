@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! The desktop-safety contract for this subsystem.
 //!

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Legacy JSONL transcript model, read-only discovery, and loss-aware import.
 //!

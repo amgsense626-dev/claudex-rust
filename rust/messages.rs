@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Rejection-message builders and request-turn normalization — port of the
 //! pure helpers in `src/utils/messages.ts`.

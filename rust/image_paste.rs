@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 
 //! Clipboard image paste — the missing exports of `src/utils/imagePaste.ts`.
 //!
