@@ -99,6 +99,11 @@ subtle = "2.6"
 # (`Cargo.lock`), promoted here so the call site is a first-party dependency.
 flate2 = "1"
 
+# --- Windows platform security: DPAPI encryption for sensitive data ---
+# Used for encrypting OAuth tokens and sensitive credentials using Windows
+# CryptProtectData/CryptUnprotectData APIs. Only active on Windows targets.
+[target.'cfg(windows)'.dependencies]
+
 # --- migration wave 2: transport domain (async runtime + streaming SSE) ---
 tokio = { version = "1", default-features = false, features = [
     "rt-multi-thread",

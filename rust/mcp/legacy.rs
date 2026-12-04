@@ -22,6 +22,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use crate::auth::dpapi;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{self, BufRead, BufReader, Read, Write},
@@ -4957,7 +4958,8 @@ impl McpOAuthStore {
             "MCP OAuth store",
             "remove or restore the file before authenticating again",
         )?;
-        let value: Value = serde_json::from_slice(&bytes).with_context(|| {
+        let decrypted_bytes = crate::auth::dpapi::unprotect(&bytes)?;
+        let value: Value = serde_json::from_slice(&decrypted_bytes).with_context(|| {
             format!(
                 "invalid MCP OAuth store {}; remove or restore the file before \
                  authenticating again",
@@ -4992,7 +4994,8 @@ impl McpOAuthStore {
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
         let text = crate::json::stringify_js(&self.to_value());
-        if let Some(warning) = crate::auth::write_private_credential_file(path, text.as_bytes())? {
+        let encrypted_bytes = crate::auth::dpapi::protect(text.as_bytes())?;
+        if let Some(warning) = crate::auth::write_private_credential_file(path, &encrypted_bytes)? {
             eprintln!("{warning}");
         }
         Ok(())
