@@ -2,25 +2,31 @@
 #[cfg(not(target_os = "windows"))]
 compile_error!("Claudex is Windows-only; macOS/Linux builds are unsupported.");
 
+// Re-export library modules so other binary-only modules can reference them via `crate::`
+pub use claudex::{
+    agents, api, attachments, auth, auto_mode, bootstrap, bridge_init, cli_args,
+    collapse_read_search, command_queue, command_registry, commands, commit_attribution, config,
+    context_breakdown, diagnostics, direct_connect, doge_config, error_log, fs_operations,
+    git_diff, hooks, i18n, image_paste, image_resizer, json, lifecycle, lsp_diagnostics,
+    memory_file_detection, model_runtime, model_tiers, mcp, permission_prompt, permissions,
+    plans, plugin_grammar, plugins, policy_limits, remote_session, remote_settings_sync, retry,
+    sandbox, session, session_jsonl, session_memory, skills, slash, stats_aggregate,
+    structured_io, swarm, themes, tips, tools, tool_loop, tty, voice, words,
+};
+
 mod agent_diagnostics;
 mod agent_execution;
 mod agent_health;
 mod agent_lifecycle;
 mod agent_metrics;
 mod agent_summary;
-mod agents;
 mod agents_file;
 mod analytics;
-mod api;
-mod attachments;
 mod attribution;
-mod auth;
 mod auto_dream;
 mod auto_mode;
-mod bootstrap;
 mod bootstrap_api;
 mod bridge_api;
-mod bridge_init;
 mod bridge_main;
 mod bridge_repl;
 mod env_guard;
@@ -59,24 +65,17 @@ mod bridge_ui;
 // signal for this adapter, not for the WebSocket path.
 mod ccr_client;
 mod chrome;
-mod cli_args;
-mod collapse_read_search;
 mod command_history;
-mod command_queue;
 mod command_registry;
-mod commands;
-mod commit_attribution;
 mod compact;
 mod computer_use;
 mod concurrency_utils;
-mod config;
 mod context;
 mod context_analysis;
 mod context_breakdown;
 mod custom_api_storage;
 mod deep_link;
 mod diagnostics;
-mod direct_connect;
 mod embedded_search;
 mod error_log;
 mod extract_memories;
@@ -84,12 +83,6 @@ mod file_history;
 mod files_api;
 mod format;
 mod fs_atomic;
-mod fs_operations;
-// The pure parsers behind `src/utils/gitDiff.ts` (`parseShortstat`,
-// `parseGitNumstat`, `parseGitDiff` and the single-file `ToolUseDiff` builders).
-// Compiled and deliberately not wired: their only legacy consumers are the
-// unported `/diff` React hook (`useDiffData.ts`) and the FileEdit/FileWrite
-// tools. The async fetchers themselves stay unported; see the module header.
 mod git_diff;
 mod git_operation;
 // The branch/remote/state half of `src/utils/git.ts` — filesystem readers for
@@ -97,10 +90,7 @@ mod git_operation;
 // `git_state.rs`. `context::git_snapshot` is the production consumer.
 mod git_state;
 mod github_oauth;
-mod hooks;
-mod i18n;
 mod ide;
-mod image_paste;
 mod image_resizer;
 mod install_github_app;
 mod instruction_context;
@@ -114,24 +104,17 @@ mod logging;
 // Recovery: a `--import-legacy-providers` surface calling
 // `legacy_config::{import,export}_legacy_providers`.
 mod legacy_config;
-mod lifecycle;
 mod list_sessions;
-mod lsp_diagnostics;
 mod markdown_config;
-mod mcp;
 mod mcp_claudeai;
 mod mcp_registry;
 mod memory_file_detection;
 mod messages;
 mod model_catalog;
-mod model_runtime;
-mod model_tiers;
 mod native_installer;
 mod output;
 mod output_styles;
 mod permission_prompt;
-mod permissions;
-// Performance monitoring system: metrics collection, storage, dashboard, alerting, diagnostics
 mod perf;
 // The plan-file store (`src/utils/plans.ts`): plans directory resolution,
 // path/format, resume restore and fork copy. `PlanModeState` keeps the live
@@ -229,8 +212,6 @@ mod session_log;
 mod session_memory;
 mod session_runner;
 mod settings_sync;
-mod skills;
-mod slash;
 mod stats_aggregate;
 mod streaming_tool_executor;
 mod structured_io;
@@ -281,7 +262,6 @@ mod tool_discovery;
 mod tool_loop;
 mod tool_pairing;
 mod tool_use_summary;
-mod tools;
 mod trusted_device;
 mod tty;
 // `claudex update` — the real self-update path (`src/cli/update.ts`,

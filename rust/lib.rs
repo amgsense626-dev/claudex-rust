@@ -74,3 +74,176 @@ pub mod timestamps;
 /// Extracted from the api ↔ config cycle; both modules now import from here
 /// instead of from each other.
 pub mod provider_types;
+
+// ── Core modules (exposed for integration tests and external tooling) ────────
+
+/// CLI arguments parsing and options.
+pub mod cli_args;
+
+/// Bootstrap and version information.
+pub mod bootstrap;
+
+/// Authentication and credential management.
+pub mod auth;
+
+/// Internationalization support.
+pub mod i18n;
+
+/// Configuration and settings management.
+pub mod config;
+
+/// Doge config compatibility layer.
+pub mod doge_config;
+
+/// Retry logic and backoff strategies.
+pub mod retry;
+
+/// Hooks system for extensibility.
+pub mod hooks;
+
+/// File attachments and state caching.
+pub mod attachments;
+
+/// Model tiers and routing.
+pub mod model_tiers;
+
+/// Direct connect functionality.
+pub mod direct_connect;
+
+/// Plugin grammar and parsing.
+pub mod plugin_grammar;
+
+/// Plugin system.
+pub mod plugins;
+
+/// TTY and terminal operations.
+pub mod tty;
+
+/// Remote session management.
+pub mod remote_session;
+
+/// Collapsed read/search functionality.
+pub mod collapse_read_search;
+
+/// Image paste handling.
+pub mod image_paste;
+
+/// Slash command handling.
+pub mod slash;
+
+/// Git diff parsing and utilities.
+pub mod git_diff;
+
+/// Auto mode functionality.
+pub mod auto_mode;
+
+/// Skills management.
+pub mod skills;
+
+/// Model runtime configuration.
+pub mod model_runtime;
+
+/// Bridge initialization.
+pub mod bridge_init;
+
+/// Context breakdown utilities.
+pub mod context_breakdown;
+
+/// Tips system.
+pub mod tips;
+
+/// Statistics aggregation.
+pub mod stats_aggregate;
+
+/// Theme system.
+pub mod themes;
+
+/// Voice input handling.
+pub mod voice;
+
+/// Image resizing.
+pub mod image_resizer;
+
+/// Command registry.
+pub mod command_registry;
+
+/// Word generation utilities.
+pub mod words;
+
+/// Permission prompts.
+pub mod permission_prompt;
+
+/// Structured I/O.
+pub mod structured_io;
+
+/// JSON utilities.
+pub mod json;
+
+/// Remote settings synchronization.
+pub mod remote_settings_sync;
+
+/// Policy limits.
+pub mod policy_limits;
+
+/// Error logging.
+pub mod error_log;
+
+/// Plans management.
+pub mod plans;
+
+/// Swarm/team coordination.
+pub mod swarm;
+
+/// Agent lifecycle and execution.
+pub mod agents;
+
+/// File system operations.
+pub mod fs_operations;
+
+/// Command execution and registry.
+pub mod commands;
+
+/// Sandbox configuration and validation.
+pub mod sandbox;
+
+/// LSP diagnostics integration.
+pub mod lsp_diagnostics;
+
+/// Diagnostics and debugging utilities.
+pub mod diagnostics;
+
+/// Process lifecycle management.
+pub mod lifecycle;
+
+/// Session memory utilities.
+pub mod session_memory;
+
+/// Memory file detection.
+pub mod memory_file_detection;
+
+/// Tool execution loop.
+pub mod tool_loop;
+
+/// Permission management and authorization.
+pub mod permissions;
+
+/// Tools and tool execution framework.
+pub mod tools;
+
+/// MCP (Model Context Protocol) registry and server management.
+pub mod mcp;
+
+/// Command queue audit and operations.
+pub mod command_queue;
+
+/// Session-level attribution and authorship tracking.
+pub mod commit_attribution;
+
+/// API client and provider abstraction layer.
+pub mod api;
+
+/// Session transcript JSONL format and serialization.
+pub mod session_jsonl;
+
+/// Session storage and transcript management.
+pub mod session;
