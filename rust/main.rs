@@ -22018,8 +22018,24 @@ fn ask_rich(
                 // and it carries no tool calls, so the terminal turn is the
                 // plain "answer" the result writer reports.
                 turn.status = TurnStatus::Completed;
-                turn.content = vec![api::ContentBlock::Text(text)];
+                turn.content = vec![api::ContentBlock::Text(text.clone())];
                 turn.tool_calls.clear();
+                registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
+                registry.last_usage = turn.usage.clone();
+                conversation.push(turn.assistant_message());
+                messages.push(Message::assistant(text));
+                let history = session::reconcile_rich_history(messages, &conversation);
+                if let Err(error) = state.update_with_provider(
+                    messages,
+                    &history,
+                    Some(client.api_format()),
+                    registry.last_usage.clone(),
+                    registry.prompt_usage,
+                ) {
+                    messages.pop();
+                    return Err(error);
+                }
+                registry.history = history;
                 tty::report_turn_event(tty::TurnEvent::TurnFinished);
                 tx.finish_success(&turn)?;
                 return Ok(());
