@@ -74,3 +74,12 @@ pub mod timestamps;
 /// Extracted from the api ↔ config cycle; both modules now import from here
 /// instead of from each other.
 pub mod provider_types;
+
+/// QR code generation for URLs and payloads.
+pub mod qr;
+
+/// Lightweight runtime state and task tracking.
+pub mod runtime;
+
+/// Word list utilities (random word generation, dictionaries).
+pub mod words;
