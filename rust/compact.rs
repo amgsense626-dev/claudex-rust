@@ -2583,7 +2583,7 @@ pub fn calculate_messages_to_keep_index(
     for i in start_index..messages.len() {
         total_tokens = total_tokens.saturating_add(weights[i]);
         if has_text_blocks(&messages[i]) {
-            text_block_message_count += 1;
+            text_block_message_count = text_block_message_count.saturating_add(1);
         }
     }
 
@@ -2604,7 +2604,7 @@ pub fn calculate_messages_to_keep_index(
         i -= 1;
         total_tokens = total_tokens.saturating_add(weights[i]);
         if has_text_blocks(&messages[i]) {
-            text_block_message_count += 1;
+            text_block_message_count = text_block_message_count.saturating_add(1);
         }
         start_index = i;
         if total_tokens as f64 >= config.max_tokens {
