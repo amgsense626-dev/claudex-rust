@@ -13994,10 +13994,13 @@ impl ToolRegistry {
             };
             for tool in discovered {
                 if definitions.iter().any(|item| item.name == tool.name) {
-                    bail!(
-                        "MCP public tool name {} conflicts with an existing tool",
-                        tool.name
-                    );
+                    // Tool name collision: log and continue, allowing other tools
+                    // from this server to be loaded.
+                    log_debug(&format!(
+                        "[MCP] Server '{}': tool name {} conflicts with an existing tool, skipping",
+                        server_name, tool.name
+                    ));
+                    continue;
                 }
                 // Legacy hands the model `prompt()`, which truncates
                 // `description()` to 2048 chars (`client.ts:1784-1789`,
@@ -14041,10 +14044,13 @@ impl ToolRegistry {
                 Ok(discovered) => {
                     for tool in discovered {
                         if definitions.iter().any(|item| item.name == tool.name) {
-                            bail!(
-                                "MCP public tool name {} conflicts with an existing tool",
-                                tool.name
-                            );
+                            // Tool name collision: log and continue, allowing other tools
+                            // from this server to be loaded.
+                            log_debug(&format!(
+                                "[Claude in Chrome] MCP server {}: tool name {} conflicts with an existing tool, skipping",
+                                server_name, tool.name
+                            ));
+                            continue;
                         }
                         let description = tool.prompt_description();
                         let mut definition =
@@ -14180,10 +14186,13 @@ impl ToolRegistry {
                     };
                     for tool in discovered {
                         if definitions.iter().any(|item| item.name == tool.name) {
-                            bail!(
-                                "MCP public tool name {} conflicts with an existing tool",
-                                tool.name
-                            );
+                            // Tool name collision: log and continue, allowing other tools
+                            // from this server to be loaded.
+                            log_debug(&format!(
+                                "[MCP] Plugin server '{}': tool name {} conflicts with an existing tool, skipping",
+                                server_name, tool.name
+                            ));
+                            continue;
                         }
                         // Same cap as the startup sources above: `--mcp-config`
                         // servers must not advertise a longer description than
