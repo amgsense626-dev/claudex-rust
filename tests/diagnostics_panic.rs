@@ -1,5 +1,7 @@
 // `diagnostics.rs` now shares the debug-log writer with the product crate, so
 // this isolated mount needs the same two module roots it names.
+mod support;
+
 mod config {
     use std::path::{Path, PathBuf};
 
@@ -31,11 +33,9 @@ fn panic_hook_appends_an_uncaught_exception_record() {
     // so this process is NOT single-test: take the module's env lock, which
     // serialises with `unhandled_rejection_is_drained_as_a_legacy_error_entry`.
     let _env = diagnostics::diagnostics_env_lock();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("nested").join("diagnostics.jsonl");
-    unsafe {
-        std::env::set_var(diagnostics::DIAGNOSTICS_FILE_ENV, &path);
-    }
+    let mut test_env = support::TestEnv::new();
+    let path = test_env.temp_dir().join("nested").join("diagnostics.jsonl");
+    test_env.set_var(diagnostics::DIAGNOSTICS_FILE_ENV, &path);
     diagnostics::install_panic_hook();
 
     let caught = std::panic::catch_unwind(|| panic!("diagnostics-hook-test-marker"));
@@ -55,8 +55,5 @@ fn panic_hook_appends_an_uncaught_exception_record() {
     assert_eq!(entry["level"], "error");
     assert_eq!(entry["event"], "uncaught_exception");
     assert_eq!(entry["data"]["error_name"], "panic");
-
-    unsafe {
-        std::env::remove_var(diagnostics::DIAGNOSTICS_FILE_ENV);
-    }
+    // Environment variable is automatically restored on drop
 }

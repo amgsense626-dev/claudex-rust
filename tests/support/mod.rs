@@ -16,3 +16,6 @@
 //! `rust/test_support.rs`.
 
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/rust/test_support.rs"));
+
+pub mod test_env;
+pub use test_env::TestEnv;

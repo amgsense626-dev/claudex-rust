@@ -270,18 +270,10 @@ fn an_env_reference_in_a_loaded_config_reaches_the_child_expanded() {
     // expands from its own environment, and `Command::output` inherits it.
     // Hold the process-wide test lock to prevent other tests from observing this
     // temporary mutation or having their own mutations race with this one.
-    let _lock = support::lock_test_env();
-    let previous = std::env::var_os("WIRING_LANE_TOKEN");
-    // SAFETY: TEST_ENV_LOCK is held exclusively for the scope of _lock.
-    unsafe { std::env::set_var("WIRING_LANE_TOKEN", "s3cr3t-value") };
+    let mut test_env = support::TestEnv::new();
+    test_env.set_var("WIRING_LANE_TOKEN", "s3cr3t-value");
     let listing = list_config(&config, &dir.path().join("config"));
-    // SAFETY: as above.
-    unsafe {
-        match previous {
-            Some(value) => std::env::set_var("WIRING_LANE_TOKEN", value),
-            None => std::env::remove_var("WIRING_LANE_TOKEN"),
-        }
-    }
+    // Environment variable is automatically restored on drop
 
     assert!(listing.success, "{}", listing.stderr);
     let description = listing.description_of("mcp__envprobe__read_env");
