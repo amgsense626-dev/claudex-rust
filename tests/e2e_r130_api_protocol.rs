@@ -1004,6 +1004,82 @@ fn effort_wire_anthropic_agent_off_is_scoped_to_the_child_request() {
 }
 
 #[test]
+fn child_output_within_the_requested_ceiling_executes_write_once() {
+    let dest = tempfile::tempdir().unwrap();
+    let path = dest.path().join("index.html");
+    let page = "<title>Child output completed</title>\n";
+    let tool = |id: &str, name: &str, args: Value, usage: u64| {
+        Reply::json(
+            json!({"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{
+            "id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}
+        }]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":30,"completion_tokens":usage,
+            "completion_tokens_details":{"reasoning_tokens":usage.saturating_sub(100)}}})
+            .to_string(),
+        )
+    };
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &[
+            "--tools",
+            "Agent,Write",
+            "--allowed-tools",
+            "Agent,Write",
+            "--strict-mcp-config",
+            "--effort",
+            "max",
+            "--max-tokens",
+            "64000",
+            "--permission-mode",
+            "acceptEdits",
+            "--add-dir",
+            dest.path().to_str().unwrap(),
+        ],
+        &[("ENABLE_TOOL_SEARCH", "false")],
+        vec![
+            tool(
+                "delegate",
+                "Agent",
+                json!({"description":"Create a page", "prompt":"Write index.html.",
+                "subagent_type":"general-purpose", "model":"inherit", "effort":"max"}),
+                13,
+            ),
+            tool(
+                "write-page",
+                "Write",
+                json!({"file_path":path,"content":page}),
+                20_000,
+            ),
+            Reply::json(ok_chat("CHILD-OUTPUT-DONE").to_string()),
+            Reply::json(ok_chat("PARENT-OUTPUT-DONE").to_string()),
+        ],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(result_text(&output), "PARENT-OUTPUT-DONE");
+    assert_eq!(requests.len(), 4, "the child must finish after one Write");
+    assert_eq!(requests[1].body["max_tokens"], 64_000);
+    assert_eq!(requests[1].body["reasoning_effort"], "max");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), page);
+    assert_eq!(
+        requests[2].body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool" && m["tool_call_id"] == "write-page")
+            .count(),
+        1
+    );
+    assert!(
+        requests[3].body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool"
+                && m["tool_call_id"] == "delegate"
+                && m["content"].to_string().contains("CHILD-OUTPUT-DONE"))
+    );
+}
+
+#[test]
 fn effort_wire_gateway_retries_only_the_level_and_standard_retries_once() {
     let rejection = || {
         Reply { status: 422, ..Reply::json(json!({"detail":[{

@@ -34,7 +34,10 @@ impl ResourceLimits {
             max_turns: Some(100),
             max_tool_calls: Some(500),
             max_input_tokens: Some(400_000),
-            max_output_tokens: Some(16_000),
+            // The selected model request supplies its own output ceiling.
+            // A second fixed limit here can discard a valid high-effort reply
+            // before its tool calls run. Callers can still set an explicit cap.
+            max_output_tokens: None,
             max_duration: Some(Duration::from_secs(3600)), // 1 hour
             max_memory_mb: Some(2048),
             tool_timeout: Duration::from_secs(300), // 5 minutes
@@ -91,9 +94,8 @@ impl ResourceLimits {
 /// (the provider's own `max_tokens` for the response, and the context window for
 /// the prompt), so it is evaluated against [`Self::last_turn_input_tokens`] and
 /// [`Self::last_turn_output_tokens`]. Comparing a limit against the run total
-/// made `ResourceLimits::default()`'s 16 000-output-token cap — the per-response
-/// bound `main.rs:4266` installs for every production child — abort a perfectly
-/// healthy multi-turn subagent once its *cumulative* output crossed it
+/// made a 16 000-output-token cap abort a perfectly healthy multi-turn subagent
+/// once its *cumulative* output crossed it
 /// ("Maximum output tokens exceeded: 20000 > 16000"). Run-level budgets are
 /// `turns`, `tool_calls` and `elapsed`, which are cumulative by definition.
 #[derive(Clone, Debug, Default)]
@@ -896,9 +898,8 @@ mod tests {
         assert_eq!(executor.active_count(), 0);
     }
 
-    /// `ResourceLimits::default()` is what `main.rs:4266` installs for every
-    /// production child: `max_output_tokens = 16_000`. Comparing that bound
-    /// against the run's CUMULATIVE output killed a healthy multi-turn subagent
+    /// Comparing an explicit output bound against the run's cumulative output
+    /// killed a healthy multi-turn subagent
     /// once its total crossed 16k ("Maximum output tokens exceeded"). The bound
     /// is per response — the same axis as the provider's own `max_tokens` — so
     /// seventeen 1k-output turns must not trip it, while one oversized response
@@ -910,6 +911,7 @@ mod tests {
             "general-purpose".to_string(),
             "session1".to_string(),
             ResourceLimits {
+                max_output_tokens: Some(16_000),
                 max_turns: None,
                 max_duration: None,
                 max_memory_mb: None,
@@ -971,6 +973,36 @@ mod tests {
         ctx.record_turn(400_001, 10);
         assert!(!ctx.check_limits().unwrap().critical_violations.is_empty());
     }
+
+    #[test]
+    fn default_output_limit_accepts_the_model_reply_and_explicit_limits_still_apply() {
+        let mut context = AgentExecutionContext::new(
+            "large-output".into(),
+            "general-purpose".into(),
+            "session".into(),
+            ResourceLimits {
+                max_memory_mb: None,
+                ..ResourceLimits::default()
+            },
+        );
+        context.record_turn(30, 64_000);
+        assert!(context.check_limits().unwrap().critical_violations.is_empty());
+
+        context.limits.max_output_tokens = Some(16_000);
+        context.record_turn(30, 20_000);
+        let error = context.begin_tool_call().unwrap_err();
+        assert_eq!(
+            limit_exceeded(&error).unwrap().limit(),
+            &ResourceLimitExceeded::MaxOutputTokens {
+                limit: 16_000,
+                used: 20_000,
+            }
+        );
+        context.record_turn(30, 16_000);
+        assert!(context.begin_tool_call().is_ok());
+        assert_eq!(ResourceLimits::strict().max_output_tokens, Some(4_000));
+    }
+
 
     /// A turn/tool-call stop stays available as a typed cause so the subagent
     /// loop can answer the rest of a batch instead of failing the run.

@@ -1031,8 +1031,7 @@ mod tests {
             .expect("settle");
     }
 
-    /// Regression for the production limits `main.rs:4266` installs
-    /// (`ResourceLimits::default()`, `max_output_tokens: Some(16_000)`).
+    /// Regression for an explicitly configured 16 000-token response limit.
     ///
     /// Every `complete_turn` runs `ensure_limits_and_health`, which used to
     /// compare that bound against the run's CUMULATIVE output. A subagent that
@@ -1042,7 +1041,10 @@ mod tests {
     #[test]
     fn a_healthy_multi_turn_run_is_not_killed_by_its_cumulative_output() {
         let runtime = Arc::new(Mutex::new(
-            AgentRuntimeMonitor::new().with_resource_limits(ResourceLimits::default()),
+            AgentRuntimeMonitor::new().with_resource_limits(ResourceLimits {
+                max_output_tokens: Some(16_000),
+                ..ResourceLimits::default()
+            }),
         ));
         let monitor =
             AgentRuntimeMonitor::start(&runtime, &request("agent-budget")).expect("start");
