@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+// Async reqwest client for gradual migration from blocking
+use reqwest::Client as AsyncClient;
+
 use crate::{
     config::Settings,
     tools::{ToolCall, ToolResult},
@@ -7242,56 +7245,18 @@ impl ApiClient {
             max_retries: 1,
             ..self.retry.clone()
         };
-        // Legacy issues this call with no `AbortSignal`, so nothing can cancel
-        // it; the blocking transport still requires a token, and this one can
-        // never fire.
-        let cancel = CancellationToken::new();
 
-        let mut attempt = 0usize;
-        loop {
-            let request = match self.count_tokens_request(&endpoint, &body, &credential, &betas) {
-                Ok(request) => request,
-                // An unusable URL or a missing signer throws in legacy too, and
-                // `:196-199` turns any throw into null.
-                Err(_) => return None,
-            };
-            let response = match send_request_cancelable(request, &cancel) {
-                Ok(Ok(response)) => response,
-                Ok(Err(error))
-                    if attempt < retry.max_retries && request_error_kind(&error).retryable() =>
-                {
-                    attempt += 1;
-                    let _ = cancellable_wait(retry.delay(attempt), &cancel);
-                    continue;
-                }
-                // Any other failure — including the transport plumbing itself —
-                // is a null answer, never a zero count.
-                _ => return None,
-            };
-            if let Some(delay) = retry.status_delay(response.status(), response.headers(), attempt)
-            {
-                // Consume and discard the unsuccessful response before waiting,
-                // as the main transport does.
-                drop(response);
-                attempt += 1;
-                let _ = cancellable_wait(delay, &cancel);
-                continue;
-            }
-            if !response.status().is_success() {
-                // The SDK throws on every non-2xx (`:196-199` → null).
-                return None;
-            }
-            let bytes = match read_response_cancelable(response, &cancel) {
-                Ok(bytes) => bytes,
-                Err(_) => return None,
-            };
-            // Legacy decodes the body as text and `JSON.parse`s it, so an
-            // undecodable or malformed body throws → null.
-            let text = String::from_utf8_lossy(&bytes);
-            return serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|body| legacy_counted_input_tokens(&body));
-        }
+        // Call async implementation via runtime bridge
+        crate::runtime::block_on(Self::count_tokens_async(
+            endpoint,
+            body,
+            betas,
+            credential.api_key.clone(),
+            credential.bearer_auth,
+            self.session_id.clone(),
+            self.settings.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            retry,
+        ))
     }
 
     /// The counting POST, rebuilt per attempt so a retry cannot reissue a
@@ -7335,6 +7300,90 @@ impl ApiClient {
         url.set_path(&path);
         url.set_query(Some("beta=true"));
         Ok(url)
+    }
+
+    /// Async implementation of token counting using async reqwest client.
+    /// Called via `runtime::block_on()` from the blocking `count_messages_tokens_with_api`.
+    async fn count_tokens_async(
+        endpoint: Url,
+        body: Value,
+        betas: Vec<String>,
+        api_key: String,
+        bearer_auth: bool,
+        session_id: Option<String>,
+        headers: Vec<(String, String)>,
+        retry: RetryPolicy,
+    ) -> Option<usize> {
+        let client = AsyncClient::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(request_timeout())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
+            .user_agent(user_agent())
+            .build()
+            .ok()?;
+
+        let mut attempt = 0usize;
+        loop {
+            let mut request = client.post(endpoint.clone());
+
+            // Authorization
+            if bearer_auth {
+                request = request.bearer_auth(&api_key);
+            } else {
+                request = request.header("x-api-key", &api_key);
+            }
+            request = request.header("anthropic-version", "2023-06-01");
+
+            // Beta header and body
+            request = request
+                .header("anthropic-beta", betas.join(","))
+                .header("content-type", "application/json")
+                .header("x-app", "cli");
+
+            // Session ID
+            if let Some(ref sid) = session_id {
+                request = request.header(SESSION_ID_HEADER, sid);
+            }
+
+            // Custom headers
+            for (name, value) in &headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+
+            let payload = crate::json::to_string_js(&body).ok()?;
+            request = request.body(payload);
+
+            let response = match request.send().await {
+                Ok(resp) => resp,
+                Err(error) if attempt < retry.max_retries && request_error_kind(&error).retryable() => {
+                    attempt += 1;
+                    tokio::time::sleep(retry.delay(attempt)).await;
+                    continue;
+                }
+                Err(_) => return None,
+            };
+
+            if let Some(delay) = retry.status_delay(response.status(), response.headers(), attempt) {
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+
+            if !response.status().is_success() {
+                return None;
+            }
+
+            let bytes = match response.bytes().await {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+
+            let text = String::from_utf8_lossy(&bytes);
+            return serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|body| legacy_counted_input_tokens(&body));
+        }
     }
 }
 
