@@ -17346,10 +17346,17 @@ pub fn connect_startup_servers_with_ide(
         };
         for tool in discovered {
             if definitions.iter().any(|item| item.name == tool.name) {
-                bail!(
-                    "MCP public tool name {} conflicts with an existing tool",
-                    tool.name
+                // Tool name collision: log and continue, allowing other tools
+                // from this server to be loaded. Same handling as IDE tools
+                // (legacy.rs:17318-17324).
+                crate::error_log::log_mcp_debug(
+                    &entry.name(),
+                    &format!(
+                        "MCP public tool name {} conflicts with an existing tool, skipping",
+                        tool.name
+                    ),
                 );
+                continue;
             }
             // The description the model is handed is legacy's truncated
             // `prompt()`, not the raw `description()` (`client.ts:1784-1789`).
