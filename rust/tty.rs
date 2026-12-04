@@ -11995,6 +11995,10 @@ pub struct InteractiveState {
     pub identity: Identity,
     /// The session's working directory, for the logo block's cwd row.
     pub project: String,
+    /// Current git branch; `None` when not in a repository or in detached HEAD.
+    pub git_branch: Option<String>,
+    /// Count of modified files in the working tree; `0` means clean.
+    pub git_modified_count: usize,
 }
 
 impl InteractiveState {
@@ -12273,7 +12277,14 @@ impl InteractiveState {
             .and_then(|value| value.as_bool())
             .unwrap_or(true);
         (state.identity, state.show_full_logo) = Identity::resolve_for_project(&project);
-        state.project = project;
+        state.project = project.clone();
+        // Capture git status at session start for the logo header.
+        let project_path = std::path::Path::new(&project);
+        if crate::git_state::dir_is_in_git_repo(project_path) {
+            let branch = crate::git_state::get_branch(project_path);
+            state.git_branch = if branch == "HEAD" { None } else { Some(branch) };
+            state.git_modified_count = crate::git_state::get_changed_files(project_path).len();
+        }
         if state.show_full_logo {
             state.welcome_tips = logo_full::onboarding_tips(std::path::Path::new(&state.project));
         }
@@ -12477,6 +12488,8 @@ impl InteractiveState {
             welcome_tips: Vec::new(),
             identity: Identity::default(),
             project: String::new(),
+            git_branch: None,
+            git_modified_count: 0,
         }
     }
 

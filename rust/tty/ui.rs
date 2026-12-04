@@ -2818,6 +2818,8 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
         model: state.identity.model_display(),
         billing: state.identity.billing.clone(),
         agent: state.identity.agent.clone(),
+        git_branch: state.git_branch.clone(),
+        git_modified_count: state.git_modified_count,
         tips: if state.show_full_logo && budget >= 4 {
             state
                 .welcome_tips
