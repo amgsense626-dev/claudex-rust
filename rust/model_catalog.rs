@@ -57,7 +57,7 @@
 
 use std::sync::OnceLock;
 
-use crate::api::ProviderKind;
+use crate::provider_types::ProviderKind;
 use crate::model_tiers::ModelTier;
 
 /// Capability bits used by the legacy gates this phase wires.
@@ -1011,7 +1011,7 @@ static OPENAI_ENTRIES: &[CatalogEntry] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ProviderKind;
+    use crate::provider_types::ProviderKind;
 
     #[test]
     fn shipped_ids_and_provider_suffixes_resolve() {

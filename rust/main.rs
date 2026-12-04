@@ -160,6 +160,7 @@ mod prompt_environment;
 mod prompt_memory;
 mod prompt_shell;
 mod prompt_suggestion;
+mod provider_types;
 // The reachable half of `src/utils/queryHelpers.ts` — the terminal-turn
 // success predicate shared by the query loop and the output gate.
 mod query_helpers;
@@ -321,7 +322,7 @@ use bootstrap::{DispatchTarget, apply_rewrites, classify};
 use cli_args::{InputFormat, Options, OutputFormat, PermissionMode};
 use command_queue::{PromptInputMode, QueueAuditSink, QueuePriority, TurnQueue};
 use commands::dispatch_command;
-use config::ApiFormat;
+use provider_types::ApiFormat;
 use config::Settings;
 use hooks::{HookEvent, HookOutcome, Hooks};
 use output::{OutputMetadata, OutputTransaction, OutputWriter, StructuredMessage};
@@ -17352,7 +17353,7 @@ impl HookModelEndpoint {
     }
 
     fn capture(parent: &ApiClient, config: Arc<serde_json::Value>) -> Arc<Self> {
-        use api::ProviderKind::{Anthropic, Bedrock, Vertex};
+        use provider_types::ProviderKind::{Anthropic, Bedrock, Vertex};
         let kind = parent.provider();
         let mut settings = parent.settings_snapshot();
         settings.provider = Some(kind);

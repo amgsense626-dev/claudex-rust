@@ -25848,7 +25848,7 @@ mod tests {
     use super::*;
     use crate::api::{ApiClient, RetryPolicy};
     use crate::command_registry::McpPromptSource as _;
-    use crate::config::ApiFormat;
+    use crate::provider_types::ApiFormat;
     use crate::hooks::ProcessHooks;
     use base64::Engine as _;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

@@ -671,7 +671,7 @@ mod tests {
     fn official_endpoints_use_their_own_effort_contract_without_network_io() {
         use super::super::tests::{built_request_body, local_client};
         use crate::api::{ApiClient, RichMessage};
-        use crate::config::ApiFormat;
+        use crate::provider_types::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
@@ -744,7 +744,7 @@ mod tests {
     fn standard_wire_omits_effort_for_known_non_reasoning_models() {
         use super::super::tests::{built_request_body, local_client};
         use crate::api::{ApiClient, RichMessage};
-        use crate::config::ApiFormat;
+        use crate::provider_types::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
@@ -811,7 +811,7 @@ mod tests {
     fn standard_wire_maps_explicit_max_to_the_top_enum_value() {
         use super::super::tests::{built_request_body, local_client};
         use crate::api::{ApiClient, RichMessage};
-        use crate::config::ApiFormat;
+        use crate::provider_types::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDEX_CHAT_EFFORT_MODE", "standard"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
@@ -902,7 +902,7 @@ mod tests {
     fn standard_max_uses_the_model_pinned_in_the_outgoing_body() {
         use super::super::tests::{built_request_body, local_client};
         use crate::api::{ApiClient, RichMessage};
-        use crate::config::ApiFormat;
+        use crate::provider_types::ApiFormat;
 
         let _env = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
@@ -943,7 +943,7 @@ mod tests {
     fn anthropic_numeric_effort_degrades_to_the_top_named_level() {
         use super::super::tests::{built_request_body, local_client};
         use crate::api::{ApiClient, RichMessage};
-        use crate::config::ApiFormat;
+        use crate::provider_types::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
@@ -1021,7 +1021,7 @@ mod tests {
     fn standard_openai_wires_never_stream_an_out_of_enum_level() {
         use super::super::tests::{built_request_body, local_client};
         use crate::api::{ApiClient, RichMessage};
-        use crate::config::ApiFormat;
+        use crate::provider_types::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
@@ -1084,7 +1084,7 @@ mod tests {
     fn effort_wire_matrix_covers_every_provider_level_and_report() {
         use super::super::tests::{built_request_body, local_client};
         use crate::api::{ApiClient, ProviderKind, RichMessage, StaticTokenSigner};
-        use crate::config::ApiFormat;
+        use crate::provider_types::ApiFormat;
         use std::sync::Arc;
 
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
@@ -1562,7 +1562,7 @@ mod tests {
     fn disabled_thinking_suppresses_effort_and_budget_on_every_wire() {
         use super::super::tests::{built_request_body, local_client};
         use crate::api::{ApiClient, ProviderKind, RichMessage, StaticTokenSigner};
-        use crate::config::ApiFormat;
+        use crate::provider_types::ApiFormat;
         use std::sync::Arc;
 
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
@@ -1872,7 +1872,7 @@ mod tests {
     fn gemini_max_reserves_answer_tokens_after_a_retry_changes_the_cap() {
         use super::super::tests::{built_request_body, local_client};
         use crate::api::{ApiClient, RichMessage};
-        use crate::config::ApiFormat;
+        use crate::provider_types::ApiFormat;
 
         let _environment = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),

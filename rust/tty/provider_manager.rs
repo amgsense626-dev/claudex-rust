@@ -1,7 +1,8 @@
 use super::{MultiLineInput, OverlayKey, picker_frame, picker_styles, ui};
 use crate::{
-    api::ProviderKind,
-    config::{ApiFormat, ProviderCatalog, ProviderCatalogEntry},
+    provider_types::ProviderKind,
+    provider_types::ApiFormat,
+    config::{ ProviderCatalog, ProviderCatalogEntry},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

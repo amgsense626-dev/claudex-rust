@@ -7358,7 +7358,7 @@ mod tests {
 
     #[test]
     fn only_bedrock_foundation_ids_inherit_the_parent_region() {
-        use crate::api::ProviderKind;
+        use crate::provider_types::ProviderKind;
         let parent = bedrock_region_prefix("eu.anthropic.parent-deployment");
         for (spec, expected) in [
             (
@@ -7418,7 +7418,7 @@ mod tests {
 
     #[test]
     fn only_builtin_role_introductions_follow_the_child_provider() {
-        use crate::api::ProviderKind;
+        use crate::provider_types::ProviderKind;
 
         let definitions = built_in_agents();
         for (role, (native, compatible)) in [
@@ -9372,7 +9372,7 @@ mod tests {
 
     #[test]
     fn agent_definitions_without_a_model_name_route_by_tier_and_alias() {
-        use crate::api::ProviderKind;
+        use crate::provider_types::ProviderKind;
         use crate::config::{ApiFormat, Settings};
 
         let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");

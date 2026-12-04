@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::api::{ContentBlock, Message, RichMessage};
 use crate::commit_attribution::AttributionSnapshotMessage;
-use crate::config::ApiFormat;
+use crate::provider_types::ApiFormat;
 use crate::session_jsonl::{self, EntryKind, LegacySessionFile, LegacyTranscript, TranscriptEntry};
 use crate::tools::tool_result_budget::ToolResultReplacementRecord;
 
