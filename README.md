@@ -1,9 +1,9 @@
 # Claudex
 
-[![CI](https://github.com/OWNER/REPO/workflows/CI/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
-[![Security Scanning](https://github.com/OWNER/REPO/workflows/Security%20Scanning/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/security.yml)
-[![Code Quality](https://github.com/OWNER/REPO/workflows/Code%20Quality/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/quality.yml)
-[![codecov](https://codecov.io/gh/OWNER/REPO/branch/main/graph/badge.svg)](https://codecov.io/gh/OWNER/REPO)
+[![CI](https://github.com/amgsense626-dev/claudex-rust/workflows/CI/badge.svg)](https://github.com/amgsense626-dev/claudex-rust/actions/workflows/ci.yml)
+[![Security Scanning](https://github.com/amgsense626-dev/claudex-rust/workflows/Security%20Scanning/badge.svg)](https://github.com/amgsense626-dev/claudex-rust/actions/workflows/security.yml)
+[![Code Quality](https://github.com/amgsense626-dev/claudex-rust/workflows/Code%20Quality/badge.svg)](https://github.com/amgsense626-dev/claudex-rust/actions/workflows/quality.yml)
+[![codecov](https://codecov.io/gh/amgsense626-dev/claudex-rust/branch/main/graph/badge.svg)](https://codecov.io/gh/amgsense626-dev/claudex-rust)
 
 A Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoints.
 
@@ -13,9 +13,15 @@ A Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoin
 
 ## Documentation
 
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** - System design, module structure, and data flow
-- **[CONTRIBUTING.md](CONTRIBUTING.md)** - Development setup, coding standards, and contribution workflow
-- **[CHANGELOG.md](CHANGELOG.md)** - Version history and release notes
+- **[Architecture](ARCHITECTURE.md)** - System design, module structure, and data flow
+- **[Contributing](CONTRIBUTING.md)** - Development setup, coding standards, and contribution workflow
+- **[Changelog](CHANGELOG.md)** - Version history and release notes
+- **[Improvement plan](docs/improvement-plan.md)** - Engineering roadmap and priorities
+- **[Themes](docs/themes.md)** - TUI theme system and layout contract
+- **[Accessibility](docs/accessibility.md)** - Keyboard and terminal accessibility behavior
+- **[Internationalization](docs/i18n.md)** - Translation tables and locale handling
+- **[Benchmarks](docs/benchmarks.md)** - Performance benchmarking system
+- **[Release notes (v0.2.0)](docs/releases/v0.2.0.md)** - v0.2.0 release notes
 - **Local rustdoc** - Build with `cargo doc --all-features --no-deps`
 
 ## Features
@@ -78,7 +84,7 @@ cargo run --locked -- --api-format $apiFormat --base-url $baseUrl --model $deplo
 - **Expand a long prompt:** The compact view shows its beginning and end. Press `Ctrl+E` in the reading view to see the omitted text, or press it again to fold. When only prompt history is available, expanding restores saved text pastes; images and missing pastes keep their placeholders.
 - **Copy a reply:** By default your terminal handles mouse selection. For Claudex's drag-to-copy, set `$env:CLAUDE_CODE_NO_FLICKER = "1"` before starting the TUI and leave mouse tracking and clicks enabled. Drag across a wrapped code block to copy its indentation and original line breaks, without the breaks added to fit the screen.
 - **Read usage statistics:** In `/stats`, `Tab` switches between the overview and models, `r` changes the date range, and `s` switches between Rust sessions and legacy logs. `Ctrl+S` copies a plain-text summary for the selected source and date range, including models outside the visible rows. At the normal prompt, `Ctrl+S` still stashes a draft.
-- **Change the colors:** Open `/theme` and move through the options to preview them. `Enter` applies and saves the choice; `Esc` keeps your previous theme. See [custom theme colors](THEME_IMPLEMENTATION.md#interactive-tui) to override individual roles.
+- **Change the colors:** Open `/theme` and move through the options to preview them. `Enter` applies and saves the choice; `Esc` keeps your previous theme. See [custom theme colors](docs/themes.md#interactive-tui) to override individual roles.
 
 **Permission modes and bypass.** In a local interactive session, `Shift+Tab` (or `Alt+M`) advances `default → acceptEdits → plan → bypass → default`; the cycle skips `bypass` when `permissions.disableBypassPermissionsMode` disables it or when the session is remote. Bypass is session-only and can let file changes and commands run without prompting, but explicit deny rules and policy restrictions still apply. `claudex --allow-dangerously-skip-permissions` starts with the grant already in place, and `/bypass on`, `/bypass off`, or `/bypass` enters, revokes, or reports it explicitly.
 
