@@ -1,4 +1,9 @@
-use std::{env, fs, io::{self, Read}, path::PathBuf, process::ExitCode};
+use std::{
+    env, fs,
+    io::{self, Read},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 fn main() -> io::Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
