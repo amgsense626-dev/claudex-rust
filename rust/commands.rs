@@ -648,7 +648,15 @@ fn mcp_command(args: &GenericArgs, shutdown: &crate::lifecycle::ShutdownControll
             _ => false,
         };
         if rust_arity && path.to_ascii_lowercase().ends_with(".json") {
-            return mcp_rust_only_command(verb, rest, shutdown);
+            // `mcp list`/`prompts`/`resources` drive the same registry the
+            // session does, so they must honour `--mcp-tool-prefix` too — a user
+            // inspecting names with `mcp list` should see exactly what the model
+            // would. Reads the flag from the live command line because this
+            // subcommand path is dispatched before `Options` is otherwise used.
+            let prefix = effective_policy_options()
+                .map(|options| options.mcp_tool_prefix)
+                .unwrap_or_default();
+            return mcp_rust_only_command(verb, rest, shutdown, prefix);
         }
     }
     // Legacy's program name is `claudex-legacy` (`src/main.tsx:974`); this CLI's
@@ -670,7 +678,10 @@ fn mcp_command(args: &GenericArgs, shutdown: &crate::lifecycle::ShutdownControll
             return Ok(());
         }
         Ok(crate::mcp::McpVerb::RustOnly { verb, rest }) => {
-            return mcp_rust_only_command(&verb, &rest, shutdown);
+            let prefix = effective_policy_options()
+                .map(|options| options.mcp_tool_prefix)
+                .unwrap_or_default();
+            return mcp_rust_only_command(&verb, &rest, shutdown, prefix);
         }
         Ok(crate::mcp::McpVerb::Invoke(invocation)) => invocation,
         Err(error) => {
@@ -783,6 +794,7 @@ fn mcp_rust_only_command(
     verb: &str,
     rest: &[String],
     shutdown: &crate::lifecycle::ShutdownController,
+    tool_prefix: crate::mcp::McpToolPrefix,
 ) -> Result<()> {
     match verb {
         "prompts" if rest.len() == 1 => return mcp_collection_command(&rest[0], false, shutdown),
@@ -804,6 +816,9 @@ fn mcp_rust_only_command(
     }
     let configs = crate::mcp::load_stdio_config(std::path::Path::new(&rest[0]))?;
     let mut registry = crate::mcp::McpRegistry::new();
+    // Honour `--mcp-tool-prefix` so `mcp list` shows the names the model would
+    // see, including any `_2`-qualified collision names.
+    registry.set_tool_prefix(tool_prefix);
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let monitor_flag = std::sync::Arc::clone(&cancelled);
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

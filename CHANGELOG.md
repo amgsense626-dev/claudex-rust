@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026-12-05 MCP tool-name collision resolution
+- Two MCP servers whose config keys normalize onto the same public prefix
+  (`my.srv` / `my_srv`) and expose a same-named tool no longer leave one tool
+  unreachable. The new `--mcp-tool-prefix <always|auto|never>` flag (Rust-native,
+  hidden from `--help`, default `auto`) keeps the first server under the bare
+  `mcp__my_srv__shared` name and advertises each later server's colliding tool
+  under a unique qualifier (`mcp__my_srv_2__shared`); non-colliding tools and
+  single-server sessions keep their byte-identical legacy
+  `mcp__{server}__{tool}` names. `never` restores the historical first-wins
+  drop; `always` qualifies every tool of a shared-prefix server. A one-time
+  stderr banner names the qualified tools, and dispatch resolves a qualified
+  name back to its server and native tool.
+
 ### 2026-12-03 autonomous iteration round 1
 - TUI: diff rows measure emoji/ZWJ clusters with the shared width rule (no
   overflow on `🚀`/`👩‍💻`), `/diff` file rows keep their stats on one row at

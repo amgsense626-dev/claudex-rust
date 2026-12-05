@@ -14120,6 +14120,10 @@ impl ToolRegistry {
         chrome_entry: Option<mcp::McpServerEntry>,
     ) -> Result<Self> {
         let mut mcp = mcp::McpRegistry::new();
+        // `--mcp-tool-prefix` (default `auto`): set before any server registers
+        // so the first `rebuild_tools` already uses the chosen collision rule,
+        // including the one-time stderr banner naming each qualified tool.
+        mcp.set_tool_prefix(options.mcp_tool_prefix);
         // Legacy forwards an MCP server's `notifications/progress` frames to the
         // tool loop on every call, so its SDK stamps `_meta.progressToken` on
         // `tools/call` whenever a caller listens (`client.ts:3095-3110`,

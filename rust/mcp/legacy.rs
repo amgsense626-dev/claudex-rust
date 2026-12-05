@@ -878,6 +878,19 @@ pub fn public_tool_name(server: &str, native_name: &str) -> String {
     legacy_tool_name(server, native_name)
 }
 
+/// Build a public name from an already-unique server SEGMENT and a native tool
+/// name, using the same `mcp__{segment}__{tool}` shape as
+/// [`public_tool_name`].
+///
+/// The segment is not passed through [`normalize_name_for_mcp`] again: callers
+/// ([`McpRegistry::rebuild_tools`]) derive it from an already-normalized server
+/// name (optionally suffixed `_2`, `_3`, …), so it is legal by construction and
+/// re-normalizing would only hide a bug. `native_name` IS normalized, matching
+/// `buildMcpToolName`'s treatment of the tool half.
+pub fn qualifier_tool_name(server_segment: &str, native_name: &str) -> String {
+    format!("mcp__{server_segment}__{}", normalize_name_for_mcp(native_name))
+}
+
 /// Build the name the legacy TypeScript CLI would produce, matching
 /// `buildMcpToolName`. Use this when matching permission rules or hook matchers
 /// that were written against the legacy spelling.
@@ -11940,6 +11953,44 @@ pub const MCP_STATUS_NEEDS_AUTH: &str = "needs authentication";
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MCP_STATUS_FAILED: &str = "failed";
 
+/// How MCP tool public names are qualified when two servers expose the same
+/// public name.
+///
+/// The improvement plan's "MCP 名字冲突解决" (ARCHITECTURE.md's former Open
+/// Question "MCP Tool Conflicts: Name collision resolution between servers")
+/// asks for a `<server>__<tool>` qualifier plus a `--mcp-tool-prefix`
+/// override. Legacy already spells every public name `<server>__<tool>` (as
+/// `mcp__{server}__{tool}`, [`public_tool_name`]), so the only case where a
+/// qualifier can *rescue* a tool is when two server names normalize onto the
+/// same segment (`my.srv` / `my_srv`) and the tools collide. This mode chooses
+/// what happens there:
+///
+/// * [`Auto`](Self::Auto) — the default. Non-colliding tools keep their
+///   byte-identical legacy name. The first server of a shared-prefix group (in
+///   install order) also keeps its bare `mcp__{server}__{tool}` name for the
+///   colliding tool; each later server in the group gets a unique qualifier
+///   (`my_srv_2`, `my_srv_3`, …) for its colliding tools. Both colliding tools
+///   therefore stay addressable, and a single server never changes a name.
+/// * [`Always`](Self::Always) — apply the unique server qualifier to every
+///   tool of a shared-prefix server, even when that particular tool name does
+///   not collide (the group's first server still keeps the bare segment).
+/// * [`Never`](Self::Never) — keep the historical behaviour: the first
+///   discovered tool keeps the name and the loser is dropped (with the
+///   existing warning for cross-server collisions).
+///
+/// Same-server normalization collisions (`a.b` and `a_b` on one server) stay
+/// first-wins in every mode, matching legacy's `uniqBy`: a per-server segment
+/// cannot separate two tools of the same server. That is the separate backlog
+/// item which records the behaviour as intentional.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpToolPrefix {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
 /// One public tool name two tools claimed, and which one kept it.
 ///
 /// Legacy's dedupe is a bare `uniqBy(..., 'name')` (`tools.ts:363`,
@@ -11962,6 +12013,15 @@ pub struct McpToolCollision {
     pub losing_native_name: String,
     /// True when both tools came from the same server.
     pub same_server: bool,
+    /// The qualified name a tool was advertised under instead of this bare
+    /// [`Self::name`] when a qualifying mode rescued it from a contest.
+    ///
+    /// `None` for a dropped loser (always the case in [`McpToolPrefix::Never`],
+    /// and the behaviour for a same-server duplicate in every mode); `Some` for
+    /// each cross-server colliding tool that was kept under a unique qualifier.
+    /// Recording it makes the rescued name inspectable without re-deriving the
+    /// qualifier.
+    pub resolved_name: Option<String>,
 }
 
 /// One `needs-auth` server as the registry holds it: the facts the `McpAuth`
@@ -12204,6 +12264,19 @@ pub struct McpRegistry {
     /// [`McpRegistry::tool_collisions`] is how a test or a `/mcp` surface can
     /// say which server lost a tool instead of inferring it from an absence.
     collisions: Vec<McpToolCollision>,
+    /// How cross-server name collisions are resolved. [`McpToolPrefix::Auto`]
+    /// (the default) keeps legacy first-wins semantics for names with no
+    /// collision and gives every colliding tool a unique server qualifier;
+    /// [`McpToolPrefix::Always`] qualifies every tool of a server whose
+    /// normalized prefix is shared; [`McpToolPrefix::Never`] restores the bare
+    /// first-wins drop. Set via `--mcp-tool-prefix`.
+    tool_prefix: McpToolPrefix,
+    /// The last collision notice printed, so [`Self::rebuild_tools`] can emit
+    /// each distinct notice once per registry instead of on every refresh (it
+    /// runs on install, `tools/list_changed`, and every reconnect). `None`
+    /// means nothing has been printed yet, or the collision set returned to
+    /// empty — a later re-collision is news again.
+    collision_warning: Option<String>,
     /// The close-triggered reconnect state, name -> `pending` / `failed`.
     ///
     /// Legacy keeps `reconnectAttempt` / `maxReconnectAttempts` on the
@@ -12422,6 +12495,8 @@ impl McpRegistry {
             auth_cache_path: None,
             disabled: BTreeMap::new(),
             collisions: Vec::new(),
+            tool_prefix: McpToolPrefix::default(),
+            collision_warning: None,
             reconnect: BTreeMap::new(),
             reconnect_inflight: BTreeSet::new(),
             reconnect_cancelled: false,
@@ -12675,9 +12750,17 @@ impl McpRegistry {
     ///
     /// What survives is returned, so a caller that appends the return value to
     /// the advertised tool list cannot re-introduce the loser. Collisions are
-    /// recorded on the registry rather than printed: legacy emits only
+    /// recorded on the registry rather than printed from here: legacy emits only
     /// `logForDebugging` for the sibling plugin-dedupe path and nothing at all
-    /// here, so inventing stderr output would be a new user-visible divergence.
+    /// here, so inventing stderr output in `install` would be a new
+    /// user-visible divergence.
+    ///
+    /// This describes [`McpToolPrefix::Never`], the historical shape and the
+    /// one the `--mcp-tool-prefix never` override restores. The DEFAULT is
+    /// [`McpToolPrefix::Auto`]: [`Self::rebuild_tools`] then qualifies every
+    /// cross-server contested name (`my.srv` / `my_srv` → `my_srv` /
+    /// `my_srv_2`) so both tools stay addressable, and prints one banner
+    /// naming the collisions. See [`McpToolPrefix`] for the full rule.
     fn install(
         &mut self,
         server: String,
@@ -12752,47 +12835,215 @@ impl McpRegistry {
     }
 
     /// Recompute the advertised tool table from every server's latest list, in
-    /// install order, recording the collisions `uniqBy` drops. Legacy rebuilds
-    /// the array from full state on every server update, so a refresh that
-    /// drops a contested name can un-shadow another server's tool.
+    /// install order, resolving public-name collisions according to
+    /// [`Self::tool_prefix`].
+    ///
+    /// Legacy rebuilds the array from full state on every server update, so a
+    /// refresh that drops a contested name can un-shadow another server's tool.
+    /// This function keeps that property and adds the plan's qualifier rule on
+    /// top:
+    ///
+    /// 1. A name is **cross-server contested** when two different installed
+    ///    servers advertise the same public name. Because the public name is
+    ///    `mcp__{normalize(server)}__{native}`, that can only happen when the
+    ///    two server names normalize onto the same segment (`my.srv` /
+    ///    `my_srv`), so qualifiers are only ever needed inside such a group.
+    /// 2. The servers in a shared-prefix group are visited in install order;
+    ///    the FIRST keeps the bare normalized segment and the rest gain `_2`,
+    ///    `_3`, … (skipping any segment another server owns as its bare
+    ///    prefix), so the qualified names cannot collide with a third server.
+    /// 3. In a shared group the FIRST server keeps the bare segment and each
+    ///    later server is qualified, so every colliding tool stays addressable
+    ///    and the first server's names stay byte-identical to legacy. A server
+    ///    whose prefix is unique keeps its bare legacy name in every mode,
+    ///    which is what keeps a one-server session unchanged.
+    /// 4. [`McpToolPrefix::Auto`] qualifies only tools whose public name is
+    ///    cross-server contested; [`McpToolPrefix::Always`] qualifies every
+    ///    tool of a shared-prefix server (so its bare prefix disappears even
+    ///    for uncontested tools); [`McpToolPrefix::Never`] qualifies nothing
+    ///    and keeps the historical drop.
+    /// 5. Same-server normalization collisions (`a.b` and `a_b` on one server)
+    ///    stay first-wins in every mode: a per-server segment cannot separate
+    ///    two tools of the SAME server, so this is legacy's `uniqBy` result and
+    ///    the separate backlog item that records it as intentional.
+    ///
+    /// The collision notice is emitted once per registry per distinct set:
+    /// this function runs on install, `list_changed` refresh, and every
+    /// reconnect, but the user should read it once. `collision_warning` holds
+    /// the last notice so a re-run that produces the same text is silent.
     fn rebuild_tools(&mut self) {
         self.tools.clear();
         self.collisions.clear();
+
+        // Server segment -> the servers that share it. `server_order` is install
+        // order, which is the order that decides who keeps the bare segment.
+        let mut shared_bases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for server in &self.server_order {
+            shared_bases
+                .entry(normalize_name_for_mcp(server))
+                .or_default()
+                .push(server.clone());
+        }
+        // A server whose normalized prefix is unique advertises its bare name in
+        // every mode. Build that set first so the qualifier assignment below can
+        // avoid producing a qualified segment that a THIRD server already owns as
+        // its bare prefix (e.g. servers `my.srv`, `my_srv` and `my_srv_2`).
+        let unique_bases: BTreeSet<String> = shared_bases
+            .iter()
+            .filter(|(_, servers)| servers.len() == 1)
+            .map(|(base, _)| base.clone())
+            .collect();
+        // Unique qualifier per server. Group members are visited in install
+        // order; the first keeps the bare base, the rest take `_2`, `_3`, …
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        let mut qualifier_of: BTreeMap<String, String> = BTreeMap::new();
+        for servers in shared_bases.values() {
+            if servers.len() == 1 {
+                let server = &servers[0];
+                qualifier_of.insert(
+                    server.clone(),
+                    normalize_name_for_mcp(server),
+                );
+                continue;
+            }
+            for server in servers {
+                let base = normalize_name_for_mcp(server);
+                let mut segment = base.clone();
+                let mut counter = 2;
+                while used.contains(&segment) || unique_bases.contains(&segment) {
+                    segment = format!("{base}_{counter}");
+                    counter += 1;
+                }
+                used.insert(segment.clone());
+                qualifier_of.insert(server.clone(), segment);
+            }
+        }
+
+        // Public names claimed by more than one server, i.e. the cross-server
+        // collisions this mode exists for.
+        let mut name_servers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for server in &self.server_order {
             let Some(definitions) = self.server_tools.get(server) else {
                 continue;
             };
             for definition in definitions {
-                if let Some(existing) = self.tools.get(&definition.name) {
-                    let same_server = existing.server == definition.server;
-                    // Cross-server collisions happen when two server config keys
-                    // normalize onto the same prefix (e.g. `my.srv` and `my_srv`
-                    // both become `my_srv`). The loser is inaccessible, so warn
-                    // the user so they can rename one of the servers.
-                    // Same-server collisions are a normalization artifact of a
-                    // single server's own tool list; they stay silent.
-                    if !same_server {
-                        eprintln!(
-                            "Warning: MCP tool name collision: `{}` advertised by server \
-                             `{}` conflicts with the same public name from server `{}`. \
-                             The tool from `{}` will be inaccessible. \
-                             Rename one of the conflicting servers in your MCP configuration \
-                             to resolve this.",
-                            definition.name, definition.server, existing.server, definition.server,
-                        );
+                name_servers
+                    .entry(definition.name.clone())
+                    .or_default()
+                    .insert(server.clone());
+            }
+        }
+        let cross_contested: BTreeSet<String> = name_servers
+            .into_iter()
+            .filter(|(_, servers)| servers.len() > 1)
+            .map(|(name, _)| name)
+            .collect();
+
+        // One line per notice; joined into a single banner so the user reads the
+        // whole decision once rather than one warning per tool.
+        let mut notices: Vec<String> = Vec::new();
+        for server in &self.server_order {
+            let Some(definitions) = self.server_tools.get(server) else {
+                continue;
+            };
+            let base = normalize_name_for_mcp(server);
+            let group_size = shared_bases.get(&base).map_or(0, Vec::len);
+            let segment = qualifier_of
+                .get(server)
+                .cloned()
+                .unwrap_or_else(|| base.clone());
+            // A group member whose qualifier IS its bare base needs no rewrite;
+            // any other group member (the `_2`/`_3` ones) does.
+            let server_is_renamed = segment != base;
+            for definition in definitions {
+                // A same-server duplicate cannot be fixed by a per-SERVER
+                // segment, so it stays first-wins in every mode (legacy's
+                // `uniqBy`); only a cross-server contest is qualified.
+                let qualify = match self.tool_prefix {
+                    McpToolPrefix::Never => false,
+                    McpToolPrefix::Always => group_size > 1,
+                    McpToolPrefix::Auto => {
+                        server_is_renamed && cross_contested.contains(&definition.name)
                     }
+                };
+                let mut advertised = definition.clone();
+                if qualify {
+                    advertised.name = qualifier_tool_name(&segment, &definition.native_name);
+                }
+                if let Some(existing) = self.tools.get(&advertised.name) {
+                    let same_server = existing.server == advertised.server;
                     self.collisions.push(McpToolCollision {
-                        name: definition.name.clone(),
+                        name: advertised.name.clone(),
                         winning_server: existing.server.clone(),
                         winning_native_name: existing.native_name.clone(),
-                        losing_server: definition.server.clone(),
-                        losing_native_name: definition.native_name.clone(),
+                        losing_server: advertised.server.clone(),
+                        losing_native_name: advertised.native_name.clone(),
                         same_server,
+                        resolved_name: None,
                     });
+                    if !same_server {
+                        // Qualified names are unique across servers by
+                        // construction, so a surviving cross-server collision is
+                        // only reachable in `Never`. Keep the historical warning.
+                        notices.push(format!(
+                            "`{}` advertised by server `{}` conflicts with the same public \
+                             name from server `{}`; the tool from `{}` is inaccessible",
+                            advertised.name,
+                            advertised.server,
+                            existing.server,
+                            advertised.server,
+                        ));
+                    }
                     continue;
                 }
-                self.tools
-                    .insert(definition.name.clone(), definition.clone());
+                if advertised.name != definition.name {
+                    // A qualified tool was rescued from a contested name; record
+                    // the bare -> qualified rename so a `/mcp` surface (or test)
+                    // can show which name the model now sees.
+                    self.collisions.push(McpToolCollision {
+                        name: definition.name.clone(),
+                        winning_server: definition.server.clone(),
+                        winning_native_name: definition.native_name.clone(),
+                        losing_server: String::new(),
+                        losing_native_name: String::new(),
+                        same_server: false,
+                        resolved_name: Some(advertised.name.clone()),
+                    });
+                    notices.push(format!(
+                        "`{}` from server `{}` is advertised as `{}`",
+                        definition.name, definition.server, advertised.name,
+                    ));
+                }
+                self.tools.insert(advertised.name.clone(), advertised);
+            }
+        }
+
+        // "Warn once": print only when the notice text changes. Clearing the
+        // collision set (fewer servers, or a rename) resets the latch so a later
+        // re-collision is reported again.
+        if notices.is_empty() {
+            self.collision_warning = None;
+        } else {
+            let header = match self.tool_prefix {
+                McpToolPrefix::Never => {
+                    "Warning: MCP tool name collisions; the tools named below will be \
+                     inaccessible:"
+                }
+                McpToolPrefix::Auto => {
+                    "Warning: MCP tool name collisions; the colliding tools were given \
+                     server-qualified names so both stay addressable:"
+                }
+                McpToolPrefix::Always => {
+                    "Warning: MCP tool name collisions; server-qualified names were applied:"
+                }
+            };
+            let banner = format!(
+                "{header}\n  {}\nSet --mcp-tool-prefix auto|always|never to change this.",
+                notices.join("\n  ")
+            );
+            if self.collision_warning.as_deref() != Some(banner.as_str()) {
+                eprintln!("{banner}");
+                self.collision_warning = Some(banner);
             }
         }
     }
@@ -13226,6 +13477,28 @@ impl McpRegistry {
         for client in self.clients.values_mut() {
             client.set_progress_enabled(enabled);
         }
+    }
+
+    /// Choose how cross-server name collisions are resolved
+    /// (`--mcp-tool-prefix`). Rebuilds the advertised table immediately so a
+    /// caller can set it before `discover_with_chrome` registers anything as
+    /// well as change it mid-session.
+    ///
+    /// Every name this registry advertises is derived from the live
+    /// [`Self::server_tools`], so the rebuild is the whole effect — no name is
+    /// cached elsewhere that would go stale. With zero servers this is a no-op.
+    pub fn set_tool_prefix(&mut self, mode: McpToolPrefix) {
+        if self.tool_prefix == mode {
+            return;
+        }
+        self.tool_prefix = mode;
+        self.rebuild_tools();
+    }
+
+    /// The active collision-resolution mode ([`McpToolPrefix::Auto`] until set).
+    #[allow(dead_code)] // a `/mcp` surface can report it; no production reader yet
+    pub fn tool_prefix(&self) -> McpToolPrefix {
+        self.tool_prefix
     }
 
     /// Drain the `notifications/progress` events one server recorded for its
@@ -26822,6 +27095,244 @@ mod tests {
             Ok(Value::Null)
         }
     }
+
+    /// A server whose `server_name()` is the registry key, advertising an
+    /// arbitrary native-name list and recording which native name each
+    /// `tools/call` carried, so a qualified public name can be proven to route
+    /// back to the right server AND native tool.
+    ///
+    /// The key must equal `server_name()` because
+    /// [`McpRegistry::validate_tool_definitions`] rejects a definition whose
+    /// `server` disagrees with the key; the collision tests therefore build the
+    /// registry under keys that normalize onto each other (`my.srv` / `my_srv`)
+    /// rather than under a display-only name.
+    struct NamedToolsFixture {
+        name: String,
+        tools: Vec<&'static str>,
+        calls: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+    impl NamedToolsFixture {
+        fn new(name: &str, tools: &[&'static str]) -> (Self, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    name: name.to_owned(),
+                    tools: tools.to_vec(),
+                    calls: Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+    impl McpClient for NamedToolsFixture {
+        fn server_name(&self) -> &str {
+            &self.name
+        }
+        fn list_tools(&mut self) -> Result<Vec<Value>> {
+            Ok(self
+                .tools
+                .iter()
+                .map(|name| json!({"name": name, "inputSchema": {"type": "object"}}))
+                .collect())
+        }
+        fn call_tool(&mut self, name: &str, _arguments: Value) -> Result<Value> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((self.name.clone(), name.to_owned()));
+            Ok(json!({"content": [{"type": "text", "text": format!("{}:{}", self.name, name)}]}))
+        }
+    }
+
+    /// The plan's headline rule: two servers whose names normalize onto the same
+    /// prefix (`my.srv` and `my_srv` both become `my_srv`) and whose tools
+    /// collide get a unique server qualifier on the LATER server's colliding
+    /// tools under the default `auto` mode, so neither loses access to the
+    /// contested tool. The first server keeps the bare segment; the second gains
+    /// `_2`. Each server's NON-colliding tool keeps its byte-identical bare
+    /// legacy name, which is the backward-compatibility half of `auto`.
+    #[test]
+    fn auto_mode_qualifies_both_sides_of_a_cross_server_collision() {
+        let mut registry = McpRegistry::new();
+        let (dotted, dotted_calls) = NamedToolsFixture::new("my.srv", &["shared"]);
+        let (underscore, underscore_calls) =
+            NamedToolsFixture::new("my_srv", &["shared", "second_only"]);
+        registry.register("my.srv", Box::new(dotted)).unwrap();
+        registry.register("my_srv", Box::new(underscore)).unwrap();
+
+        let names: Vec<String> = registry
+            .definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                // `my.srv` is discovered first, so it keeps the bare `my_srv`
+                // segment and its colliding `shared` stays there. `my_srv` is
+                // qualified `_2`; only its contested `shared` is rewritten,
+                // while its uncontested `second_only` stays bare. (`_2` sorts
+                // before `__` because '2' < '_'.)
+                "mcp__my_srv_2__shared".to_owned(),
+                "mcp__my_srv__second_only".to_owned(),
+                "mcp__my_srv__shared".to_owned(),
+            ],
+            "both colliding `shared` tools must stay addressable: {names:?}"
+        );
+
+        // Dispatch resolves the qualified name back to the right server+native.
+        let qualified = registry
+            .call("c1", "mcp__my_srv_2__shared", json!({}))
+            .expect("the qualified name must route");
+        assert_eq!(qualified.server, "my_srv");
+        assert_eq!(qualified.content["content"][0]["text"], "my_srv:shared");
+        let bare = registry
+            .call("c2", "mcp__my_srv__shared", json!({}))
+            .expect("the first server's bare name must route");
+        assert_eq!(bare.server, "my.srv");
+        assert_eq!(bare.content["content"][0]["text"], "my.srv:shared");
+        assert_eq!(
+            *dotted_calls.lock().unwrap(),
+            vec![("my.srv".into(), "shared".into())]
+        );
+        assert_eq!(
+            *underscore_calls.lock().unwrap(),
+            vec![("my_srv".into(), "shared".into())]
+        );
+    }
+
+    /// The common case is byte-identical: a single server never gains a
+    /// qualifier, in any mode, because there is nothing to disambiguate.
+    #[test]
+    fn a_single_server_keeps_its_bare_name_in_every_mode() {
+        for mode in [
+            McpToolPrefix::Auto,
+            McpToolPrefix::Always,
+            McpToolPrefix::Never,
+        ] {
+            let mut registry = McpRegistry::new();
+            registry.set_tool_prefix(mode);
+            let (solo, _calls) = NamedToolsFixture::new("solo", &["echo"]);
+            registry.register("solo", Box::new(solo)).unwrap();
+            let names: Vec<String> = registry
+                .definitions()
+                .into_iter()
+                .map(|definition| definition.name)
+                .collect();
+            assert_eq!(names, vec!["mcp__solo__echo".to_owned()], "{mode:?}");
+            assert!(registry.tool_collisions().is_empty(), "{mode:?}");
+        }
+    }
+
+    /// Two servers with DISTINCT prefixes and the same native tool name never
+    /// collide, so `auto` leaves both byte-identical to legacy.
+    #[test]
+    fn distinct_prefixes_are_never_qualified() {
+        let mut registry = McpRegistry::new();
+        let (alpha, _) = NamedToolsFixture::new("alpha", &["echo"]);
+        let (beta, _) = NamedToolsFixture::new("beta", &["echo"]);
+        registry.register("alpha", Box::new(alpha)).unwrap();
+        registry.register("beta", Box::new(beta)).unwrap();
+        let names: Vec<String> = registry
+            .definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["mcp__alpha__echo".to_owned(), "mcp__beta__echo".to_owned()]
+        );
+    }
+
+    /// `always` qualifies EVERY tool of a shared-prefix server, even one whose
+    /// name does not collide, so both servers' prefixes are rewritten.
+    #[test]
+    fn always_mode_prefixes_every_tool_of_a_shared_server() {
+        let mut registry = McpRegistry::new();
+        registry.set_tool_prefix(McpToolPrefix::Always);
+        let (dotted, _) = NamedToolsFixture::new("my.srv", &["shared", "only_dotted"]);
+        let (underscore, _) = NamedToolsFixture::new("my_srv", &["shared", "only_underscore"]);
+        registry.register("my.srv", Box::new(dotted)).unwrap();
+        registry.register("my_srv", Box::new(underscore)).unwrap();
+        let names: Vec<String> = registry
+            .definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "mcp__my_srv_2__only_underscore".to_owned(),
+                "mcp__my_srv_2__shared".to_owned(),
+                "mcp__my_srv__only_dotted".to_owned(),
+                "mcp__my_srv__shared".to_owned(),
+            ],
+            "{names:?}"
+        );
+    }
+
+    /// `never` restores the historical first-wins drop: the first server keeps
+    /// the contested name, the second server's colliding tool is inaccessible,
+    /// and its NON-colliding tool survives.
+    #[test]
+    fn never_mode_keeps_the_historical_first_wins_drop() {
+        let mut registry = McpRegistry::new();
+        registry.set_tool_prefix(McpToolPrefix::Never);
+        let (dotted, _) = NamedToolsFixture::new("my.srv", &["shared"]);
+        let (underscore, _) = NamedToolsFixture::new("my_srv", &["shared", "second_only"]);
+        registry.register("my.srv", Box::new(dotted)).unwrap();
+        registry.register("my_srv", Box::new(underscore)).unwrap();
+        let names: Vec<String> = registry
+            .definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "mcp__my_srv__second_only".to_owned(),
+                "mcp__my_srv__shared".to_owned(),
+            ],
+            "{names:?}"
+        );
+        let collision = registry
+            .tool_collisions()
+            .iter()
+            .find(|collision| collision.name == "mcp__my_srv__shared")
+            .expect("the drop must be recorded");
+        assert_eq!(collision.winning_server, "my.srv");
+        assert_eq!(collision.losing_server, "my_srv");
+        assert_eq!(collision.resolved_name, None);
+    }
+
+    /// A qualifier must not collide with a third server's bare prefix, so the
+    /// `_2` suffix skips any segment another server already owns.
+    #[test]
+    fn a_qualifier_skips_a_segment_another_server_already_owns() {
+        let mut registry = McpRegistry::new();
+        let (dotted, _) = NamedToolsFixture::new("my.srv", &["shared"]);
+        let (underscore, _) = NamedToolsFixture::new("my_srv", &["shared"]);
+        let (suffix, _) = NamedToolsFixture::new("my_srv_2", &["other"]);
+        registry.register("my.srv", Box::new(dotted)).unwrap();
+        registry.register("my_srv", Box::new(underscore)).unwrap();
+        // `my_srv_2` is a real, distinct server whose bare prefix must be left
+        // alone; the qualifier for `my_srv` therefore has to skip to `_3`.
+        registry.register("my_srv_2", Box::new(suffix)).unwrap();
+        let names: Vec<String> = registry
+            .definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "mcp__my_srv_2__other".to_owned(),
+                "mcp__my_srv_3__shared".to_owned(),
+                "mcp__my_srv__shared".to_owned(),
+            ],
+            "the third server's bare `my_srv_2` must not be shadowed: {names:?}"
+        );
+    }
     #[test]
     fn duplicate_tools_within_one_server_keep_the_first_and_drop_the_rest() {
         // Legacy has NO collision error: `fetchToolsForClient` maps every tool
@@ -26839,13 +27350,16 @@ mod tests {
         // out entirely, so this is what the change buys.
         assert!(registry.has_server("dup"));
         assert_eq!(registry.definitions().len(), 1);
-        // ...and the drop is recorded rather than silent.
+        // Under the default `auto` mode a single server keeps its bare prefix,
+        // so a same-server duplicate is still first-wins and records the drop
+        // (`resolved_name: None`) rather than renaming the survivor.
         let collisions = registry.tool_collisions();
         assert_eq!(collisions.len(), 1, "{collisions:?}");
         assert_eq!(collisions[0].name, "mcp__dup__same");
         assert!(collisions[0].same_server);
         assert_eq!(collisions[0].winning_server, "dup");
         assert_eq!(collisions[0].losing_server, "dup");
+        assert_eq!(collisions[0].resolved_name, None);
     }
     #[test]
     fn cancelled_discovery_does_not_register_server() {

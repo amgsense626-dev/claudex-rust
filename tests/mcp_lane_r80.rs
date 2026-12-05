@@ -77,10 +77,21 @@ fn run_config(document: &Value) -> (tempfile::TempDir, ConfigRun) {
 }
 
 fn run_config_with(document: &Value, verb: &str) -> (tempfile::TempDir, ConfigRun) {
+    run_config_with_args(document, verb, &[])
+}
+
+/// [`run_config_with`] with extra GLOBAL flags after the mcp verb (e.g.
+/// `--mcp-tool-prefix never`), so a test can pin a non-default prefix mode.
+fn run_config_with_args(
+    document: &Value,
+    verb: &str,
+    flags: &[&str],
+) -> (tempfile::TempDir, ConfigRun) {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("mcp.json");
     std::fs::write(&path, document.to_string()).expect("write mcp.json");
     let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+        .args(flags)
         .args(["mcp", verb, path.to_str().expect("utf-8 path")])
         .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
         .output()
@@ -429,12 +440,21 @@ fn a_colliding_server_keeps_its_non_colliding_tools() {
     let dir = tempfile::tempdir().expect("temp dir");
     // The two server names normalize onto each other (`.` and `_`), so the
     // public prefixes are equal and `shared` collides; `second_only` does not.
-    let (_config_dir, run) = run_config(&json!({
-        "mcpServers": {
-            "my.srv": named_server(dir.path(), "first", &["shared"]),
-            "my_srv": named_server(dir.path(), "second", &["shared", "second_only"]),
-        }
-    }));
+    //
+    // Pinned to `never` because this test's claim is about the first-wins drop
+    // NOT taking the rest of a server's tools with it. Under the default `auto`
+    // nothing is dropped at all (see `auto_mode_keeps_both_colliding_tools_and_warns`),
+    // so the drop path only exists in `never` now.
+    let (_config_dir, run) = run_config_with_args(
+        &json!({
+            "mcpServers": {
+                "my.srv": named_server(dir.path(), "first", &["shared"]),
+                "my_srv": named_server(dir.path(), "second", &["shared", "second_only"]),
+            }
+        }),
+        "list",
+        &["--mcp-tool-prefix", "never"],
+    );
     assert!(run.success(), "{}", run.stderr);
     let advertised = run.advertised();
     assert_eq!(
@@ -783,19 +803,26 @@ fn stdio_servers_with_a_shared_native_name_all_survive() {
 }
 
 /// DISCRIMINATES the exact first-wins direction across two SERVERS whose names
-/// normalize identically: both tools are published under the SAME prefix, so
-/// they collide at the tool level, and the first server (name-ordered) keeps the
-/// name while the second keeps its own distinct tool.
+/// normalize identically under the `never` mode: both tools are published under
+/// the SAME prefix, so they collide at the tool level, and the first server
+/// (name-ordered) keeps the name while the second keeps its own distinct tool.
+///
+/// `never` is the historical behaviour, preserved exactly; the default `auto`
+/// mode (below) keeps both colliding tools instead.
 #[test]
 fn colliding_prefix_keeps_the_first_servers_tool_and_the_second_servers_others() {
     let dir = tempfile::tempdir().expect("temp dir");
     // `my.srv` sorts before `my_srv` (`.` is 0x2E, `_` is 0x5F), so it wins.
-    let (_config_dir, run) = run_config(&json!({
-        "mcpServers": {
-            "my.srv": named_server(dir.path(), "dotted", &["shared"]),
-            "my_srv": named_server(dir.path(), "plain", &["shared", "second_only"]),
-        }
-    }));
+    let (_config_dir, run) = run_config_with_args(
+        &json!({
+            "mcpServers": {
+                "my.srv": named_server(dir.path(), "dotted", &["shared"]),
+                "my_srv": named_server(dir.path(), "plain", &["shared", "second_only"]),
+            }
+        }),
+        "list",
+        &["--mcp-tool-prefix", "never"],
+    );
     assert!(run.success(), "{}", run.stderr);
     let advertised = run.advertised();
     assert_eq!(
@@ -806,5 +833,97 @@ fn colliding_prefix_keeps_the_first_servers_tool_and_the_second_servers_others()
         ],
         "the dot-server's `shared` won the contested name and the underscore-server \
          kept its own tool: {advertised:?}"
+    );
+}
+
+/// DISCRIMINATES the default `auto` mode of the plan's "MCP 名字冲突解决": the
+/// two colliding `shared` tools stay BOTH addressable (the first under the bare
+/// `my_srv` segment, the second qualified `my_srv_2`), the uncontested
+/// `second_only` keeps its byte-identical legacy name, and a warning naming the
+/// qualified names is printed once.
+#[test]
+fn auto_mode_keeps_both_colliding_tools_and_warns() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_config_dir, run) = run_config(&json!({
+        "mcpServers": {
+            "my.srv": named_server(dir.path(), "dotted", &["shared"]),
+            "my_srv": named_server(dir.path(), "plain", &["shared", "second_only"]),
+        }
+    }));
+    assert!(run.success(), "{}", run.stderr);
+    assert_eq!(
+        run.advertised(),
+        vec![
+            // `_2` sorts before `__` (the digit is 0x32, the underscore 0x5F).
+            "mcp__my_srv_2__shared".to_owned(),
+            "mcp__my_srv__second_only".to_owned(),
+            "mcp__my_srv__shared".to_owned(),
+        ],
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stderr
+            .contains("mcp__my_srv_2__shared")
+            && run.stderr.to_ascii_lowercase().contains("server-qualified"),
+        "the collision notice must name the qualified tool: {}",
+        run.stderr
+    );
+}
+
+/// CONTROL: a one-server config keeps its byte-identical bare name in every
+/// mode, which is the constraint that keeps the common case unchanged.
+#[test]
+fn a_single_server_is_byte_identical_in_every_prefix_mode() {
+    for mode in ["auto", "always", "never"] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (_config_dir, run) = run_config_with_args(
+            &json!({
+                "mcpServers": {"solo": named_server(dir.path(), "solo", &["fixture_echo"])}
+            }),
+            "list",
+            &["--mcp-tool-prefix", mode],
+        );
+        assert!(run.success(), "{mode}: {}", run.stderr);
+        assert_eq!(
+            run.advertised(),
+            vec!["mcp__solo__fixture_echo".to_owned()],
+            "{mode}: {}",
+            run.stdout
+        );
+        assert!(
+            !run.stderr.contains("tool name collision"),
+            "{mode} must warn about nothing: {}",
+            run.stderr
+        );
+    }
+}
+
+/// DISCRIMINATES `always`: every tool of a shared-prefix server is qualified,
+/// even the non-colliding ones, so both servers' bare prefixes disappear.
+#[test]
+fn always_mode_qualifies_every_tool_of_a_shared_server() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_config_dir, run) = run_config_with_args(
+        &json!({
+            "mcpServers": {
+                "my.srv": named_server(dir.path(), "dotted", &["shared", "only_dotted"]),
+                "my_srv": named_server(dir.path(), "plain", &["shared", "only_plain"]),
+            }
+        }),
+        "list",
+        &["--mcp-tool-prefix", "always"],
+    );
+    assert!(run.success(), "{}", run.stderr);
+    assert_eq!(
+        run.advertised(),
+        vec![
+            "mcp__my_srv_2__only_plain".to_owned(),
+            "mcp__my_srv_2__shared".to_owned(),
+            "mcp__my_srv__only_dotted".to_owned(),
+            "mcp__my_srv__shared".to_owned(),
+        ],
+        "{}",
+        run.stdout
     );
 }

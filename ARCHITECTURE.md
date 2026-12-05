@@ -435,13 +435,25 @@ declarations. Native plugin components are not activated.
   per-message aggregate cap is 200,000 characters. Oversized results are
   written to a session-private tool-result directory with sanitized path
   components.
-- MCP tool-name collisions resolve first-wins in discovery order, so an
-  ambiguous public name never silently routes to a later server. When two
-  different server config keys normalize onto the same prefix (e.g. `my.srv`
-  and `my_srv` both become `my_srv`), the losing tool is inaccessible and a
-  warning is printed to stderr at startup naming both servers. Same-server
-  collisions (a single server whose two native tool names normalize onto each
-  other) stay silent, matching legacy behavior.
+- MCP tool names always carry the legacy `mcp__{server}__{tool}` namespace, so
+  two servers with distinct names never collide even when their native tool
+  names match. When two different server config keys normalize onto the same
+  prefix (e.g. `my.srv` and `my_srv` both become `my_srv`) and their tools
+  collide, `--mcp-tool-prefix` (default `auto`) decides:
+  - `auto` — the first server (install order) keeps the bare `my_srv` name for
+    a colliding tool; each later server in the group gets a unique qualifier
+    (`my_srv_2`, `my_srv_3`, …), so both stay addressable. Non-colliding tools
+    keep their bare name. A single-server session never changes a name.
+  - `always` — qualify every tool of a shared-prefix server.
+  - `never` — historical first-wins: the loser is dropped (cross-server
+    collisions warn at startup).
+  The collision set is reported once at registration as a stderr banner naming
+  the qualified names. Dispatch keys the registry on the advertised name, so a
+  qualified `tool_use` resolves back to the right server and native tool. The
+  qualified names would otherwise duplicate the legacy `mcp__` prefix
+  (`mcp__my_srv_2__shared`, not `my_srv__shared`). Same-server collisions (one
+  server whose two native tool names normalize onto each other) stay first-wins
+  outside `always`, matching legacy behavior.
 
 ### Credential Storage and Windows ACLs
 
@@ -882,7 +894,7 @@ Process-global state (current directory, environment, background registry, hook 
 ### Open Questions
 
 - **Session Format Evolution**: Versioning strategy for schema changes
-- **MCP Tool Conflicts**: Cross-server collisions now warn at startup; same-server normalization collisions still silent
+- ~~**MCP Tool Conflicts**~~: resolved — `--mcp-tool-prefix auto|always|never` qualifies colliding tools (`auto` default) so neither is inaccessible; same-server normalization collisions remain first-wins outside `always`.
 - **Large Context Handling**: Incremental context windows, smart truncation
 - **Multi-Agent Coordination**: Session-to-session communication protocol
 

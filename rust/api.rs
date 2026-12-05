@@ -4705,12 +4705,20 @@ impl ApiClient {
         })
     }
 
-    fn known_output_limit(&self, model: &str) -> Option<u32> {
-        if self.base.host_str() == Some("api.openai.com")
-            && let Some(limit) = providers::official_openai_output_limit(model)
-        {
-            return Some(limit);
+    /// Published ceilings only describe the first-party endpoint: a gateway can
+    /// reuse an OpenAI model name for a different deployment
+    /// (`providers::official_openai_output_limit`).
+    fn official_output_limit(&self, model: &str) -> Option<u32> {
+        if self.base.host_str() == Some("api.openai.com") {
+            providers::official_openai_output_limit(model)
+        } else {
+            None
         }
+    }
+
+    /// A ceiling discovered from a gateway's own model listing, cached next to
+    /// the config so a later process can raise a retry without rediscovering it.
+    fn cached_output_limit(&self, model: &str) -> Option<u32> {
         let path = self.output_limit_cache_path(model);
         let metadata = std::fs::symlink_metadata(&path).ok()?;
         if !metadata.is_file()
@@ -4721,6 +4729,11 @@ impl ApiClient {
         }
         let limit: u32 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
         (limit > 0).then_some(limit)
+    }
+
+    fn known_output_limit(&self, model: &str) -> Option<u32> {
+        self.official_output_limit(model)
+            .or_else(|| self.cached_output_limit(model))
     }
 
     fn output_limit_cache_path(&self, model: &str) -> std::path::PathBuf {
@@ -4759,13 +4772,22 @@ impl ApiClient {
             self.kind,
             ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
         ) {
-            let limit = self.known_output_limit(model);
+            // `compat_default_output_limit` resolves through the Anthropic
+            // catalogue (`compact::model_output_token_limits`), so an OpenAI id
+            // like `gpt-5` lands on the Claude default instead of its own max.
+            // When the first-party endpoint publishes the model's real limit,
+            // request that limit: both the answer and reasoning draw from it,
+            // so the smaller Claude default would truncate a long response.
+            let official = self.official_output_limit(model);
+            let limit = official.or_else(|| self.cached_output_limit(model));
             let requested = self.configured_compat_output_limit().unwrap_or_else(|| {
-                if limit.is_some() {
-                    Self::compat_default_output_limit(model, effort)
-                } else {
-                    COMPAT_OUTPUT_DEFAULT
-                }
+                official.unwrap_or_else(|| {
+                    if limit.is_some() {
+                        Self::compat_default_output_limit(model, effort)
+                    } else {
+                        COMPAT_OUTPUT_DEFAULT
+                    }
+                })
             });
             return limit.map_or(requested, |upper| requested.min(upper));
         }
@@ -15989,6 +16011,71 @@ mod tests {
             official.set_model("gpt-4o-2024-05-13").unwrap();
             assert_eq!(official.output_token_limit(&RichOptions::default()), 4096);
         }
+    }
+
+    #[test]
+    fn openai_first_party_requests_the_models_published_output_limit() {
+        // The compat default resolves through the Anthropic catalogue, which
+        // reports 32_000 for an id it does not know. On api.openai.com the
+        // published OpenAI limit must win instead, and an explicit override
+        // must still clamp it (`configured_compat_output_limit`).
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_CODE_EXTRA_BODY", ""),
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let mut settings =
+            local_client(ApiFormat::OpenaiResponses, "https://api.openai.com/v1".into())
+                .settings_snapshot();
+        settings.config_dir = home.path().to_owned();
+        settings.max_tokens = None;
+
+        for (model, expected) in [("gpt-5", 128_000), ("o3", 100_000)] {
+            settings.model = model.into();
+            let client = ApiClient::new(settings.clone()).unwrap();
+            assert_eq!(
+                client.output_token_limit(&RichOptions::default()),
+                expected,
+                "{model}"
+            );
+            let body = client.body(&[Message::user("hi")], false).unwrap();
+            assert_eq!(body["max_output_tokens"], expected, "{model}");
+            assert_eq!(
+                client
+                    .rich_request_body(&[RichMessage::user("hi")], &RichOptions::default(), true)
+                    .unwrap()["max_output_tokens"],
+                expected,
+                "{model}"
+            );
+        }
+
+        // An explicit operator/gateway override keeps winning over the limit.
+        settings.model = "gpt-5".into();
+        settings.max_tokens = Some(8_000);
+        let overridden = ApiClient::new(settings.clone()).unwrap();
+        assert_eq!(
+            overridden.body(&[Message::user("hi")], false).unwrap()["max_output_tokens"],
+            8_000
+        );
+        assert_eq!(
+            overridden.output_token_limit(&RichOptions::default()),
+            8_000
+        );
+
+        // An id the published table does not know keeps the conservative compat
+        // default rather than the Anthropic catalogue's 32_000.
+        settings.model = "tenant/opaque-id".into();
+        settings.max_tokens = None;
+        let unknown = ApiClient::new(settings).unwrap();
+        assert_eq!(
+            unknown.output_token_limit(&RichOptions::default()),
+            COMPAT_OUTPUT_DEFAULT
+        );
+        assert_eq!(
+            unknown.body(&[Message::user("hi")], false).unwrap()["max_output_tokens"],
+            COMPAT_OUTPUT_DEFAULT
+        );
     }
 
     #[test]

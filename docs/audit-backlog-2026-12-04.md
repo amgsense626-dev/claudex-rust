@@ -50,10 +50,15 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` done
   truncation, so after rewind the budget treats fresh results as already replaced
   (FROZEN). Fix: drop replacement entries whose tool_use ids no longer exist.
 
-- [ ] **MCP startup aborts the whole session on a tool-name collision**
+- [~] **MCP startup aborts the whole session on a tool-name collision**
   `rust/mcp/legacy.rs:17344`, `rust/main.rs:14193`, `:14006` `bail!` where the IDE
   loop (`legacy.rs:17310`) and `McpRegistry::install` both drop the loser. A single
   colliding server currently kills all MCP loading. Fix: log + continue.
+  *Partially fixed*: the registry-level collision is now `log + continue` and the
+  default `--mcp-tool-prefix auto` qualifies colliding tools so nothing is
+  dropped, but the `bail!` sites in `main.rs`'s startup loops still abort on a
+  name that collides with a BUILT-IN tool (a different collision than the
+  cross-server one this item is about); that remains open.
 
 - [ ] **`perf_diagnostics` test target does not compile**
   `tests/perf_diagnostics.rs` mounts `rust/perf/mod.rs`; 9 unresolved-import errors

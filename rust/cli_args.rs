@@ -1639,6 +1639,32 @@ pub struct Options {
         help = "Only use MCP servers from --mcp-config, ignoring all other MCP configurations"
     )]
     pub strict_mcp_config: bool,
+    /// How to resolve MCP tool names when two servers expose the same public
+    /// name (`--mcp-tool-prefix always|auto|never`).
+    ///
+    /// This is a Rust-native extension (the legacy CLI has no such flag), so it
+    /// is `hide`-den from `--help`: the top-level help must stay byte-identical
+    /// to `tests/golden/differential/legacy_help.stdout.txt` (see the
+    /// `rust_help_matches_legacy` parity test). It still parses, and the
+    /// qualifying behaviour it controls is documented on
+    /// [`crate::mcp::McpToolPrefix`].
+    ///
+    /// * `auto` (default) — non-colliding tools keep their bare
+    ///   `mcp__{server}__{tool}` name; every tool in a cross-server collision
+    ///   gets its server's unique qualifier (`my_srv`, `my_srv_2`, …) so both
+    ///   stay addressable. A one-server session never changes a name.
+    /// * `always` — apply the unique qualifier to every tool of a server whose
+    ///   normalized prefix is shared with another server.
+    /// * `never` — historical first-wins: the loser is dropped (cross-server
+    ///   collisions warn).
+    #[arg(
+        long = "mcp-tool-prefix",
+        value_name = "MODE",
+        value_enum,
+        default_value = "auto",
+        hide = true
+    )]
+    pub mcp_tool_prefix: mcp::McpToolPrefix,
     #[arg(long, value_name = "DIR", action = clap::ArgAction::Append)]
     pub plugin_dir: Vec<PathBuf>,
     #[arg(long, value_name = "DIR", num_args = 1.., action = clap::ArgAction::Append)]
