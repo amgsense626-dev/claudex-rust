@@ -501,7 +501,8 @@ impl<'a> SettingsResolver<'a> {
             }
             Err(error) => return Err(error),
         }
-        let doge_providers = self.doge_providers(&source, &file)?;
+        let doge_providers =
+            self.doge_providers_tolerating(&source, &file, allow_missing_credentials)?;
         let using_doge = doge_providers
             .as_ref()
             .is_some_and(|list| !list.entries.is_empty());
@@ -1219,6 +1220,36 @@ impl<'a> SettingsResolver<'a> {
             .or_else(|| self.options.model.clone())
     }
 
+    /// [`Self::doge_providers`] with the startup tolerance applied.
+    ///
+    /// A corrupt legacy provider store (`~/.doge/.credentials.json`) is the
+    /// same recoverable-document class as a stale provider list:
+    /// `doge_config::read_all` makes a malformed secure sidecar a hard error
+    /// specifically so a *writer* never overwrites an unreadable credential
+    /// store with an empty one. Startup is only a reader, and it must not brick
+    /// the CLI before the TUI has a repair surface. Interactive mode therefore
+    /// degrades to "no legacy provider" — the file is left exactly as it was,
+    /// so nothing is lost — while headless, which has no `/provider` to repair
+    /// it, keeps the strict error.
+    fn doge_providers_tolerating(
+        &self,
+        source: &SettingsSource,
+        file: &SettingsFile,
+        tolerate: bool,
+    ) -> Result<Option<doge_config::Providers>> {
+        match self.doge_providers(source, file) {
+            Ok(providers) => Ok(providers),
+            Err(error) if tolerate => {
+                eprintln!(
+                    "claudex: ignoring unreadable legacy provider store ({error:#}); \
+                     repair or remove it, then retry"
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn doge_providers(
         &self,
         source: &SettingsSource,
@@ -1321,7 +1352,7 @@ impl<'a> SettingsResolver<'a> {
             None
         };
         if let Some(list) = self
-            .doge_providers(&source, &file)?
+            .doge_providers_tolerating(&source, &file, tolerate_stale)?
             .filter(|list| !list.entries.is_empty())
         {
             return Ok(ProviderCatalog {
@@ -1553,8 +1584,7 @@ impl Settings {
     ) -> Result<(Self, ProviderCatalog)> {
         let resolver = SettingsResolver::new(options);
         let mut active_id = None;
-        let settings =
-            resolver.resolve_selection(None, None, interactive, Some(&mut active_id))?;
+        let settings = resolver.resolve_selection(None, None, interactive, Some(&mut active_id))?;
         // `interactive` is the same tolerance `resolve_selection` used above:
         // the catalog is what `/provider` will open on, so a stale profile row
         // must render rather than abort the TUI. Headless keeps the strict
@@ -4879,6 +4909,11 @@ pub const SETTINGS_FIELD_KINDS: &[(&str, FieldKind)] = &[
         "effortLevel",
         FieldKind::Enum(&["low", "medium", "high", "max"]),
     ),
+    // `model_runtime::store_effort_level` persists an explicit "none" as this
+    // sidecar boolean (the enum above cannot spell it), so the strict field
+    // table must know the key or validation would reject a file the runtime
+    // itself wrote.
+    ("claudexEffortDisabled", FieldKind::Bool),
     ("advisorModel", FieldKind::String),
     ("fastMode", FieldKind::Bool),
     ("fastModePerSessionOptIn", FieldKind::Bool),
@@ -10001,13 +10036,71 @@ mod tests {
         let error = Settings::load_for_session(&options, false)
             .expect_err("headless must keep refusing duplicate provider ids")
             .to_string();
-        assert!(error.contains("provider ids must be nonempty and unique"), "{error}");
+        assert!(
+            error.contains("provider ids must be nonempty and unique"),
+            "{error}"
+        );
 
         let (settings, catalog) = Settings::load_for_session(&options, true)
             .expect("interactive must reach the TUI despite duplicate provider ids");
         assert!(settings.provider.is_none());
         // Both rows still render; `/provider` is the repair surface.
         assert_eq!(catalog.providers.len(), 2);
+    }
+
+    /// A corrupt legacy provider store is the same recoverable-document class
+    /// as a stale provider list: `doge_config::read_all` makes a malformed
+    /// secure sidecar a hard error so a WRITER cannot clobber an unreadable
+    /// credential store, but a startup READER must not brick the CLI before the
+    /// TUI exists. Interactive resolution therefore degrades to "no legacy
+    /// provider" (leaving the file untouched); headless keeps the strict error.
+    ///
+    /// Driven through `load_for_session`, the startup entry point, so the
+    /// catalog read (`provider_catalog_tolerant`) is covered too — that path
+    /// reads the store a second time and would otherwise re-introduce the
+    /// error after the settings read had tolerated it.
+    #[test]
+    fn corrupt_legacy_provider_store_falls_back_interactively_but_errors_headless() {
+        let _serial = process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let legacy = dir.path().join("legacy");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        // `doge_root` refuses to read the fork store when any base-URL env var is
+        // set; HomeGuard's list does not include those, so pin them off locally.
+        let _base_env = crate::test_support::EnvGuard::remove(&[
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_BASE_URL",
+            "GEMINI_BASE_URL",
+            "BEDROCK_BASE_URL",
+            "VERTEX_BASE_URL",
+            "CLAUDEX_BASE_URL",
+        ]);
+        let _guard = HomeGuard::pin(&home, &legacy);
+        // `CLAUDE_CONFIG_DIR` (pinned to `legacy` by `HomeGuard`) is the fork's
+        // credential root; a readable-but-invalid sidecar is corruption, not an
+        // absence.
+        let corrupt = legacy.join(".credentials.json");
+        fs::write(&corrupt, b"{not valid json").unwrap();
+        let options = Options::try_parse_from(["claudex"]).unwrap();
+
+        let error = Settings::load_for_session(&options, false)
+            .expect_err("headless must keep refusing a corrupt legacy credential store")
+            .to_string();
+        assert!(
+            error.contains("provider credentials"),
+            "headless error should name the credential store: {error}"
+        );
+        // The strict refusal must not repair or delete the user's file.
+        assert_eq!(fs::read(&corrupt).unwrap(), b"{not valid json".to_vec());
+
+        let (settings, catalog) = Settings::load_for_session(&options, true)
+            .expect("interactive must reach the TUI despite a corrupt legacy store");
+        assert!(settings.provider.is_none());
+        assert_eq!(catalog.backend, ProviderCatalogBackend::Native);
+        // Nothing was written: the corrupt bytes survive for a manual repair.
+        assert_eq!(fs::read(&corrupt).unwrap(), b"{not valid json".to_vec());
     }
 
     /// The two-root split: for a `--settings` file the settings DOCUMENT root
@@ -10032,12 +10125,9 @@ mod tests {
             r#"{"api_format":"anthropic","model":"fixture-model"}"#,
         )
         .unwrap();
-        let options = Options::try_parse_from([
-            "claudex",
-            "--settings",
-            settings_path.to_str().unwrap(),
-        ])
-        .unwrap();
+        let options =
+            Options::try_parse_from(["claudex", "--settings", settings_path.to_str().unwrap()])
+                .unwrap();
         let settings = Settings::load_for_interactive(&options).unwrap();
         // The document root follows `--settings` (read side unchanged).
         assert_eq!(settings.config_dir, elsewhere);

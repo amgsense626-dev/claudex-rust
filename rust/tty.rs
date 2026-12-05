@@ -19454,8 +19454,7 @@ struct BandFrame {
 fn first_changed_row(previous: &BandFrame, next: &BandFrame) -> usize {
     let common = previous.rows.len().min(next.rows.len());
     for index in 0..common {
-        let crossed_boundary =
-            (index < previous.answer_rows) != (index < next.answer_rows);
+        let crossed_boundary = (index < previous.answer_rows) != (index < next.answer_rows);
         if crossed_boundary || previous.rows[index] != next.rows[index] {
             return index;
         }
@@ -20207,8 +20206,11 @@ impl LiveBand {
         // Decide the incremental seam while `printed` is only borrowed; the
         // result is a pair of plain indices so the mutation below is free to
         // take `&mut self`. `None` means "not provably safe — full repaint".
-        let incremental = self.printed.as_ref().and_then(|(kind, printed_level, previous)| {
-            if *kind != self.kind
+        let incremental = self
+            .printed
+            .as_ref()
+            .and_then(|(kind, printed_level, previous)| {
+                if *kind != self.kind
                 || *printed_level != level
                 // A wrong count means the last paint and the screen disagree;
                 // only the erase path (`erase` walks back over `visible`) can
@@ -20224,15 +20226,15 @@ impl LiveBand {
                 // row, which is harmless on screen but breaks the byte parity
                 // every first-paint test pins; leave it to the plain path.
                 || previous.rows.is_empty()
-            {
-                return None;
-            }
-            // `first` may equal the row count when every shared row and the
-            // answer boundary matched and just the caret moved.
-            let first = first_changed_row(previous, &painted);
-            let current = previous.caret.map_or(self.visible, |(_, row)| row);
-            (first <= current).then_some((first, current))
-        });
+                {
+                    return None;
+                }
+                // `first` may equal the row count when every shared row and the
+                // answer boundary matched and just the caret moved.
+                let first = first_changed_row(previous, &painted);
+                let current = previous.caret.map_or(self.visible, |(_, row)| row);
+                (first <= current).then_some((first, current))
+            });
         if let Some((first, current)) = incremental {
             queue!(out, MoveToColumn(0))?;
             if current > first {
@@ -21007,9 +21009,7 @@ fn apply_pending_turn_usage(state: &mut InteractiveState) {
         return;
     };
     drop(slot);
-    state
-        .identity
-        .commit_turn_usage(&footer, Instant::now());
+    state.identity.commit_turn_usage(&footer, Instant::now());
 }
 
 /// Report one streamed-turn event to the TUI's live band.
@@ -22078,7 +22078,10 @@ fn run_tui(
     // opens (requirement: `claudex` must start without API config) and every
     // local command, `/login`, and `/model` keep working; this only tells the
     // user why a turn would not.
-    if matches!(state.identity.credential_status, CredentialStatus::NotConfigured) {
+    if matches!(
+        state.identity.credential_status,
+        CredentialStatus::NotConfigured
+    ) {
         state.status = Some(
             "No credential configured — run /login (or /model) to start a conversation".into(),
         );
@@ -31974,13 +31977,14 @@ mod interactive_tests {
         .unwrap();
 
         let mut emitted = Vec::new();
-        for character in "abcdefghijklmnopqrstuvwxyz0123456789".chars().cycle().take(100) {
+        for character in "abcdefghijklmnopqrstuvwxyz0123456789"
+            .chars()
+            .cycle()
+            .take(100)
+        {
             let mut bytes = Vec::new();
-            band.apply(
-                &mut bytes,
-                &TurnEvent::AssistantText(character.to_string()),
-            )
-            .unwrap();
+            band.apply(&mut bytes, &TurnEvent::AssistantText(character.to_string()))
+                .unwrap();
             emitted.extend_from_slice(&bytes);
         }
         let text = String::from_utf8(emitted).unwrap();
@@ -32010,7 +32014,11 @@ mod interactive_tests {
         twin.refresh_footer(now);
         let full = format!(
             "prior answer rows\nsecond prior row\n{}",
-            "abcdefghijklmnopqrstuvwxyz0123456789".chars().cycle().take(100).collect::<String>()
+            "abcdefghijklmnopqrstuvwxyz0123456789"
+                .chars()
+                .cycle()
+                .take(100)
+                .collect::<String>()
         );
         twin.apply(&mut Vec::new(), &TurnEvent::AssistantText(full))
             .unwrap();
@@ -32528,6 +32536,44 @@ mod interactive_tests {
             ui::viewport_height(&state, now),
             rendered.buffer.area.height
         );
+    }
+
+    #[test]
+    fn the_welcome_header_names_the_concrete_model_not_only_its_tier() {
+        let now = Instant::now();
+        let mut state = state();
+        state.chrome = true;
+        state.show_welcome = true;
+        state.resize(100, 30);
+        state.project = r"C:\work".to_owned();
+        apply_mode_reply(
+            &mut state,
+            InteractiveReply::ActionApplied {
+                mode: None,
+                client: ClientIdentity::fixture("claude-sonnet-4-6"),
+            },
+        )
+        .unwrap();
+        let rows = ui::plain_rows(&ui::render(&state, 100, now).buffer);
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("claude-sonnet-4-6 · Balance")),
+            "{rows:?}"
+        );
+        for width in [40u16, 60, 100, 120] {
+            state.resize(width, 30);
+            let rows = ui::plain_rows(&ui::render(&state, width, now).buffer);
+            assert!(
+                rows.iter()
+                    .all(|row| ratatui::text::Span::raw(row.as_str()).width()
+                        <= usize::from(width)),
+                "{width}: {rows:?}"
+            );
+            assert!(
+                rows.join("\n").contains("claude-sonnet-4-6"),
+                "{width}: {rows:?}"
+            );
+        }
     }
 
     #[test]
@@ -34402,11 +34448,11 @@ mod interactive_tests {
         *finished_usage_slot()
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
-        let mut state = InteractiveState::with_history(
-            HistoryStore::in_memory("fixture", None),
-            (80, 24),
-        );
-        state.identity.apply_client(ClientIdentity::fixture("model"));
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
+        state
+            .identity
+            .apply_client(ClientIdentity::fixture("model"));
         {
             let _armed = StreamBandGuard::arm(80, STREAM_BAND_ROWS);
             // Two observations two seconds apart: six output tokens over two

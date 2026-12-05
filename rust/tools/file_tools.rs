@@ -1325,13 +1325,13 @@ fn read_oversized_range(
     extension: &str,
     cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<String> {
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader, Read, Seek};
 
     let start_line = offset.unwrap_or(1);
     let line_offset = start_line.saturating_sub(1);
     let want = limit.unwrap_or(usize::MAX);
-    let file = fs::File::open(path)
-        .with_context(|| format!("could not read {}", path.display()))?;
+    let file =
+        fs::File::open(path).with_context(|| format!("could not read {}", path.display()))?;
     let mut reader = BufReader::new(file);
     // A UTF-16 file cannot be streamed line-by-line as UTF-8, so detect from the
     // head and fall back to the whole-file decoder for those (they are rare and
@@ -1340,14 +1340,19 @@ fn read_oversized_range(
     let read = reader.read(&mut head)?;
     let utf16 = matches!(&head[..read], [0xFF, 0xFE] | [0xFE, 0xFF]);
     if utf16 {
-        let bytes = fs::read(path)
-            .with_context(|| format!("could not read {}", path.display()))?;
+        let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
         let encoding = WorkspaceTextEncoding::detect(&bytes);
         let content = encoding
             .decode(&bytes)
             .with_context(|| format!("Read requires {} text", encoding.label()))?;
         return Ok(render_read_output(&content, offset, limit));
     }
+    // The two-byte probe above CONSUMED those bytes from the stream. Rewind so
+    // the first served line is whole: without this, line 1 was served starting
+    // at byte 3 (its first two characters lost) and only re-aligned on the
+    // following newline, so every later line looked correct. A file whose head
+    // happened to be a UTF-16 BOM took the arm above and never reached here.
+    reader.seek(std::io::SeekFrom::Start(0))?;
 
     let mut collected: Vec<String> = Vec::new();
     let mut budget = MAX_RANGED_READ_BYTES;
@@ -1379,7 +1384,14 @@ fn read_oversized_range(
         }
         // `read_line` keeps the terminator; the numbered form legacy emits does
         // not.
-        let text = line.trim_end_matches(['\n', '\r']).to_owned();
+        let mut text = line.trim_end_matches(['\n', '\r']).to_owned();
+        // A UTF-8 BOM is stripped by the whole-file reader (`read_file_in_range_from_str`)
+        // but survives a byte-level line stream. Strip it from the first line
+        // only when it actually starts the file, so a ranged read and a whole
+        // read of the same file number the first line identically.
+        if collected.is_empty() && line_offset == 0 {
+            text = text.trim_start_matches('\u{feff}').to_owned();
+        }
         collected.push(text);
     }
 
@@ -2213,11 +2225,7 @@ pub(crate) fn execute_capturing_blocks(
                     // "Read it first" instead of being authorized against a
                     // snapshot that omits 99% of the file.
                     if extension != "pdf" {
-                        workspace.record_instruction_attachment(
-                            path.clone(),
-                            output.clone(),
-                            true,
-                        );
+                        workspace.record_instruction_attachment(path.clone(), output.clone(), true);
                     }
                     return Ok(output);
                 }
@@ -2621,6 +2629,55 @@ mod tests {
         assert_eq!(lines[0], "3\t000002", "{output}");
         assert_eq!(lines[1], "4\t000003", "{output}");
         assert!(!output.contains("000001\n"), "the window starts at line 3");
+    }
+
+    #[test]
+    fn a_ranged_read_serves_the_first_line_whole_after_the_bom_probe() {
+        // The oversized reader peeks two bytes to detect UTF-16. That probe used
+        // to consume them from the stream, so the FIRST served line lost its
+        // first two characters while every later line re-aligned on a newline
+        // (which is why reading from `offset: 3` never exposed the bug).
+        let root = tempfile::tempdir().unwrap();
+        let mut body = String::new();
+        for line in 0..(FILE_LIMIT_BYTES as usize / 6 + 10) {
+            body.push_str(&format!("{line:06}\n"));
+        }
+        assert!(body.len() as u64 > FILE_LIMIT_BYTES);
+        fs::write(root.path().join("huge.log"), &body).unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        let output = execute(
+            &mut workspace,
+            "Read",
+            &json!({"file_path":"huge.log","offset":1,"limit":1}),
+        )
+        .expect("a ranged read of an oversized file must succeed");
+        assert_eq!(
+            output.lines().next(),
+            Some("1\t000000"),
+            "the first line must not lose its head: {output}"
+        );
+    }
+
+    #[test]
+    fn a_ranged_read_strips_the_utf8_bom_the_whole_file_reader_strips() {
+        // `read_file_in_range_from_str` drops a leading U+FEFF; the byte-level
+        // oversized path must agree or the same file's first line would be
+        // numbered differently depending on which reader served it.
+        let root = tempfile::tempdir().unwrap();
+        let mut body = String::from("\u{feff}first-line\n");
+        for line in 0..(FILE_LIMIT_BYTES as usize / 6 + 10) {
+            body.push_str(&format!("{line:06}\n"));
+        }
+        assert!(body.len() as u64 > FILE_LIMIT_BYTES);
+        fs::write(root.path().join("bom.log"), &body).unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        let output = execute(
+            &mut workspace,
+            "Read",
+            &json!({"file_path":"bom.log","offset":1,"limit":1}),
+        )
+        .expect("a ranged read of a BOM-prefixed oversized file must succeed");
+        assert_eq!(output.lines().next(), Some("1\tfirst-line"), "{output}");
     }
 
     #[test]

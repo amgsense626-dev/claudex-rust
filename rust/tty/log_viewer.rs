@@ -331,9 +331,13 @@ fn fit(lines: Vec<Line<'static>>, width: usize, height: usize) -> Vec<Line<'stat
         if line.width() <= width {
             out.push(line);
         } else {
-            out.push(Line::from(
-                line.to_string().chars().take(width).collect::<String>(),
-            ));
+            // Width-measured, not char-counted: a CJK/emoji row cut by
+            // `.chars().take(width)` occupied up to twice the pane and made
+            // the modal taller than the height `fit` promises the shell.
+            out.push(Line::from(super::truncate_to_width(
+                &line.to_string(),
+                width,
+            )));
         }
     }
     while out.len() < height {
@@ -433,6 +437,22 @@ mod tests {
         state.handle(LogPickerKey::Reload);
         assert!(state.take_reload());
         assert!(!state.take_reload());
+    }
+
+    #[test]
+    fn wide_glyph_rows_are_clipped_by_display_cells_not_characters() {
+        let entries = [entry("测试错误🚀测试错误🚀测试错误🚀")];
+        let state = LogPickerState::open(&entries, None);
+        for width in [1u16, 4, 8, 12, 20] {
+            let lines = state.render(width, 6, &Theme::default());
+            assert!(
+                lines.iter().all(|line| line.width() <= usize::from(width)),
+                "{width}: {lines:?}"
+            );
+            // `fit` promises the modal shell exactly `height` rows; a wide
+            // glyph counted by chars would have reflowed a row and broken it.
+            assert_eq!(lines.len(), 6);
+        }
     }
 
     #[test]

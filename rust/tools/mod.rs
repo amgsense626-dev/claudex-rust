@@ -4092,20 +4092,24 @@ impl LocalTools {
                 }
             }
             Ok(run) => {
-                // Legacy's `ShellError` carries the merged output in `stderr`
-                // and an empty `stdout`; this runner keeps the streams apart,
-                // so the tag carries the stderr half plus the exit code the
-                // legacy error object would have shown in its message.
-                let mut stderr = String::new();
-                if let Some(code) = run.exit_code {
-                    stderr.push_str(&format!("Exit code {code}\n"));
-                }
-                stderr.push_str(&run.stderr);
-                if stderr.trim().is_empty() {
-                    stderr = run.content;
-                }
+                // Legacy's `ShellError` carries the MERGED output — every byte
+                // the child wrote to either descriptor — in `stderr`, and leaves
+                // `stdout` empty. `run.content` is exactly that merged,
+                // exit-code-prefixed text (`bash_tool_result` /
+                // `powershell_tool_result`); reconstructing it from `run.stderr`
+                // alone silently dropped whatever a failing command printed to
+                // stdout (`echo why-it-failed; exit 1` produced only
+                // `Exit code 1`). Keep the documented shape; fall back to the
+                // exit code only if a mapper ever hands back empty text.
+                let stderr = if run.content.trim().is_empty() {
+                    run.exit_code
+                        .map(|code| format!("Exit code {code}"))
+                        .unwrap_or_default()
+                } else {
+                    run.content
+                };
                 BashModeResult {
-                    stdout: run.stdout,
+                    stdout: String::new(),
                     stderr,
                     is_error: true,
                 }
@@ -5434,6 +5438,28 @@ mod tests {
         assert!(failure.is_error);
         assert!(failure.stderr.contains("Exit code 7"), "{}", failure.stderr);
         assert!(failure.stdout.trim().is_empty(), "{}", failure.stdout);
+    }
+
+    #[test]
+    fn bang_bash_mode_failure_keeps_stdout_in_the_merged_stderr() {
+        // Legacy's `ShellError` carries the MERGED stream in `stderr` and an
+        // empty `stdout`. A failing command whose explanation is on stdout
+        // therefore has to survive in `stderr` — reconstructing it from the
+        // stderr descriptor alone dropped it entirely.
+        let (_root, mut tools) = tools();
+        let failure = tools.run_bash_mode("echo stdout-explains; exit 3", || false);
+        assert!(failure.is_error);
+        assert!(
+            failure.stdout.is_empty(),
+            "legacy ShellError leaves stdout empty: {:?}",
+            failure.stdout
+        );
+        assert!(
+            failure.stderr.contains("stdout-explains"),
+            "stdout text must reach the merged stderr: {:?}",
+            failure.stderr
+        );
+        assert!(failure.stderr.contains("Exit code 3"), "{}", failure.stderr);
     }
 
     #[test]

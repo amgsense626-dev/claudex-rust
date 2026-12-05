@@ -5529,6 +5529,12 @@ pub fn context_panel_for_session(session: &crate::session::Session, options: &Op
     let client = settings
         .filter(|settings| !settings.api_key.trim().is_empty())
         .and_then(|settings| crate::api::ApiClient::new(settings).ok());
+    // A standalone `context` invocation builds its own client, so the cached
+    // deployment window has to be registered here too; otherwise a gateway
+    // model reads the 200k fallback even though a 1M row is cached on disk.
+    if let Some(client) = client.as_ref() {
+        client.warm_deployment_limits(&model);
+    }
     let counter = |request: &crate::context_breakdown::ApiCountRequest| -> Option<i64> {
         client
             .as_ref()

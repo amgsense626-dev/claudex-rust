@@ -44,6 +44,33 @@ fn counts(report: &Value, wire: ProviderKind) -> (Option<u64>, Option<u64>) {
     (input, output)
 }
 
+/// Compact token capacity for the footer row: `1000000` -> `1M`,
+/// `128000` -> `128k`, `~200000` -> `~200k`. A short window stays exact; a
+/// non-numeric capacity passes through unchanged.
+fn compact_capacity(raw: &str) -> String {
+    let (prefix, digits) = raw.strip_prefix('~').map_or(("", raw), |rest| ("~", rest));
+    let Ok(count) = digits.parse::<u64>() else {
+        return raw.to_owned();
+    };
+    if count >= 1_000_000 {
+        return if count % 1_000_000 == 0 {
+            format!("{prefix}{}M", count / 1_000_000)
+        } else {
+            // One decimal, rounded: 1_500_000 -> `1.5M`, 1_999_999 -> `2.0M`.
+            let tenths = count.saturating_add(50_000) / 100_000;
+            format!("{prefix}{}.{}M", tenths / 10, tenths % 10)
+        };
+    }
+    if count >= 1_000 {
+        return if count % 1_000 == 0 {
+            format!("{prefix}{}k", count / 1_000)
+        } else {
+            format!("{prefix}{}k", count.saturating_add(500) / 1_000)
+        };
+    }
+    raw.to_owned()
+}
+
 impl RequestUsage {
     /// Restore the last measured context without counting it as new traffic.
     pub(super) fn restore(&self, report: Option<&Value>, wire: ProviderKind) {
@@ -239,13 +266,19 @@ mod tests {
         // `EnvGuard` already takes the process-wide test-env lock internally;
         // holding `process_env_guard()` as well would deadlock (the mutex is
         // not reentrant).
-        let enabled = crate::env_guard::EnvGuard::remove("CLAUDE_CODE_DISABLE_1M_CONTEXT");
+        let enabled = crate::env_guard::EnvGuard::set_multiple(&[
+            // Clear the host-injected default so an unknown id can still show
+            // the `~` conservative marker.
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "0"),
+        ]);
         for (model, wire, expected) in [
             ("gpt-4.1", ProviderKind::OpenAiChat, "1000000"),
             ("o3", ProviderKind::OpenAiChat, "1000000"),
             ("gpt-5", ProviderKind::OpenAiChat, "400000"),
             ("gpt-4o", ProviderKind::OpenAiChat, "128000"),
-            ("claude-opus-4-6", ProviderKind::Anthropic, "200000"),
+            ("claude-opus-4-6", ProviderKind::Anthropic, "1000000"),
+            ("claude-sonnet-4-6", ProviderKind::Anthropic, "1000000"),
             ("claude-opus-4-6[1m]", ProviderKind::Anthropic, "1000000"),
             ("totally-unknown", ProviderKind::Anthropic, "~200000"),
         ] {
@@ -266,9 +299,13 @@ mod tests {
 
     #[test]
     fn capacity_honours_max_context_tokens_without_ant_gate() {
-        let _max =
-            crate::env_guard::EnvGuard::set("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "1000000");
-        let _user = crate::env_guard::EnvGuard::remove("USER_TYPE");
+        // `EnvGuard`'s test-env mutex is not reentrant: two nested guards on one
+        // thread deadlock the whole test binary (and every other test that needs the
+        // env lock). Set both variables through one combined guard.
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "1000000"),
+            ("USER_TYPE", "not-ant"),
+        ]);
         assert_eq!(
             RequestFooter::new("totally-unknown", ProviderKind::Anthropic).capacity,
             "1000000"
@@ -294,7 +331,7 @@ mod tests {
             assert!(rows.len() <= budget && rows.iter().all(|row| row.width() <= width as usize));
             for expected in [
                 "Model 部署[128k]",
-                "Context 13/128000",
+                "Context 13/128k",
                 "Output avg 3.0 tok/s",
                 "Effort max requested",
             ] {
@@ -305,20 +342,84 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn capacity_compacts_millions_and_thousands_readably() {
+        for (raw, expected) in [
+            ("1000000", "1M"),
+            ("1500000", "1.5M"),
+            ("128000", "128k"),
+            ("200000", "200k"),
+            ("~200000", "~200k"),
+            ("999", "999"),
+            ("—", "—"),
+        ] {
+            assert_eq!(compact_capacity(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_million_token_window_and_the_context_field_survive_a_one_row_budget() {
+        let now = Instant::now();
+        let theme = Theme::from_name("dark");
+        // The catalog gives this deployment a 1M window; no env override is
+        // needed, so the test documents the catalog path the header now uses.
+        let footer = RequestFooter::new("claude-sonnet-4-6", ProviderKind::Anthropic);
+        assert_eq!(footer.capacity, "1000000");
+        footer.usage.begin_request(now);
+        footer.observe(&json!({"input_tokens":999_000,"output_tokens":1000}), now);
+        let observed = now + std::time::Duration::from_secs(2);
+        let effort = EffortReport::Requested("max".into());
+        // At 20 columns the raw `1000000/1000000` would overflow; the compact
+        // pair plus the effort field must all still be on the one row.
+        for width in [20u16, 24, 40] {
+            let rows = footer.rows(&effort, observed, width, 1, &theme);
+            assert_eq!(rows.len(), 1);
+            let text = rows[0].to_string();
+            assert!(
+                rows.iter().all(|row| row.width() <= usize::from(width)),
+                "{width}: {text:?}"
+            );
+            assert!(text.contains("/1M"), "{width}: {text:?}");
+            if width >= 40 {
+                assert!(text.contains("max"), "{width}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cjk_model_id_is_clipped_by_display_width_without_losing_the_context_field() {
+        let now = Instant::now();
+        let theme = Theme::from_name("dark");
+        let footer = RequestFooter::new("模型部署名称很长[128k]", ProviderKind::OpenAiResponses);
+        let observed = now;
+        let effort = EffortReport::Auto;
+        for width in [12u16, 16, 20, 32] {
+            let rows = footer.rows(&effort, observed, width, 1, &theme);
+            assert!(
+                rows.iter().all(|row| row.width() <= usize::from(width)),
+                "{width}: {rows:?}"
+            );
+            let text = rows[0].to_string();
+            assert!(
+                text.contains("…") || text.contains("/128k"),
+                "{width}: {text:?}"
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct RequestFooter {
     model: String,
     wire: ProviderKind,
-    capacity: String,
+    pub(super) capacity: String,
     pub(super) usage: RequestUsage,
 }
 
 impl RequestFooter {
     pub(super) fn new(model: &str, wire: ProviderKind) -> Self {
         let local = crate::compact::model_context_window(model).max(0) as u64;
-        let descriptor = crate::model_catalog::catalog().lookup_known(model, wire);
         // An explicit `[<n>k]`/`[<n>m]` suffix is the user's own number and wins
         // over the table. It is read from the marker itself, NOT from
         // `model_context_window`: that helper keeps legacy's
@@ -341,9 +442,24 @@ impl RequestFooter {
         let capacity = if has_override {
             local.to_string()
         } else if let Some(tokens) = crate::model_tiers::context_suffix_tokens(model) {
+            // The marker is the user's own number and stays authoritative even
+            // when `CLAUDE_CODE_DISABLE_1M_CONTEXT` suppresses the beta gate.
             tokens.to_string()
-        } else if let Some(descriptor) = descriptor {
-            descriptor.context_window.to_string()
+        } else if local > 0 {
+            // `model_context_window` already applied deployment discovery,
+            // router-qualified ids and the catalog. Re-reading the descriptor
+            // here made the footer disagree with the panel and auto-compact
+            // for gateway overrides and router-prefixed ids. The `~` marker
+            // survives for ids neither the table nor a deployment knows.
+            let known = crate::model_catalog::catalog()
+                .lookup_any_known(model)
+                .is_some()
+                || crate::deployment_limits::context_window_for(None, model).is_some();
+            if known {
+                local.to_string()
+            } else {
+                format!("~{local}")
+            }
         } else {
             format!("~{local}")
         };
@@ -393,10 +509,14 @@ impl RequestFooter {
         let used = used.map_or_else(|| "—".into(), |n| n.to_string());
         let rate = rate.map_or_else(|| "—".into(), |n| format!("{n:.1}"));
         let model: String = self.model.chars().filter(|c| !c.is_control()).collect();
+        // `1M`/`128k` keeps a million-token window readable in a narrow row;
+        // the raw `1000000/1000000` overflowed or elided the very number the
+        // field exists to show.
+        let capacity = compact_capacity(&self.capacity);
         let label = effort.label();
         let fields = [
             format!("Model {model}"),
-            format!("Context {used}/{}", self.capacity),
+            format!("Context {used}/{capacity}"),
             format!("Output avg {rate} tok/s"),
             format!("Effort {label}"),
         ];
@@ -414,7 +534,7 @@ impl RequestFooter {
         }
         if rows.len() > budget {
             let compact = effort.requested_level().unwrap_or(&label);
-            let values = format!("{used}/{} · {rate}/s · {compact}", self.capacity);
+            let values = format!("{used}/{capacity} · {rate}/s · {compact}");
             let available = room.saturating_sub(band_width(&values) + 3);
             if budget == 1 && available > 0 {
                 rows = vec![format!(
@@ -424,13 +544,13 @@ impl RequestFooter {
             } else if budget >= 2 {
                 rows = vec![
                     truncate_to_width(&format!("{model} · {compact}"), room),
-                    truncate_to_width(
-                        &format!("{used}/{} · {rate} tok/s avg", self.capacity),
-                        room,
-                    ),
+                    truncate_to_width(&format!("{used}/{capacity} · {rate} tok/s avg"), room),
                 ];
             } else {
-                rows = vec![truncate_to_width(&format!("{compact} · {model}"), room)];
+                // One row with no room beside the values: the model id must
+                // yield, never the context/effort fields. Truncating the
+                // values block still leaves the starting `used/capacity`.
+                rows = vec![truncate_to_width(&values, room)];
             }
         }
         rows.into_iter()

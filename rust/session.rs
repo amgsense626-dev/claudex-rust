@@ -9514,8 +9514,7 @@ mod tests {
             "the entry left with no surviving records is dropped"
         );
         assert_eq!(
-            replacement_entries[0].raw["replacements"][0]["toolUseId"],
-            "kept",
+            replacement_entries[0].raw["replacements"][0]["toolUseId"], "kept",
             "the wire key is camelCase `toolUseId`, not a snake_case spelling"
         );
     }
@@ -12507,7 +12506,10 @@ mod restore_state_tests {
             "thinking_mode",
             "thinking_budget_tokens",
         ] {
-            assert!(!metadata.contains_key(key), "{key} must be omitted when None");
+            assert!(
+                !metadata.contains_key(key),
+                "{key} must be omitted when None"
+            );
         }
     }
 

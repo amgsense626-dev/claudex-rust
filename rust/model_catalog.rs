@@ -203,12 +203,40 @@ impl ModelCatalog {
     /// scope and OpenAI ids only in the OpenAI scope. Querying the Anthropic
     /// scope alone made every OpenAI model read the conservative 200k default
     /// instead of its published window. Resolution order: an exact Anthropic
-    /// match, then an exact OpenAI match, then the Anthropic default (the
-    /// conservative baseline the pre-catalog code used).
+    /// match, then an exact OpenAI match, then the same two matches on the last
+    /// `/`-separated segment, then the Anthropic default (the conservative
+    /// baseline the pre-catalog code used).
+    ///
+    /// The segment fallback is for OpenAI-compatible routers and gateways that
+    /// qualify a known id with their own namespace (`anthropic/claude-opus-4-6`,
+    /// `openai/gpt-4.1`, `openrouter:anthropic/claude-sonnet-4-6`). Without it a
+    /// 1M Claude behind such a router read as the 200k unknown-model default
+    /// even though the catalogue knows the bare id. A genuinely opaque
+    /// deployment id (`scnet/SCNet-Max`) still misses both scopes.
     pub(crate) fn lookup_any(&self, model: &str) -> ModelDescriptor {
-        self.lookup_known(model, ProviderKind::Anthropic)
-            .or_else(|| self.lookup_known(model, ProviderKind::OpenAiChat))
+        self.lookup_any_known(model)
             .unwrap_or_else(|| self.default_descriptor(ProviderKind::Anthropic))
+    }
+
+    /// [`Self::lookup_any`] without the conservative default: `None` means the
+    /// table genuinely does not know the id. Callers that label a value as
+    /// approximate (the footer's `~200000`) need this distinction.
+    pub(crate) fn lookup_any_known(&self, model: &str) -> Option<ModelDescriptor> {
+        if let Some(descriptor) = self
+            .lookup_known(model, ProviderKind::Anthropic)
+            .or_else(|| self.lookup_known(model, ProviderKind::OpenAiChat))
+        {
+            return Some(descriptor);
+        }
+        if let Some((_, bare)) = model.rsplit_once('/')
+            && !bare.is_empty()
+            && let Some(descriptor) = self
+                .lookup_known(bare, ProviderKind::Anthropic)
+                .or_else(|| self.lookup_known(bare, ProviderKind::OpenAiChat))
+        {
+            return Some(descriptor);
+        }
+        None
     }
 
     /// Every built-in entry paired with each provider scope it belongs to.
@@ -1193,6 +1221,24 @@ mod tests {
         }
     }
 
+    /// Router/gateway-qualified spellings resolve to the bare id's window.
+    /// An opaque deployment id still falls to the conservative default.
+    #[test]
+    fn router_qualified_ids_resolve_to_the_bare_model_window() {
+        let catalog = ModelCatalog::builtin();
+        for (id, window) in [
+            ("anthropic/claude-opus-4-6", CONTEXT_1M),
+            ("openrouter:anthropic/claude-sonnet-4-6", CONTEXT_1M),
+            ("openai/gpt-4.1", CONTEXT_1M),
+            ("azure/openai/gpt-4o", CONTEXT_128K),
+            ("custom/claude-sonnet-4-5", CONTEXT_200K),
+            ("scnet/SCNet-Max", CONTEXT_200K),
+            ("org/my-model", CONTEXT_200K),
+        ] {
+            assert_eq!(catalog.lookup_any(id).context_window, window, "{id} window");
+        }
+    }
+
     #[test]
     fn unknown_default_is_conservative() {
         let descriptor = ModelCatalog::builtin().lookup("totally-unknown", ProviderKind::Anthropic);
@@ -1529,7 +1575,7 @@ mod tests {
                 opus.max_output_upper,
                 opus.thinking_budget_upper
             ),
-            (200_000, 64_000, 128_000, 128_000)
+            (1_000_000, 64_000, 128_000, 128_000)
         );
         let haiku = catalog
             .lookup_known("claude-haiku-4-5", ProviderKind::Vertex)

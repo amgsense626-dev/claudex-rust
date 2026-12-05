@@ -68,24 +68,50 @@ fn registry() -> &'static Mutex<Vec<Entry>> {
     REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Normalise an origin for keying: a base URL and the same URL spelled with a
+/// trailing slash are one deployment, and an origin is never meaningful with a
+/// trailing separator.
+fn normalize_origin(origin: &str) -> &str {
+    origin.trim_end_matches('/')
+}
+
+/// Merge a later observation over an earlier one, field by field.
+///
+/// `store` and `register` are both partial-update surfaces: the reasoning-limit
+/// retry writes `{ max_output: Some(..) }` alone, and a `/models` probe may
+/// publish a window without an output cap. A missing field means "this update
+/// did not observe it", never "forget it", so the earlier value is kept.
+fn merge_limits(earlier: DeploymentLimits, later: DeploymentLimits) -> DeploymentLimits {
+    DeploymentLimits {
+        context_window: later.context_window.or(earlier.context_window),
+        max_output: later.max_output.or(earlier.max_output),
+    }
+}
+
 /// Remember what a deployment published for one model.
 ///
 /// Later registrations of the same `(origin, model)` win, so a refresh after a
-/// gateway upgrade is visible immediately. Entries are also keyed for lookups
-/// that only have the model id (the compaction and footer paths), which is why
-/// the origin is stored rather than dropped.
+/// gateway upgrade is visible immediately. An updated entry also moves to the
+/// back of the registry: a lookup that only has the model id (the compaction and
+/// footer paths) takes the most recently observed entry, so switching gateways
+/// does not leave a stale window answering for the new one. Entries are keyed by
+/// the normalised origin and model, which is why the origin is stored rather
+/// than dropped.
 pub(crate) fn register(origin: &str, model: &str, limits: DeploymentLimits) {
     if model.is_empty() || limits.is_empty() {
         return;
     }
+    let origin = normalize_origin(origin);
     let mut entries = registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(existing) = entries
-        .iter_mut()
-        .find(|entry| entry.model == model && entry.origin == origin)
+    if let Some(position) = entries
+        .iter()
+        .position(|entry| entry.model == model && entry.origin == origin)
     {
-        existing.limits = limits;
+        let mut entry = entries.remove(position);
+        entry.limits = merge_limits(entry.limits, limits);
+        entries.push(entry);
         return;
     }
     entries.push(Entry {
@@ -95,33 +121,43 @@ pub(crate) fn register(origin: &str, model: &str, limits: DeploymentLimits) {
     });
 }
 
-/// The window a deployment published for `model`, preferring `origin` when the
+/// The registered limits for `model`, preferring an exact `origin` when the
 /// caller knows which deployment it is talking to.
-pub(crate) fn context_window_for(origin: Option<&str>, model: &str) -> Option<u64> {
+///
+/// The model-only arm (no origin) is what compaction and the footer use; it
+/// takes the most recently registered entry, matching [`register`]'s ordering,
+/// rather than an arbitrary earlier one that may belong to a gateway this
+/// process no longer talks to.
+fn registered_limits(origin: Option<&str>, model: &str) -> Option<DeploymentLimits> {
     let entries = registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let matches = |entry: &&Entry| entry.model == model;
+    if let Some(origin) = origin {
+        let origin = normalize_origin(origin);
+        if let Some(entry) = entries
+            .iter()
+            .rev()
+            .find(|entry| entry.model == model && entry.origin == origin)
+        {
+            return Some(entry.limits);
+        }
+    }
     entries
         .iter()
-        .filter(matches)
-        .find(|entry| Some(entry.origin.as_str()) == origin)
-        .or_else(|| entries.iter().filter(matches).next())
-        .and_then(|entry| entry.limits.context_window)
+        .rev()
+        .find(|entry| entry.model == model)
+        .map(|entry| entry.limits)
+}
+
+/// The window a deployment published for `model`, preferring `origin` when the
+/// caller knows which deployment it is talking to.
+pub(crate) fn context_window_for(origin: Option<&str>, model: &str) -> Option<u64> {
+    registered_limits(origin, model).and_then(|limits| limits.context_window)
 }
 
 /// The largest output the deployment published for `model`.
 pub(crate) fn max_output_for(origin: Option<&str>, model: &str) -> Option<u64> {
-    let entries = registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let matches = |entry: &&Entry| entry.model == model;
-    entries
-        .iter()
-        .filter(matches)
-        .find(|entry| Some(entry.origin.as_str()) == origin)
-        .or_else(|| entries.iter().filter(matches).next())
-        .and_then(|entry| entry.limits.max_output)
+    registered_limits(origin, model).and_then(|limits| limits.max_output)
 }
 
 /// Read one `/models` row.
@@ -132,16 +168,26 @@ pub(crate) fn max_output_for(origin: Option<&str>, model: &str) -> Option<u64> {
 /// is what left such models on the 200k default.
 pub(crate) fn parse_model_row(row: &Value) -> DeploymentLimits {
     let positive = |value: Option<&Value>| -> Option<u64> {
-        value
-            .and_then(Value::as_u64)
+        let value = value?;
+        if let Some(tokens) = value.as_u64() {
+            return (tokens > 0).then_some(tokens);
+        }
+        // Some gateways emit the number as a JSON float (`1000000.0`) or as a
+        // string (`"1000000"`, `"1e6"`). Reading only `as_u64`/decimal strings
+        // left a published 1M window looking unpublished, which sent the model
+        // back to the 200k default.
+        let as_positive = |number: f64| -> Option<u64> {
+            (number.is_finite() && number > 0.0 && number <= u64::MAX as f64)
+                .then_some(number as u64)
+        };
+        if let Some(tokens) = value.as_f64().and_then(as_positive) {
+            return Some(tokens);
+        }
+        let raw = value.as_str()?.trim();
+        raw.parse::<u64>()
+            .ok()
             .filter(|tokens| *tokens > 0)
-            .or_else(|| {
-                // Some gateways emit the number as a string.
-                value
-                    .and_then(Value::as_str)
-                    .and_then(|raw| raw.trim().parse::<u64>().ok())
-                    .filter(|tokens| *tokens > 0)
-            })
+            .or_else(|| raw.parse::<f64>().ok().and_then(as_positive))
     };
     let context_window = [
         "/context_window",
@@ -223,14 +269,16 @@ fn read_cache(config_dir: &Path, origin: &str, model: &str) -> Option<Cached> {
 /// The cached answer for `(origin, model)` when it is still fresh.
 ///
 /// Used both to prime the in-memory registry at startup and to skip a network
-/// probe inside [`crate::api::ApiClient`].
+/// probe inside [`crate::api::ApiClient`]. A cached *negative* is not an answer
+/// — it is the absence of one — so it returns `None`; callers that only need to
+/// know whether a probe is owed use [`has_fresh_entry`].
 pub(crate) fn load_cached(
     config_dir: &Path,
     origin: &str,
     model: &str,
 ) -> Option<DeploymentLimits> {
     let cached = read_cache(config_dir, origin, model)?;
-    if !cached.fresh {
+    if !cached.fresh || cached.limits.is_empty() {
         return None;
     }
     Some(cached.limits)
@@ -244,8 +292,13 @@ pub(crate) fn has_fresh_entry(config_dir: &Path, origin: &str, model: &str) -> b
     read_cache(config_dir, origin, model).is_some_and(|cached| cached.fresh)
 }
 
-/// Persist one answer. A row with no window is stored as a negative entry so the
-/// next process skips the probe (`published: false`).
+/// Persist one answer. A row that published nothing at all is stored as a
+/// negative entry so the next process skips the probe (`published: false`).
+///
+/// A non-empty update is merged over the still-fresh cached value: the
+/// reasoning-limit retry stores `max_output` alone, and rewriting the file with
+/// `context_window: null` used to erase the 1M window the startup probe had just
+/// discovered, so the next process read the model as the 200k default again.
 pub(crate) fn store(
     config_dir: &Path,
     origin: &str,
@@ -256,6 +309,18 @@ pub(crate) fn store(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // An empty update is an explicit "this deployment published nothing" (the
+    // probe-failure path). Anything else is a partial or full observation and
+    // keeps fields it did not mention.
+    let limits = if limits.is_empty() {
+        DeploymentLimits::default()
+    } else {
+        let earlier = read_cache(config_dir, origin, model)
+            .filter(|cached| cached.fresh)
+            .map(|cached| cached.limits)
+            .unwrap_or_default();
+        merge_limits(earlier, *limits)
+    };
     let payload = if limits.is_empty() {
         serde_json::json!({ "published": false })
     } else {
@@ -281,12 +346,7 @@ pub(crate) fn snapshot() -> BTreeMap<(String, String), DeploymentLimits> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
-        .map(|entry| {
-            (
-                (entry.origin.clone(), entry.model.clone()),
-                entry.limits,
-            )
-        })
+        .map(|entry| ((entry.origin.clone(), entry.model.clone()), entry.limits))
         .collect()
 }
 
@@ -300,7 +360,7 @@ mod tests {
             serde_json::json!({"context_window": 1_000_000, "max_output_tokens": 128_000}),
             serde_json::json!({"context_length": 1_000_000, "max_output_tokens": 128_000}),
             serde_json::json!({"max_input_tokens": 1_000_000, "max_completion_tokens": 64_000}),
-            serde_json::json!({"context_window_size": 1_000_000}),
+            serde_json::json!({"context_window_size": 1_000_000, "max_output_tokens": 64_000}),
             serde_json::json!({"top_provider": {"context_length": 1_000_000, "max_completion_tokens": 32_768}}),
             serde_json::json!({"context_window": "1000000", "max_tokens": "16000"}),
         ];
@@ -386,12 +446,163 @@ mod tests {
         assert_eq!(load_cached(&dir, origin, model), Some(limits));
         assert!(has_fresh_entry(&dir, origin, model));
 
-        store(&dir, origin, "lab/unknown-model", &DeploymentLimits::default()).unwrap();
+        store(
+            &dir,
+            origin,
+            "lab/unknown-model",
+            &DeploymentLimits::default(),
+        )
+        .unwrap();
         assert_eq!(load_cached(&dir, origin, "lab/unknown-model"), None);
         assert!(has_fresh_entry(&dir, origin, "lab/unknown-model"));
 
         // A different origin must not read the first entry.
-        assert_eq!(load_cached(&dir, "https://elsewhere.example/v1", model), None);
+        assert_eq!(
+            load_cached(&dir, "https://elsewhere.example/v1", model),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn float_and_exponent_windows_are_read() {
+        for row in [
+            serde_json::json!({"context_window": 1_000_000.0}),
+            serde_json::json!({"context_length": "1000000.0"}),
+            serde_json::json!({"max_input_tokens": "1e6"}),
+        ] {
+            assert_eq!(
+                parse_model_row(&row).context_window,
+                Some(1_000_000),
+                "window missed in {row}"
+            );
+        }
+    }
+
+    /// The reasoning-limit retry stores `max_output` alone; it must not erase a
+    /// window the startup probe already discovered.
+    #[test]
+    fn a_partial_store_preserves_the_window_it_does_not_mention() {
+        let dir = std::env::temp_dir().join(format!(
+            "claudex-deployment-merge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let origin = "https://gateway.example/v1";
+        let model = "lab/merge-model";
+        store(
+            &dir,
+            origin,
+            model,
+            &DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: Some(128_000),
+            },
+        )
+        .unwrap();
+        // The retry remembers a *smaller* output cap and says nothing about the
+        // window.
+        store(
+            &dir,
+            origin,
+            model,
+            &DeploymentLimits {
+                context_window: None,
+                max_output: Some(64_000),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load_cached(&dir, origin, model),
+            Some(DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: Some(64_000),
+            }),
+            "the partial update must keep the cached window"
+        );
+        // And the in-memory registry merges the same way.
+        register(
+            origin,
+            model,
+            DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: None,
+            },
+        );
+        register(
+            origin,
+            model,
+            DeploymentLimits {
+                context_window: None,
+                max_output: Some(32_000),
+            },
+        );
+        assert_eq!(context_window_for(None, model), Some(1_000_000));
+        assert_eq!(max_output_for(None, model), Some(32_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two gateways can serve the same model id. A model-only lookup (the
+    /// compaction/footer path) must answer with the one observed most recently,
+    /// not the first ever seen, or switching gateways leaves a stale 200k window
+    /// in place.
+    #[test]
+    fn the_latest_registration_wins_for_a_model_only_lookup() {
+        let model = "lab/latest-wins-model";
+        let small = "https://small.example/v1";
+        let large = "https://large.example/v1";
+        register(
+            small,
+            model,
+            DeploymentLimits {
+                context_window: Some(200_000),
+                max_output: None,
+            },
+        );
+        register(
+            large,
+            model,
+            DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: None,
+            },
+        );
+        assert_eq!(context_window_for(None, model), Some(1_000_000));
+        assert_eq!(context_window_for(Some(small), model), Some(200_000));
+        assert_eq!(context_window_for(Some(large), model), Some(1_000_000));
+        // Re-observing the small gateway makes it the current answer again.
+        register(
+            small,
+            model,
+            DeploymentLimits {
+                context_window: Some(200_000),
+                max_output: None,
+            },
+        );
+        assert_eq!(context_window_for(None, model), Some(200_000));
+    }
+
+    #[test]
+    fn origins_are_keyed_without_a_trailing_slash() {
+        let model = "lab/slash-origin-model";
+        register(
+            "https://gateway.example/v1/",
+            model,
+            DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: None,
+            },
+        );
+        assert_eq!(
+            context_window_for(Some("https://gateway.example/v1"), model),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            context_window_for(Some("https://gateway.example/v1/"), model),
+            Some(1_000_000)
+        );
     }
 }

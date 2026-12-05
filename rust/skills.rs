@@ -422,9 +422,16 @@ impl EffortLevel {
         }
     }
 
-    /// Parse a lowercase level name, mirroring `isEffortLevel`.
+    /// Parse a level name, mirroring `isEffortLevel`.
+    ///
+    /// The name is trimmed and lowercased first, exactly as `parseEffortValue`
+    /// (`src/utils/effort.ts:85`) does before `isEffortLevel`. Callers that
+    /// already normalized (frontmatter and JSON agent readers) are unaffected;
+    /// this also keeps the Agent tool's `effort:` input case-insensitive, which
+    /// previously rejected `"HIGH"` even though every other effort source
+    /// accepted it.
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
+        match name.trim().to_ascii_lowercase().as_str() {
             "none" => Some(Self::None),
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
@@ -6755,6 +6762,13 @@ pub(crate) mod tests {
             parse_effort_value("HIGH"),
             Some(SkillEffort::Level(EffortLevel::High))
         );
+        // `from_name` is the shared seam the Agent tool's `effort:` input reads
+        // without pre-lowercasing; legacy's `parseEffortValue` lowercases too.
+        assert_eq!(EffortLevel::from_name("HIGH"), Some(EffortLevel::High));
+        assert_eq!(EffortLevel::from_name(" Max "), Some(EffortLevel::Max));
+        assert_eq!(EffortLevel::from_name("none"), Some(EffortLevel::None));
+        assert_eq!(EffortLevel::from_name("turbo"), None);
+        assert_eq!(EffortLevel::from_name(""), None);
         assert_eq!(parse_effort_value(" 3 "), Some(SkillEffort::Numeric(3)));
         // parseInt semantics: the leading digits win.
         assert_eq!(parse_effort_value("12abc"), Some(SkillEffort::Numeric(12)));

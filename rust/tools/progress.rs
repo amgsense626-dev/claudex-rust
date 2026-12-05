@@ -54,6 +54,15 @@ pub const MAX_PROGRESS_LINES: usize = 100;
 /// ShellProgressMessage shows the last five lines
 /// (`ShellProgressMessage.tsx:51`).
 pub const RECENT_OUTPUT_LINES: usize = 5;
+/// Upper bound on the unterminated-line preview held by [`LiveShellOutput`].
+///
+/// A child that emits megabytes with no newline — `base64` of a binary on one
+/// line, `head -c …/dev/zero`, a `\r` progress bar — otherwise grows `partial`
+/// to the child's entire output. The captured result is already capped at
+/// `STREAM_LIMIT`, but `append` is fed every chunk regardless, so the live view
+/// needs its own bound. The most recent bytes are kept, which is what a
+/// progress tail displays anyway; `total_bytes` still counts every byte.
+pub const MAX_LIVE_PARTIAL_BYTES: usize = 64 * 1024;
 
 /// One `bash_progress`/`powershell_progress` payload
 /// (`BashTool.tsx:665-677`, `PowerShellTool.tsx:472-484`).
@@ -331,9 +340,22 @@ impl LiveShellOutput {
                 self.total_lines = self.total_lines.saturating_add(1);
                 self.push_line();
             } else {
-                self.partial.push(byte);
+                self.push_partial_byte(byte);
             }
         }
+    }
+
+    /// Add one byte to the current line, keeping the buffer bounded.
+    ///
+    /// When the cap is reached the oldest HALF is dropped in one `drain`, so
+    /// each byte is still amortized O(1): without the halving this would shift
+    /// the whole buffer on every subsequent byte of a long line.
+    fn push_partial_byte(&mut self, byte: u8) {
+        if self.partial.len() >= MAX_LIVE_PARTIAL_BYTES {
+            let drop = self.partial.len() - MAX_LIVE_PARTIAL_BYTES / 2;
+            self.partial.drain(..drop);
+        }
+        self.partial.push(byte);
     }
 
     fn push_line(&mut self) {
@@ -473,6 +495,27 @@ mod tests {
         assert_eq!(output.lines().last(), Some("line104"));
         assert_eq!(full.lines().next(), Some("line5"));
         assert_eq!(live.total_lines(), 105);
+    }
+
+    #[test]
+    fn an_unterminated_line_cannot_grow_the_live_buffer_without_bound() {
+        // `capture` keeps reading after the result cap and feeds every chunk to
+        // `append`, so a child that never emits a newline must not be able to
+        // grow the live preview to its full output size.
+        let mut live = LiveShellOutput::default();
+        let chunk = vec![b'x'; 8192];
+        let rounds = MAX_LIVE_PARTIAL_BYTES * 8 / chunk.len();
+        for _ in 0..rounds {
+            live.append(&chunk);
+        }
+        assert!(
+            live.partial.len() <= MAX_LIVE_PARTIAL_BYTES,
+            "live partial grew to {}",
+            live.partial.len()
+        );
+        assert_eq!(live.total_lines(), 0, "no newline was written");
+        assert_eq!(live.total_bytes(), (rounds * chunk.len()) as u64);
+        assert!(live.snapshot().1.len() <= MAX_LIVE_PARTIAL_BYTES);
     }
 
     #[test]

@@ -72,15 +72,21 @@ fn in_process_context() -> &'static Mutex<Option<TeammateContext>> {
 }
 
 fn snapshot<T: Clone>(slot: &Mutex<Option<T>>) -> Option<T> {
-    slot.lock().expect("identity lock poisoned").clone()
+    // A poisoned identity lock must not panic a reader: the stored value is
+    // still the last complete context, and every writer below replaces the
+    // whole Option under this same lock. Recover the guard instead.
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// `setDynamicTeamContext` (`teammate.ts:56-67`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_dynamic_team_context(context: Option<DynamicTeamContext>) {
-    if let Ok(mut guard) = dynamic_context().lock() {
-        *guard = context;
-    }
+    let mut guard = dynamic_context()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = context;
 }
 
 /// `clearDynamicTeamContext` (`teammate.ts:72-74`).
@@ -99,9 +105,10 @@ pub fn get_dynamic_team_context() -> Option<DynamicTeamContext> {
 /// clears it after.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_in_process_teammate_context(context: Option<TeammateContext>) {
-    if let Ok(mut guard) = in_process_context().lock() {
-        *guard = context;
-    }
+    let mut guard = in_process_context()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = context;
 }
 
 /// `getTeammateContext()` (`teammateContext.ts`).
@@ -303,7 +310,10 @@ impl ColorPool {
     /// an id wins; later calls return the stored colour, so a respawn of the
     /// same teammate keeps its pane title.
     pub fn assign(&self, teammate_id: &str) -> String {
-        let mut state = self.state.lock().expect("colour state poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = state.assignments.get(teammate_id) {
             return existing.clone();
         }
@@ -319,7 +329,7 @@ impl ColorPool {
     pub fn get(&self, teammate_id: &str) -> Option<String> {
         self.state
             .lock()
-            .expect("colour state poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .assignments
             .get(teammate_id)
             .cloned()
@@ -327,7 +337,10 @@ impl ColorPool {
 
     /// `clearTeammateColors` (`teammateLayoutManager.ts:48-51`).
     pub fn clear(&self) {
-        let mut state = self.state.lock().expect("colour state poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.assignments.clear();
         state.index = 0;
     }
@@ -1083,6 +1096,36 @@ mod tests {
             "blue",
             "`pool` already burned slot 0 on a"
         );
+    }
+
+    /// Panicking while a process-global identity/colour lock is held cannot be
+    /// allowed to poison every later read: readers recover the guard and keep the
+    /// last complete value.
+    #[test]
+    fn poisoned_identity_and_colour_locks_are_recovered() {
+        // `snapshot` is generic over its slot, so poison a private one instead
+        // of the process-global context and keep this test order-independent.
+        let slot: Mutex<Option<String>> = Mutex::new(Some("kept".to_owned()));
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = slot.lock().expect("first lock");
+            panic!("poison the lock while holding it");
+        }));
+        assert!(poisoned.is_err());
+        assert_eq!(snapshot(&slot).as_deref(), Some("kept"));
+
+        let pool = ColorPool::new();
+        assert_eq!(pool.assign("before"), "red");
+        let state = Arc::clone(&pool.state);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.lock().expect("first colour lock");
+            panic!("poison the colour state while holding it");
+        }));
+        assert!(poisoned.is_err());
+        // Both a reader and a writer must survive the poisoned guard.
+        assert_eq!(pool.get("before").as_deref(), Some("red"));
+        assert_eq!(pool.assign("after"), "blue");
+        pool.clear();
+        assert_eq!(pool.get("before"), None);
     }
 
     #[test]

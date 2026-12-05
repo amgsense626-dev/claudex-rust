@@ -41,21 +41,27 @@ impl ToolCallMetrics {
     }
 
     pub fn record_call(&mut self, success: bool, duration: Duration, error: Option<String>) {
-        self.call_count += 1;
+        self.call_count = self.call_count.saturating_add(1);
 
         if success {
-            self.success_count += 1;
+            self.success_count = self.success_count.saturating_add(1);
         } else {
-            self.failure_count += 1;
+            self.failure_count = self.failure_count.saturating_add(1);
             if let Some(err) = error {
-                if self.error_messages.len() == MAX_TOOL_ERROR_MESSAGES {
-                    self.error_messages.remove(0);
+                // `>=`, not `==`: a record restored from a corrupt/hand-built
+                // state can already be past the cap, and `==` would then push
+                // forever.
+                if self.error_messages.len() >= MAX_TOOL_ERROR_MESSAGES {
+                    // Trim back to the cap even if the record was restored
+                    // already over it, then append the new message below.
+                    let excess = self.error_messages.len() + 1 - MAX_TOOL_ERROR_MESSAGES;
+                    self.error_messages.drain(0..excess);
                 }
                 self.error_messages.push(err);
             }
         }
 
-        self.total_duration += duration;
+        self.total_duration = self.total_duration.saturating_add(duration);
         self.min_duration = Some(match self.min_duration {
             None => duration,
             Some(d) => d.min(duration),
@@ -199,18 +205,25 @@ impl AgentMetrics {
 
     /// Record a completed turn
     pub fn record_turn(&mut self, success: bool, tokens_in: u64, tokens_out: u64) {
-        self.snapshot.total_turns += 1;
+        self.snapshot.total_turns = self.snapshot.total_turns.saturating_add(1);
 
         if success {
-            self.snapshot.successful_turns += 1;
+            self.snapshot.successful_turns = self.snapshot.successful_turns.saturating_add(1);
         } else {
-            self.snapshot.failed_turns += 1;
+            self.snapshot.failed_turns = self.snapshot.failed_turns.saturating_add(1);
             self.snapshot.has_errors = true;
         }
 
-        self.snapshot.input_tokens += tokens_in;
-        self.snapshot.output_tokens += tokens_out;
-        self.snapshot.total_tokens = self.snapshot.input_tokens + self.snapshot.output_tokens;
+        // Token counts come from provider usage and are summed for the whole
+        // run; saturate instead of panicking on overflow (u64::MAX is reachable
+        // in a debug build only in theory, but a corrupt resume seed can supply
+        // a huge value).
+        self.snapshot.input_tokens = self.snapshot.input_tokens.saturating_add(tokens_in);
+        self.snapshot.output_tokens = self.snapshot.output_tokens.saturating_add(tokens_out);
+        self.snapshot.total_tokens = self
+            .snapshot
+            .input_tokens
+            .saturating_add(self.snapshot.output_tokens);
 
         // Update success rate
         self.snapshot.turn_success_rate = if self.snapshot.total_turns > 0 {
@@ -228,12 +241,13 @@ impl AgentMetrics {
         duration: Duration,
         error: Option<String>,
     ) {
-        self.snapshot.total_tool_calls += 1;
+        self.snapshot.total_tool_calls = self.snapshot.total_tool_calls.saturating_add(1);
 
         if success {
-            self.snapshot.successful_tool_calls += 1;
+            self.snapshot.successful_tool_calls =
+                self.snapshot.successful_tool_calls.saturating_add(1);
         } else {
-            self.snapshot.failed_tool_calls += 1;
+            self.snapshot.failed_tool_calls = self.snapshot.failed_tool_calls.saturating_add(1);
             self.snapshot.has_errors = true;
         }
 
@@ -263,7 +277,7 @@ impl AgentMetrics {
         message: String,
         context: BTreeMap<String, String>,
     ) {
-        self.snapshot.error_count += 1;
+        self.snapshot.error_count = self.snapshot.error_count.saturating_add(1);
         self.snapshot.has_errors = true;
 
         let record = ErrorRecord {
@@ -292,10 +306,11 @@ impl AgentMetrics {
     /// Record recovery attempt
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn record_recovery_attempt(&mut self, success: bool) {
-        self.snapshot.recovery_attempts += 1;
+        self.snapshot.recovery_attempts = self.snapshot.recovery_attempts.saturating_add(1);
 
         if success {
-            self.snapshot.successful_recoveries += 1;
+            self.snapshot.successful_recoveries =
+                self.snapshot.successful_recoveries.saturating_add(1);
         }
 
         // Update recovery rate
@@ -485,30 +500,41 @@ impl MetricsCollector {
         let mut agents_with_operations = 0usize;
 
         for metrics in self.agents.values() {
-            if let Ok(m) = metrics.lock() {
-                summary.total_agents += 1;
-                if m.snapshot.is_running {
-                    summary.active_agents += 1;
-                }
-                if m.snapshot.has_errors {
-                    summary.failed_agents += 1;
-                }
+            // A poisoned per-agent lock must not make that agent disappear from
+            // the system summary (the old `if let Ok` skipped it, so totals
+            // silently under-counted while the agent was still running).
+            let m = metrics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            summary.total_agents += 1;
+            if m.snapshot.is_running {
+                summary.active_agents += 1;
+            }
+            if m.snapshot.has_errors {
+                summary.failed_agents += 1;
+            }
 
-                summary.total_tool_calls += m.snapshot.total_tool_calls as u64;
-                summary.total_tokens += m.snapshot.total_tokens;
-                summary.total_errors += m.snapshot.error_count as u64;
+            summary.total_tool_calls = summary
+                .total_tool_calls
+                .saturating_add(m.snapshot.total_tool_calls as u64);
+            summary.total_tokens = summary.total_tokens.saturating_add(m.snapshot.total_tokens);
+            summary.total_errors = summary
+                .total_errors
+                .saturating_add(m.snapshot.error_count as u64);
 
-                // Calculate average success rate
-                if summary.total_agents > 0 {
-                    let total_success =
-                        m.snapshot.successful_turns + m.snapshot.successful_tool_calls;
-                    let total_ops = m.snapshot.total_turns + m.snapshot.total_tool_calls;
-                    if total_ops > 0 {
-                        agents_with_operations += 1;
-                        summary.cumulative_success_rate +=
-                            (total_success as f64 / total_ops as f64) * 100.0;
-                    }
-                }
+            // Calculate average success rate
+            let total_success = m
+                .snapshot
+                .successful_turns
+                .saturating_add(m.snapshot.successful_tool_calls);
+            let total_ops = m
+                .snapshot
+                .total_turns
+                .saturating_add(m.snapshot.total_tool_calls);
+            if total_ops > 0 {
+                agents_with_operations += 1;
+                summary.cumulative_success_rate +=
+                    (total_success as f64 / total_ops as f64) * 100.0;
             }
         }
 
@@ -581,6 +607,41 @@ mod tests {
         assert_eq!(metrics.success_count, 2);
         assert_eq!(metrics.failure_count, 1);
         assert!((metrics.success_rate() - 66.666).abs() < 1.0);
+    }
+
+    /// Provider usage is summed for the lifetime of the run. Saturating arithmetic
+    /// keeps a corrupt or pathological seed (a huge counter) from panicking a debug
+    /// build on `+=`, and the per-tool error ring must not grow past its cap even if
+    /// it was restored already over it.
+    #[test]
+    fn token_and_error_totals_saturate_instead_of_overflowing() {
+        let mut metrics = AgentMetrics::new(
+            "agent1".to_string(),
+            "general-purpose".to_string(),
+            "session1".to_string(),
+        );
+        metrics.record_turn(true, u64::MAX, u64::MAX);
+        metrics.record_turn(true, u64::MAX, u64::MAX);
+        assert_eq!(metrics.snapshot.input_tokens, u64::MAX);
+        assert_eq!(metrics.snapshot.output_tokens, u64::MAX);
+        assert_eq!(metrics.snapshot.total_tokens, u64::MAX);
+
+        let mut tool = ToolCallMetrics::new("bash".to_string());
+        tool.call_count = u32::MAX;
+        tool.record_call(true, Duration::from_secs(1), None);
+        assert_eq!(tool.call_count, u32::MAX, "counter saturates");
+
+        tool.error_messages = vec!["old".to_owned(); MAX_TOOL_ERROR_MESSAGES + 5];
+        tool.record_call(
+            false,
+            Duration::from_secs(1),
+            Some("new failure".to_owned()),
+        );
+        assert_eq!(tool.error_messages.len(), MAX_TOOL_ERROR_MESSAGES);
+        assert_eq!(
+            tool.error_messages.last().map(String::as_str),
+            Some("new failure")
+        );
     }
 
     #[test]
@@ -711,6 +772,29 @@ mod tests {
 
         let summary = collector.summary();
         assert_eq!(summary.total_agents, 2);
+    }
+
+    /// A panic while an agent's metrics lock was held must not erase that agent
+    /// from the system summary: the old `if let Ok` skipped it entirely.
+    #[test]
+    fn a_poisoned_agent_metrics_lock_still_counts_in_the_summary() {
+        let mut collector = MetricsCollector::new();
+        let metrics = collector
+            .start_agent(
+                "agent1".to_string(),
+                "type1".to_string(),
+                "sess1".to_string(),
+            )
+            .unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = metrics.lock().expect("first metrics lock");
+            panic!("poison the metrics while holding them");
+        }));
+        assert!(poisoned.is_err());
+
+        let summary = collector.summary();
+        assert_eq!(summary.total_agents, 1);
+        assert_eq!(summary.active_agents, 1);
     }
 
     #[test]

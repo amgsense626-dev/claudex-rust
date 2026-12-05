@@ -180,43 +180,11 @@ fn legacy_model_supports_tool_search(model: &str) -> bool {
 }
 
 fn context_window(model: &str) -> u64 {
-    // Explicit user declaration of the real window; honoured for every user,
-    // not only `USER_TYPE=ant` (see `compact::model_context_window`).
-    {
-        if let Some(tokens) = std::env::var("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
-            .ok()
-            .and_then(|value| {
-                value
-                    .trim_start()
-                    .trim_start_matches('+')
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u64>()
-                    .ok()
-            })
-            .filter(|tokens| *tokens > 0)
-        {
-            return tokens;
-        }
-    }
-    let disabled = std::env::var("CLAUDE_CODE_DISABLE_1M_CONTEXT")
-        .ok()
-        .is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
-    if !disabled {
-        if let Some(tokens) = crate::model_tiers::context_suffix_tokens(model) {
-            return tokens;
-        }
-    }
-    // Dynamic model-capability and experiment overrides remain unported; the
-    // catalog's window is the best static answer we have. Provider-agnostic,
-    // so an OpenAI id reads its own entry rather than the Anthropic default.
-    crate::model_catalog::catalog().lookup_any(model).context_window
+    // One resolver for the footer, the context panel and tool-search
+    // budgeting. The previous local copy mirrored the env override and the
+    // `[1m]` suffix but omitted deployment discovery, so a gateway that
+    // published 1M still budgeted tool search against 200k.
+    crate::compact::model_context_window(model).max(0) as u64
 }
 
 /// The effective `isDeferredTool` verdict: the caller's runtime set (MCP, LSP,
@@ -293,11 +261,16 @@ mod tests {
         ]);
         assert_eq!(context_window("claude-opus-4-6[1m]"), 1_000_000);
         assert_eq!(context_window("deployment[1500k]"), 1_500_000);
-        assert_eq!(context_window("claude-opus-4-6"), 200_000);
+        // The 2026 frontier ids publish a 1M window in the catalog, so a bare
+        // id reads 1M here exactly as it does in the footer and the panel.
+        assert_eq!(context_window("claude-opus-4-6"), 1_000_000);
+        assert_eq!(context_window("claude-opus-4-5"), 200_000);
         assert_eq!(context_window("totally-unknown"), 200_000);
         drop(enabled);
         let _disabled = crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
-        assert_eq!(context_window("claude-opus-4-6[1m]"), 200_000);
+        // The beta gate only removes the suffix path; the catalog's published
+        // window is still the model's real capacity.
+        assert_eq!(context_window("claude-opus-4-6[1m]"), 1_000_000);
     }
 
     #[test]

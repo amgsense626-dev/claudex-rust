@@ -118,18 +118,7 @@ impl ModelRuntime {
         let merged =
             config::load_settings_with_errors(&paths, &sources, &PolicySources::default(), None)
                 .settings;
-        let app_effort = match options.effort.as_deref() {
-            // Explicit auto requests the provider default; only an absent flag inherits settings.
-            Some(level) => parse_effort(level),
-            None => configured_effort(&paths, &sources, &merged).or_else(|| {
-                // `--thinking enabled` is the deprecated explicit opt-in and
-                // has meant high effort. It ranks BELOW a configured
-                // `effortLevel`: seeded into `options.effort` earlier it took
-                // the branch above and silently replaced the user's settings
-                // level (`max`/`low`) with `high` on every such session.
-                (options.thinking.as_deref() == Some("enabled")).then(|| json!("high"))
-            }),
-        };
+        let app_effort = app_effort_from_sources(options, &paths, &sources, &merged);
         // `getUserSpecifiedModelSetting()` (`model.ts:78-95`) applies the
         // allowlist to the OVERRIDE too — `:81-83` reads it into `specifiedModel`
         // and `:89-92` returns `undefined` for anything the org's
@@ -764,6 +753,9 @@ impl ModelRuntime {
     /// afterward.
     pub(crate) fn apply_session_effort(&mut self, options: &mut Options, level: Option<&str>) {
         options.effort = level.map(str::to_owned);
+        // `None` is the explicit "auto" preference: it masks every configured
+        // source for this session, exactly like `--effort auto`
+        // (`with_catalog`'s `Some("auto")` arm). It is NOT "inherit settings".
         self.app_effort = level.and_then(parse_effort);
     }
 
@@ -1906,7 +1898,10 @@ impl ModelDefaults {
                 (Some(tier), Some(self.default_for_tier(tier)))
             }
             Some(crate::model_tiers::ModelAliasTarget::Best) => {
-                return crate::model_tiers::with_context(&self.quality, suffix);
+                // Legacy `case 'best': return getBestModel()` (`model.ts:557-558`)
+                // drops the context suffix; only the tier/default aliases carry
+                // it through.
+                return self.quality.clone();
             }
             Some(crate::model_tiers::ModelAliasTarget::Plan) => {
                 (Some(ModelTier::Balance), Some(&self.balance))
@@ -2462,13 +2457,39 @@ fn store_effort_level(user: &mut serde_json::Map<String, Value>, level: Option<&
     true
 }
 
+/// Parse an effort value exactly like legacy's `parseEffortValue`
+/// (`src/utils/effort.ts:85`): a named level wins, otherwise JavaScript
+/// `parseInt(value, 10)` takes the leading decimal digits. The previous strict
+/// `str::parse::<i64>()` silently treated values the CLI and
+/// `CLAUDE_CODE_EFFORT_LEVEL` accept (`"12abc"`, `" 3 "`, `"0x10"`) as unset.
 fn parse_effort(value: &str) -> Option<Value> {
-    let value = value.trim();
-    let lower = value.to_ascii_lowercase();
-    if matches!(lower.as_str(), "none" | "low" | "medium" | "high" | "max") {
-        return Some(json!(lower));
+    crate::skills::parse_effort_value(value).map(|effort| match effort {
+        crate::skills::SkillEffort::Level(level) => json!(level.as_str()),
+        crate::skills::SkillEffort::Numeric(number) => json!(number),
+    })
+}
+
+/// Resolve the app-level effort preference at startup: an explicit CLI value
+/// wins, otherwise the configured `effortLevel`, otherwise the deprecated
+/// `--thinking enabled` implication. An absent `options.effort` inherits
+/// settings; an explicit `auto` parses to `None` and masks them.
+fn app_effort_from_sources(
+    options: &Options,
+    paths: &SettingsPaths,
+    sources: &[config::SettingSource],
+    merged: &Value,
+) -> Option<Value> {
+    match options.effort.as_deref() {
+        Some(level) => parse_effort(level),
+        None => configured_effort(paths, sources, merged).or_else(|| {
+            // `--thinking enabled` is the deprecated explicit opt-in and has
+            // meant high effort. It ranks BELOW a configured `effortLevel`:
+            // seeding it into `options.effort` earlier took the branch above
+            // and silently replaced the user's settings level (`max`/`low`)
+            // with `high` on every such session.
+            (options.thinking.as_deref() == Some("enabled")).then(|| json!("high"))
+        }),
     }
-    value.parse::<i64>().ok().map(|value| json!(value))
 }
 
 fn effort_text(value: &Value) -> Option<String> {
@@ -3081,12 +3102,9 @@ mod tests {
         assert_eq!(runtime.app_effort_level().as_deref(), Some("max"));
         // Without a configured level the implied high still applies.
         write_document(&paths.user_settings_file(), &json!({})).unwrap();
-        let runtime = ModelRuntime::with_paths(
-            &effort_options(&["--thinking", "enabled"]),
-            &initial,
-            paths,
-        )
-        .unwrap();
+        let runtime =
+            ModelRuntime::with_paths(&effort_options(&["--thinking", "enabled"]), &initial, paths)
+                .unwrap();
         assert_eq!(runtime.app_effort_level().as_deref(), Some("high"));
     }
 
@@ -3122,6 +3140,58 @@ mod tests {
         assert_eq!(read_document(&file).unwrap(), json!({}));
         let restarted = ModelRuntime::with_paths(&effort_options(&[]), &initial, paths).unwrap();
         assert_eq!(restarted.app_effort_level(), None);
+    }
+
+    /// `parseEffortValue` lowers names and falls back to `parseInt(value, 10)`,
+    /// so a numeric `CLAUDE_CODE_EFFORT_LEVEL` with trailing text (`"12abc"`)
+    /// still takes effect. The old strict `str::parse` treated it as unset.
+    #[test]
+    fn effort_env_and_values_follow_legacy_parse_int_prefix() {
+        assert_eq!(parse_effort("MAX"), Some(json!("max")));
+        assert_eq!(parse_effort("  None "), Some(json!("none")));
+        assert_eq!(parse_effort("12abc"), Some(json!(12)));
+        assert_eq!(parse_effort("  +3 "), Some(json!(3)));
+        assert_eq!(parse_effort("-7rest"), Some(json!(-7)));
+        assert_eq!(parse_effort("0x10"), Some(json!(0)));
+        assert_eq!(parse_effort("bogus"), None);
+
+        assert_eq!(
+            EffortEnv::parse("12abc"),
+            Some(EffortEnv::Level("12".into()))
+        );
+        assert_eq!(EffortEnv::parse("auto"), Some(EffortEnv::Auto));
+        assert_eq!(EffortEnv::parse("unset"), Some(EffortEnv::Auto));
+        assert_eq!(EffortEnv::parse("bogus"), None);
+    }
+
+    /// An explicit `auto` masks configured sources for the session; it is not
+    /// "fall through to settings". This is the same contract `with_catalog`
+    /// pins for `--effort auto`, and `/effort auto` routes through
+    /// `apply_session_effort(None)`.
+    #[test]
+    fn explicit_auto_masks_configured_effort_for_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let initial = settings(root.path(), "http://127.0.0.1:1", "shared");
+        let project = paths
+            .project_settings_file(config::SettingSource::Project)
+            .unwrap();
+        write_document(&project, &json!({"effortLevel": "high"})).unwrap();
+        let mut options = effort_options(&[]);
+        let mut runtime = ModelRuntime::with_paths(&options, &initial, paths.clone()).unwrap();
+        assert_eq!(runtime.app_effort_level().as_deref(), Some("high"));
+
+        assert!(runtime.set_effort_level(&mut options, None).unwrap());
+        assert!(options.effort.is_none());
+        assert_eq!(
+            runtime.app_effort_level(),
+            None,
+            "explicit auto must mask the project level for this session"
+        );
+
+        // A fresh start (no session preference) still inherits it.
+        let restarted = ModelRuntime::with_paths(&effort_options(&[]), &initial, paths).unwrap();
+        assert_eq!(restarted.app_effort_level().as_deref(), Some("high"));
     }
 
     #[test]
@@ -3853,8 +3923,9 @@ mod tests {
             (Some(" +0042 "), Some("42"), Some("42")),
             (Some("-7"), Some("-7"), Some("-7")),
             (Some("0"), Some("0"), Some("0")),
-            (Some("42tail"), None, Some("low")),
-            (Some("1.5"), None, Some("low")),
+            // `parseInt(str, 10)` consumes the leading digits and ignores the rest.
+            (Some("42tail"), Some("42"), Some("42")),
+            (Some("1.5"), Some("1"), Some("1")),
             (Some("9223372036854775808"), None, Some("low")),
         ] {
             let parsed = raw.and_then(EffortEnv::parse);
@@ -3980,7 +4051,7 @@ mod tests {
             &ModelEnvironment::default(),
         );
         assert_eq!(defaults.resolve("sonnet[1m]"), "claude-sonnet-4-6[1m]");
-        assert_eq!(defaults.resolve("best[1m]"), "claude-opus-4-6[1m]");
+        assert_eq!(defaults.resolve("best[1m]"), "claude-opus-4-6");
         assert_eq!(
             defaults.resolve("PrivateCaseSensitive"),
             "PrivateCaseSensitive"

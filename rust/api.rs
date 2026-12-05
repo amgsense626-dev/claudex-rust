@@ -4906,11 +4906,21 @@ impl ApiClient {
         }
         let origin = self.deployment_origin();
         let config_dir = self.settings.config_dir.clone();
-        if let Some(limits) = crate::deployment_limits::load_cached(&config_dir, &origin, model) {
+        let cached = crate::deployment_limits::load_cached(&config_dir, &origin, model);
+        if let Some(limits) = cached {
             crate::deployment_limits::register(&origin, model, limits);
-            return;
+            // An output-only entry (written by an output-limit retry before
+            // the first window discovery) must not suppress the window probe;
+            // otherwise the model reads 200k until the positive TTL expires.
+            if limits.context_window.is_some() || !self.is_self_hosted() {
+                return;
+            }
         }
-        if crate::deployment_limits::has_fresh_entry(&config_dir, &origin, model) {
+        // A fresh NEGATIVE entry is the deliberate "endpoint did not publish
+        // this model" cache. A fresh partial positive is not: probe it.
+        if cached.is_none()
+            && crate::deployment_limits::has_fresh_entry(&config_dir, &origin, model)
+        {
             return;
         }
         if !self.is_self_hosted() {
@@ -7915,11 +7925,9 @@ const ADVISOR_TOOL_NAME: &str = "advisor";
 /// Order inside each half is the model list's own order, which is what both
 /// legacy implementations preserve.
 fn split_bedrock_body_betas(betas: Vec<String>) -> (Vec<String>, Vec<String>) {
-    betas.into_iter().partition(|beta| {
-        BEDROCK_BODY_BETA_HEADERS
-            .iter()
-            .any(|known| known == beta)
-    })
+    betas
+        .into_iter()
+        .partition(|beta| BEDROCK_BODY_BETA_HEADERS.iter().any(|known| known == beta))
 }
 
 /// Write Bedrock's body-array betas into the serialized body, duplicate-free,
@@ -14152,14 +14160,14 @@ mod tests {
             "the body-array set is iv1, in model-list order"
         );
         assert!(
-            !header.iter().any(|b| BEDROCK_BODY_BETA_HEADERS.contains(&b.as_str())),
+            !header
+                .iter()
+                .any(|b| BEDROCK_BODY_BETA_HEADERS.contains(&b.as_str())),
             "no body-array beta remains in the header: {header:?}"
         );
         assert_eq!(
             header,
-            vec![
-                "claude-code-20250219".to_owned(),
-            ],
+            vec!["claude-code-20250219".to_owned(),],
             "the header keeps the rest of the computed list: {header:?}"
         );
     }
@@ -14172,7 +14180,8 @@ mod tests {
         // Legacy order `[...fR1(model), ...(effort?[effort]:[])]`: the model's
         // body betas come FIRST, existing entries (the effort beta) follow, and
         // an entry already present is not duplicated.
-        let mut body = json!({"anthropic_beta":["effort-2025-11-24","interleaved-thinking-2025-05-14"]});
+        let mut body =
+            json!({"anthropic_beta":["effort-2025-11-24","interleaved-thinking-2025-05-14"]});
         merge_bedrock_body_betas(
             &mut body,
             vec![
@@ -15998,9 +16007,8 @@ mod tests {
             ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
             ("MAX_THINKING_TOKENS", ""),
         ]);
-        let mut settings =
-            local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into())
-                .settings_snapshot();
+        let mut settings = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into())
+            .settings_snapshot();
         settings.model = "claude-opus-4-6".into();
         settings.max_tokens = Some(32_000);
         let client = ApiClient::new(settings).unwrap();
@@ -16159,9 +16167,11 @@ mod tests {
             ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
         ]);
         let home = tempfile::tempdir().unwrap();
-        let mut settings =
-            local_client(ApiFormat::OpenaiResponses, "https://api.openai.com/v1".into())
-                .settings_snapshot();
+        let mut settings = local_client(
+            ApiFormat::OpenaiResponses,
+            "https://api.openai.com/v1".into(),
+        )
+        .settings_snapshot();
         settings.config_dir = home.path().to_owned();
         settings.max_tokens = None;
 
@@ -19860,8 +19870,7 @@ mod tests {
                     .collect(),
             );
             let settings = local_client(ApiFormat::Anthropic, base_url).settings;
-            let mut client =
-                ApiClient::new_for_provider(settings, ProviderKind::Bedrock).unwrap();
+            let mut client = ApiClient::new_for_provider(settings, ProviderKind::Bedrock).unwrap();
             // Bedrock authorizes with a signer; install one so each attempt dials
             // the loopback server instead of failing before the transport.
             client.set_request_signer(Arc::new(StaticTokenSigner::new("bedrock-token").unwrap()));

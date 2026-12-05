@@ -52,7 +52,15 @@ pub struct ClientIdentity {
 #[derive(Clone, Debug)]
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Identity {
+    /// Capability-first label (`Balance`, `Sonnet 4.6`, …) used by the status
+    /// row and the slash menus.
     pub model: String,
+    /// The concrete deployment id or configured alias the session actually
+    /// sends (`claude-sonnet-4-6`, …). The welcome header shows this, because
+    /// the tier label alone made a successful model selection look ignored;
+    /// the footer's capacity lookup also needs the real id so it reads the
+    /// catalog's window instead of the unknown-model default.
+    model_id: Option<String>,
     footer: Option<super::request_footer::RequestFooter>,
     /// An interactive account login; an environment API key alone is not one.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -73,6 +81,7 @@ impl Default for Identity {
     fn default() -> Self {
         Self {
             model: "Balance".to_owned(),
+            model_id: None,
             footer: None,
             logged_in: false,
             can_authenticate: false,
@@ -211,10 +220,15 @@ impl Identity {
     }
 
     fn from_sources(config: StartupConfig, status: Option<&AuthStatus>) -> Self {
-        let model = env_model()
-            .or(config.model)
-            .unwrap_or_else(|| DEFAULT_MODEL_ID.to_owned());
-        let model = crate::model_tiers::render_capability_label(&model);
+        // Keep the concrete id beside its capability label: the header must
+        // name the deployment the user selected, while the status row keeps
+        // the shorter tier word. No configured model is the only case with no
+        // concrete id (the `Balance` placeholder is not a real deployment).
+        let model_id = env_model().or(config.model);
+        let model = model_id.as_deref().map_or_else(
+            || crate::model_tiers::render_capability_label(DEFAULT_MODEL_ID),
+            crate::model_tiers::render_capability_label,
+        );
         let (subscription, billing) = session_labels(
             status.and_then(|status| status.subscription_type.as_deref()),
             config.provider_name,
@@ -229,6 +243,7 @@ impl Identity {
             .and_then(|_| stored_account_identity());
         Self {
             model,
+            model_id,
             footer: None,
             logged_in: status.is_some_and(footer_logged_in),
             can_authenticate: status.is_some_and(|status| status.logged_in),
@@ -253,6 +268,7 @@ impl Identity {
         footer.set_model(&client.model, client.wire);
         footer.usage.restore(client.usage.as_ref(), client.wire);
         self.model = crate::model_tiers::render_capability_label(&client.model);
+        self.model_id = Some(client.model.clone());
         self.credential_status = client.credential;
         self.can_authenticate = client.credential.available();
         self.wire_provider = Some(client.wire);
@@ -270,7 +286,7 @@ impl Identity {
         self.footer.as_ref().map_or_else(
             || {
                 std::borrow::Cow::Owned(super::request_footer::RequestFooter::new(
-                    &self.model,
+                    self.concrete_model(),
                     self.wire_provider
                         .unwrap_or(crate::api::ProviderKind::Anthropic),
                 ))
@@ -291,7 +307,7 @@ impl Identity {
         from: &super::request_footer::RequestFooter,
         now: std::time::Instant,
     ) {
-        let model = self.model.clone();
+        let model = self.concrete_model().to_owned();
         let wire = self
             .wire_provider
             .unwrap_or(crate::api::ProviderKind::Anthropic);
@@ -303,6 +319,27 @@ impl Identity {
 
     fn effort_suffix(&self) -> String {
         effort_suffix(&self.effort)
+    }
+
+    /// The deployment id (or configured alias) the next request will send.
+    /// Falls back to the capability label before any client resolves a model.
+    pub fn concrete_model(&self) -> &str {
+        self.model_id.as_deref().unwrap_or(&self.model)
+    }
+
+    /// The welcome header's model cell: the concrete id first, so a model
+    /// selection visibly takes effect, with the effort suffix retained.
+    pub fn header_model_display(&self) -> String {
+        format!("{}{}", self.concrete_model(), self.effort_suffix())
+    }
+
+    /// The tier/capability word, only when it adds information the concrete id
+    /// does not already carry. The header renders it after a ` · ` separator,
+    /// where a narrow row drops it before it can crowd out the id.
+    pub fn tier_hint(&self) -> Option<&str> {
+        let id = self.model_id.as_deref()?;
+        (!self.model.is_empty() && !self.model.eq_ignore_ascii_case(id))
+            .then_some(self.model.as_str())
     }
 
     pub fn model_display(&self) -> String {
@@ -472,6 +509,36 @@ impl ClientIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_header_names_the_concrete_model_and_keeps_the_tier_as_a_hint() {
+        let mut identity = Identity::default();
+        identity.apply_client(ClientIdentity::fixture("claude-sonnet-4-6"));
+        // The status row still uses the capability word…
+        assert_eq!(identity.model, "Balance");
+        // …but the header names the deployment the user actually selected.
+        assert_eq!(identity.concrete_model(), "claude-sonnet-4-6");
+        assert_eq!(identity.header_model_display(), "claude-sonnet-4-6");
+        assert_eq!(identity.tier_hint(), Some("Balance"));
+
+        // A capability name that adds nothing to the id is not repeated.
+        identity.apply_client(ClientIdentity::fixture("balance"));
+        assert_eq!(identity.concrete_model(), "balance");
+        assert_eq!(identity.tier_hint(), None);
+    }
+
+    #[test]
+    fn lazy_footer_capacity_uses_the_concrete_model_id() {
+        // Before any client resolves, the tier label names the row but the
+        // capacity lookup must run on the deployment id: `Balance` is not a
+        // model and used to fall through to the 200k unknown default.
+        let identity = Identity {
+            model: "Balance".into(),
+            model_id: Some("claude-sonnet-4-6".into()),
+            ..Identity::default()
+        };
+        assert_eq!(identity.request_footer().capacity, "1000000");
+    }
 
     #[test]
     fn byo_and_unknown_tiers_make_no_billing_or_account_claim() {

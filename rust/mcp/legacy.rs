@@ -887,7 +887,10 @@ pub fn public_tool_name(server: &str, native_name: &str) -> String {
 /// re-normalizing would only hide a bug. `native_name` IS normalized, matching
 /// `buildMcpToolName`'s treatment of the tool half.
 pub fn qualifier_tool_name(server_segment: &str, native_name: &str) -> String {
-    format!("mcp__{server_segment}__{}", normalize_name_for_mcp(native_name))
+    format!(
+        "mcp__{server_segment}__{}",
+        normalize_name_for_mcp(native_name)
+    )
 }
 
 /// Build the name the legacy TypeScript CLI would produce, matching
@@ -12899,10 +12902,7 @@ impl McpRegistry {
         for servers in shared_bases.values() {
             if servers.len() == 1 {
                 let server = &servers[0];
-                qualifier_of.insert(
-                    server.clone(),
-                    normalize_name_for_mcp(server),
-                );
+                qualifier_of.insert(server.clone(), normalize_name_for_mcp(server));
                 continue;
             }
             for server in servers {
@@ -12987,10 +12987,7 @@ impl McpRegistry {
                         notices.push(format!(
                             "`{}` advertised by server `{}` conflicts with the same public \
                              name from server `{}`; the tool from `{}` is inaccessible",
-                            advertised.name,
-                            advertised.server,
-                            existing.server,
-                            advertised.server,
+                            advertised.name, advertised.server, existing.server, advertised.server,
                         ));
                     }
                     continue;
@@ -27111,7 +27108,10 @@ mod tests {
         calls: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     }
     impl NamedToolsFixture {
-        fn new(name: &str, tools: &[&'static str]) -> (Self, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        fn new(
+            name: &str,
+            tools: &[&'static str],
+        ) -> (Self, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
             let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
             (
                 Self {

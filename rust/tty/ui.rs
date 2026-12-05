@@ -2722,8 +2722,19 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
     let data = super::logo_full::FullLogoData {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         cwd: state.project.clone(),
-        model: state.identity.model_display(),
-        billing: state.identity.billing.clone(),
+        // The header names the deployment the user selected. The tier word
+        // fills the secondary ` · ` slot only while it is free: a provider or
+        // subscription label takes precedence, which keeps the two-column
+        // welcome layout from flipping to stacked when a tier is added.
+        model: state.identity.header_model_display(),
+        billing: if state.identity.billing.is_empty() {
+            state
+                .identity
+                .tier_hint()
+                .map_or_else(String::new, str::to_owned)
+        } else {
+            state.identity.billing.clone()
+        },
         agent: state.identity.agent.clone(),
         git_branch: state.git_branch.clone(),
         git_modified_count: state.git_modified_count,

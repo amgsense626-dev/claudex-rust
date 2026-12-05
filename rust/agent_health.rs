@@ -216,7 +216,7 @@ impl HealthCheck for ResourceHealthCheck {
             let msg = limit_check
                 .warnings
                 .iter()
-                .map(|v| v.message())
+                .map(|v| v.warning_message())
                 .collect::<Vec<_>>()
                 .join("; ");
             return HealthCheckResult::warning(self.name(), &msg);
@@ -423,6 +423,13 @@ impl HealthCheck for MemoryHealthCheck {
 
     fn check(&mut self, context: &mut AgentExecutionContext) -> HealthCheckResult {
         if let Some(limit) = context.limits.max_memory_mb {
+            // A zero limit cannot be evaluated: the division below would be
+            // NaN (0/0) or infinite and every comparison would silently fall
+            // through to the "ok" arm. Report the misconfiguration instead of
+            // rendering "Memory usage: NaN%".
+            if limit == 0 {
+                return HealthCheckResult::critical(self.name(), "Configured memory limit is zero");
+            }
             let used = context.usage.peak_memory_mb;
             let usage_pct = (used as f64 / limit as f64) * 100.0;
 
@@ -638,6 +645,37 @@ mod tests {
         let result = check.check(&mut context);
         assert!(!result.passed);
         assert_eq!(result.severity, Severity::Critical);
+    }
+
+    /// Above 80% `check_limits` emits a warning; the health message must say
+    /// "approaching", not "exceeded", or a healthy run reads as a hard stop.
+    #[test]
+    fn resource_warning_text_does_not_claim_the_limit_was_exceeded() {
+        let mut context = test_context();
+        context.limits.max_turns = Some(10);
+        context.limits.max_memory_mb = None;
+        context.usage.turns = 9;
+        let result = ResourceHealthCheck.check(&mut context);
+        assert!(!result.passed);
+        assert_eq!(result.severity, Severity::Warning);
+        assert!(result.message.contains("Approaching"), "{}", result.message);
+        assert!(!result.message.contains("exceeded"), "{}", result.message);
+    }
+
+    /// `max_memory_mb = 0` can be produced by a hand-built limit even though
+    /// `validate` warns about zero durations; the percentage maths below it
+    /// would be NaN. It must be a clear critical state, not a silent "ok".
+    #[test]
+    fn zero_memory_limit_is_reported_instead_of_dividing_by_zero() {
+        let mut context = test_context();
+        context.limits.max_memory_mb = Some(0);
+        context.usage.peak_memory_mb = 12;
+        let mut check = MemoryHealthCheck::default();
+        let result = check.check(&mut context);
+        assert!(!result.passed);
+        assert_eq!(result.severity, Severity::Critical);
+        assert!(!result.message.contains("NaN"), "{}", result.message);
+        assert!(result.message.contains("zero"), "{}", result.message);
     }
 
     #[test]

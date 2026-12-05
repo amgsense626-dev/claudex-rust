@@ -1936,30 +1936,53 @@ pub fn is_auto_compact_enabled_for_process() -> bool {
 /// as 200k no matter what the user configured. The `[<n>]`/`[<n>k]`/`[<n>m]`
 /// suffix remains the per-model spelling of the same declaration.
 pub fn model_context_window(model: &str) -> i64 {
-    if let Some(raw) = std::env::var("CLAUDE_CODE_MAX_CONTEXT_TOKENS").ok() {
-        if let Some(parsed) = js_parse_int_radix10(&raw).filter(|v| *v > 0) {
-            return parsed;
-        }
-    }
+    // The declaration raises the window; it cannot hide a model's published
+    // one. Hosts and stale global profiles commonly export the conservative
+    // `200000` default, and treating that as authoritative is exactly the
+    // "the model is 1M but the app reads 200k" defect: every catalog and
+    // deployment fact was discarded before it was even consulted. A user who
+    // really wants to cap the working window has
+    // `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, which clamps the compaction budget
+    // without rewriting the model's capacity.
+    let declared = std::env::var("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+        .ok()
+        .and_then(|raw| js_parse_int_radix10(&raw))
+        .filter(|value| *value > 0);
     let disable_1m = std::env::var("CLAUDE_CODE_DISABLE_1M_CONTEXT").ok();
-    if !is_env_truthy(disable_1m.as_deref()) {
-        if let Some(tokens) = crate::model_tiers::context_suffix_tokens(model) {
-            return i64::try_from(tokens).unwrap_or(i64::MAX);
-        }
-    }
     // A deployment that published its own window outranks the catalogue: the
     // catalogue describes a FAMILY (`gpt-4.1`, `claude-opus-4-6`), while a
     // gateway id like `scnet/SCNet-Max` is an opaque deployment whose real
-    // window only its `/models` row knows. Without this, a 1M deployment read as
-    // the 200k unknown-model default — the footer said `Context 0/200000` and
-    // auto-compact fired at 167k with three quarters of the window unused.
-    if let Some(tokens) = crate::deployment_limits::context_window_for(None, model) {
-        return i64::try_from(tokens).unwrap_or(i64::MAX);
+    // window only its `/models` row knows. The suffix is the user's own
+    // per-model spelling and comes first.
+    let published = if is_env_truthy(disable_1m.as_deref()) {
+        None
+    } else {
+        crate::model_tiers::context_suffix_tokens(model)
+            .and_then(|tokens| i64::try_from(tokens).ok())
     }
-    // Provider-agnostic: the caller only has a model id, and the table knows
-    // which scope owns it. Querying the Anthropic scope alone made every
-    // OpenAI model read the 200k default instead of its published window.
-    crate::model_catalog::catalog().lookup_any(model).context_window as i64
+    .or_else(|| {
+        crate::deployment_limits::context_window_for(None, model)
+            .and_then(|tokens| i64::try_from(tokens).ok())
+    })
+    .unwrap_or_else(|| {
+        // Provider-agnostic: the caller only has a model id, and the table
+        // knows which scope owns it. Querying the Anthropic scope alone made
+        // every OpenAI model read the 200k default instead of its window.
+        crate::model_catalog::catalog()
+            .lookup_any(model)
+            .context_window as i64
+    });
+    match declared {
+        // `200000` is the conservative default that hosts and stale global
+        // profiles export. When the model publishes any other window, the
+        // published fact wins: a 1M model must not read 200k, and a 128k
+        // model (gpt-4o) must not be inflated to 200k either.
+        Some(200_000) if published != 200_000 => published,
+        // Any other explicit declaration is the user's real-window override,
+        // including raising an unknown gateway model to 1M.
+        Some(declared) => declared,
+        None => published,
+    }
 }
 
 /// `getModelMaxOutputTokens` (`src/utils/context.ts:197-258`): the model's
@@ -1971,8 +1994,11 @@ pub fn model_context_window(model: &str) -> i64 {
 /// retained under `cfg(test)` as the differential oracle; production no longer
 /// re-derives a family from the id's spelling.
 pub fn model_output_token_limits(model: &str) -> (i64, i64) {
-    let descriptor =
-        crate::model_catalog::catalog().lookup(model, crate::api::ProviderKind::Anthropic);
+    // Provider-agnostic for the same reason as [`model_context_window`]: the
+    // caller only has an id, and an id is unambiguous within the table. This
+    // also lets a router-qualified (`anthropic/claude-opus-4-6`) spelling reach
+    // the bare id's real defaults instead of the conservative fall-through.
+    let descriptor = crate::model_catalog::catalog().lookup_any(model);
     // A deployment's published ceiling bounds the family default: requesting
     // more than the gateway accepts is a hard 400 on every turn, so the smaller
     // of the two wins. The default stays the family value (`32_000`) unless the
@@ -5340,11 +5366,11 @@ mod tests {
         // This pins the exact threshold each loop contributes so a future
         // refactor cannot silently drop or double one of the bumps.
         let msgs = vec![
-            sm_user(vec![sm_text()]),            // 1: backward step
-            sm_user(vec![sm_text()]),            // 2: backward step
-            sm_user(vec![sm_text()]),            // 3: initial tail
-            sm_user(vec![sm_text()]),            // 4: initial tail
-            sm_user(vec![sm_text()]),            // 5: initial tail
+            sm_user(vec![sm_text()]), // 1: backward step
+            sm_user(vec![sm_text()]), // 2: backward step
+            sm_user(vec![sm_text()]), // 3: initial tail
+            sm_user(vec![sm_text()]), // 4: initial tail
+            sm_user(vec![sm_text()]), // 5: initial tail
         ];
         // Summarized through index 1 -> the tail starts at 2, so the initial
         // loop counts 3 text messages. The token minimum is already met there
@@ -5962,9 +5988,12 @@ mod tests {
 
     #[test]
     fn max_context_tokens_env_is_honoured_for_every_user() {
-        let _user = crate::env_guard::EnvGuard::remove("USER_TYPE");
-        let _max =
-            crate::env_guard::EnvGuard::set("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "1000000");
+        // One guard for both variables: the test-env lock is not reentrant, so
+        // nesting `remove` and `set` guards deadlocks the test binary.
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("USER_TYPE", "not-ant"),
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "1000000"),
+        ]);
         // A catalog-unknown 1M deployment must not fall back to the 200k
         // conservative default just because USER_TYPE is not "ant".
         assert_eq!(model_context_window("claude-opus-5"), 1_000_000);
@@ -5974,8 +6003,52 @@ mod tests {
         );
     }
 
+    /// The reported defect: a 1M model read as 200k, so auto-compact fired at
+    /// ~167k. The catalog row, the suffix and a router-qualified spelling must
+    /// all resolve to the same window, and the threshold must follow it.
+    #[test]
+    fn one_million_frontier_ids_compact_against_the_real_window() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
+            ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "0"),
+        ]);
+        for model in [
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-opus-4-6[1m]",
+            // A gateway/router that qualifies the bare id still resolves.
+            "anthropic/claude-opus-4-6",
+        ] {
+            assert_eq!(model_context_window(model), 1_000_000, "window {model}");
+            // 1_000_000 - min(max_output, 20_000) - 13_000.
+            assert_eq!(
+                auto_compact_threshold_for_process(model),
+                967_000,
+                "threshold {model}"
+            );
+        }
+        // The 200k families keep the 167k threshold.
+        for model in ["claude-opus-4-5", "claude-sonnet-4-5"] {
+            assert_eq!(model_context_window(model), 200_000, "window {model}");
+            assert_eq!(
+                auto_compact_threshold_for_process(model),
+                167_000,
+                "threshold {model}"
+            );
+        }
+    }
+
     #[test]
     fn runtime_helpers_estimate_rich_messages_and_apply_time_based_microcompact() {
+        // The window assertions below read the process environment; serialise
+        // with the other env-mutating tests instead of observing their values.
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "0"),
+        ]);
         assert!(is_auto_compact_enabled(None, None, None));
         assert!(!is_auto_compact_enabled(Some("1"), None, Some(true)));
         assert!(!is_auto_compact_enabled(None, Some("true"), Some(true)));
@@ -7352,13 +7425,30 @@ mod model_catalog_compact_differential_tests {
         "o1",
     ];
 
-    /// The pre-catalog context answer: every shipped model resolved to 200k.
-    /// (`[1m]`-suffixed inputs are handled before the table and are covered
-    /// separately by the suffix tests.) Kept as the oracle for the Claude ids
-    /// only: the OpenAI entries now carry their published family windows, so a
-    /// 1M-window OpenAI model is no longer forced to 200k.
-    fn legacy_model_context_window(_model: &str) -> i64 {
-        200_000
+    /// The published context window for a shipped id.
+    ///
+    /// The pre-catalog table returned 200k for every model. The 2026 frontier
+    /// ids (`opus-4-6`, `sonnet-4-6`) publish a 1M window, which is exactly the
+    /// value the catalog, the footer and auto-compact must agree on; the rest
+    /// keep the 200k baseline. (`[1m]`-suffixed inputs are handled before the
+    /// table and are covered separately by the suffix tests; the canonical-name
+    /// check below already drops the marker.)
+    fn expected_model_context_window(model: &str) -> i64 {
+        let canonical = crate::api::canonical_model_name(model).to_ascii_lowercase();
+        // Published family windows, matching `model_catalog`'s OpenAI rows.
+        // The pre-catalog oracle answered 200k for every id, which is the
+        // under-report this differential exists to catch.
+        match canonical.as_str() {
+            "gpt-4o" | "gpt-4o-mini" | "gpt-4-turbo" | "o1-mini" => 128_000,
+            "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" | "o1" | "o3" | "o4-mini" => 1_000_000,
+            "o3-mini" => 200_000,
+            "gpt-4" => 8_000,
+            "gpt-3.5-turbo" => 16_000,
+            "gpt-3.5" => 4_000,
+            "gpt-5" | "gpt-5-mini" | "gpt-5.4" | "gpt-5.4-mini" => 400_000,
+            _ if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") => 1_000_000,
+            _ => 200_000,
+        }
     }
 
     #[test]
@@ -7370,7 +7460,7 @@ mod model_catalog_compact_differential_tests {
                 .unwrap_or_else(|| panic!("{id} must resolve"));
             assert_eq!(
                 descriptor.context_window as i64,
-                legacy_model_context_window(id),
+                expected_model_context_window(id),
                 "context {id}"
             );
             assert_eq!(
@@ -7394,10 +7484,10 @@ mod model_catalog_compact_differential_tests {
             // The OpenAI window is the entry's published family limit, not the
             // shared 200k the pre-catalog oracle answered; model_catalog's own
             // test pins the exact per-family values.
-            assert!(
-                descriptor.context_window >= 200_000,
-                "context {id}: {}",
-                descriptor.context_window
+            assert_eq!(
+                descriptor.context_window as i64,
+                expected_model_context_window(id),
+                "context {id}"
             );
             assert_eq!(
                 (
@@ -7440,7 +7530,7 @@ mod model_catalog_compact_differential_tests {
             if !id.contains('[') {
                 assert_eq!(
                     model_context_window(id),
-                    legacy_model_context_window(id),
+                    expected_model_context_window(id),
                     "context {id}"
                 );
                 assert!(

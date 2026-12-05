@@ -1525,9 +1525,12 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
     if let Some(turns) = fields.get("maxTurns") {
         agent.max_turns = parse_max_turns_field(&agent_type, turns)?;
     }
+    // YAML normalises a boolean scalar, so `True`/`TRUE` reach the same field as
+    // `true`. The frontmatter reader keeps the raw text, so fold case here
+    // instead of silently running a `background: True` agent in the foreground.
     agent.background = fields
         .get("background")
-        .is_some_and(|value| value == "true");
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
     if let Some(memory) = fields
         .get("memory")
         .and_then(|value| AgentMemoryScope::parse(value))
@@ -1638,6 +1641,35 @@ fn definition_model_fields(
     .map_err(|err| anyhow::anyhow!("agent '{name}': {err}"))
 }
 
+/// A JSON agent's string-list field (`tools`, `disallowedTools`, `skills`).
+///
+/// A missing key and JSON `null` are both "absent" (the same spelling rule the
+/// scalar fields use), but a present non-array value must not be silently
+/// ignored: `"tools": "*"` would otherwise degrade to `None` = the whole tool
+/// pool, and `"disallowedTools": "Bash"` to `None` = no restriction at all.
+/// Non-string entries are rejected for the same reason — dropping `"Edit"` from
+/// a deny list because it arrived as a number widens permissions.
+fn optional_json_string_array(
+    agent_name: &str,
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let value = item.as_str().with_context(|| {
+                    format!("agent '{agent_name}': {key} entries must be strings")
+                })?;
+                values.push(value.to_owned());
+            }
+            Ok(Some(values))
+        }
+        Some(_) => bail!("agent '{agent_name}': {key} must be an array of strings"),
+    }
+}
+
 fn parse_agent_object(
     name: &str,
     object: &serde_json::Map<String, Value>,
@@ -1659,21 +1691,8 @@ fn parse_agent_object(
     }
     let mut agent = AgentDefinition::new(name, description, prompt.to_owned());
     agent.source = source;
-    agent.tools = object.get("tools").and_then(Value::as_array).map(|tools| {
-        tools
-            .iter()
-            .filter_map(|tool| tool.as_str().map(str::to_owned))
-            .collect()
-    });
-    agent.disallowed_tools = object
-        .get("disallowedTools")
-        .and_then(Value::as_array)
-        .map(|tools| {
-            tools
-                .iter()
-                .filter_map(|tool| tool.as_str().map(str::to_owned))
-                .collect()
-        });
+    agent.tools = optional_json_string_array(name, object, "tools")?;
+    agent.disallowed_tools = optional_json_string_array(name, object, "disallowedTools")?;
     (agent.model, agent.model_tier) = selection;
     agent.mcp_servers = parse_json_mcp_servers(object.get("mcpServers"));
     agent.required_mcp_servers = parse_json_required_mcp_servers(object.get("requiredMcpServers"));
@@ -1697,16 +1716,7 @@ fn parse_agent_object(
         .get("background")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    agent.skills = object
-        .get("skills")
-        .and_then(Value::as_array)
-        .map(|skills| {
-            skills
-                .iter()
-                .filter_map(|skill| skill.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    agent.skills = optional_json_string_array(name, object, "skills")?.unwrap_or_default();
     agent.initial_prompt = object
         .get("initialPrompt")
         .and_then(Value::as_str)
@@ -2811,6 +2821,33 @@ impl AgentToolInput {
     }
 }
 
+/// A present field must have the advertised type. `None` is the field's
+/// absence; a wrong type is an error rather than a silent drop, because the
+/// dropped value is usually a routing or permission selector (a `mode` that
+/// vanishes runs the child with the default permissions, and an `isolation`
+/// that vanishes runs it in the parent's checkout).
+fn optional_tool_input_string(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => bail!("Agent {key} must be a string"),
+    }
+}
+
+fn optional_tool_input_bool(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<bool>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => bail!("Agent {key} must be a boolean"),
+    }
+}
+
 /// Parse a local Agent call. Model IDs are opaque to the tool; only the active
 /// provider (or an explicit alias mapping) determines what an ID means.
 pub fn parse_agent_tool_input(value: &Value) -> Result<AgentToolInput> {
@@ -2841,42 +2878,43 @@ pub fn parse_agent_tool_input(value: &Value) -> Result<AgentToolInput> {
                 .context("Agent effort must be none, low, medium, high, or max")
         })
         .transpose()?;
-    let isolation = match object.get("isolation").and_then(Value::as_str) {
+    let isolation = match optional_tool_input_string(object, "isolation")?.as_deref() {
         Some("worktree") => Some(IsolationMode::Worktree),
         Some("remote") if crate::skills::is_ant_user() => Some(IsolationMode::Remote),
         Some(other) => bail!("unknown Agent isolation mode: {other}"),
         None => None,
     };
-    let cwd = object.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+    let cwd = optional_tool_input_string(object, "cwd")?.map(PathBuf::from);
     if cwd.is_some() && isolation.is_some() {
         bail!("Agent cwd and isolation are mutually exclusive");
+    }
+    let subagent_type = optional_tool_input_string(object, "subagent_type")?;
+    let run_in_background = optional_tool_input_bool(object, "run_in_background")?.unwrap_or(false);
+    let name = optional_tool_input_string(object, "name")?;
+    let team_name = optional_tool_input_string(object, "team_name")?;
+    // `mode` is the child's permission mode. Validating it here is what keeps an
+    // unknown spelling from being accepted and then ignored downstream by
+    // `PermissionMode::parse`, which would silently run the child under the
+    // default mode the caller was trying to replace.
+    let mode = optional_tool_input_string(object, "mode")?;
+    if let Some(mode) = mode.as_deref()
+        && crate::permissions::PermissionMode::parse(mode).is_none()
+    {
+        bail!(
+            "Agent mode must be default, acceptEdits, plan, bypassPermissions, dontAsk, or auto (got '{mode}')"
+        );
     }
     Ok(AgentToolInput {
         description: description.to_owned(),
         prompt: prompt.to_owned(),
-        subagent_type: object
-            .get("subagent_type")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        subagent_type,
         model,
         model_tier,
         effort,
-        run_in_background: object
-            .get("run_in_background")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        name: object
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        team_name: object
-            .get("team_name")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        mode: object
-            .get("mode")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        run_in_background,
+        name,
+        team_name,
+        mode,
         isolation,
         cwd,
     })
@@ -8166,6 +8204,30 @@ mod tests {
         }
     }
 
+    /// YAML booleans are case-insensitive, so `background: True` reaches the
+    /// frontmatter reader as `"True"`. Comparing against the literal `"true"`
+    /// silently ran the agent in the foreground.
+    #[test]
+    fn background_scalar_is_read_case_insensitively() {
+        let root = tempfile::tempdir().unwrap();
+        for (file, raw, want) in [
+            ("upper.md", "True", true),
+            ("shout.md", "TRUE", true),
+            ("padded.md", " true ", true),
+            ("false.md", "false", false),
+            ("no.md", "no", false),
+        ] {
+            let path = root.path().join(file);
+            fs::write(
+                &path,
+                format!("---\nname: worker\ndescription: d\nbackground: {raw}\n---\nB"),
+            )
+            .unwrap();
+            let agent = parse_agent_markdown(&path, AgentSource::User).unwrap();
+            assert_eq!(agent.background, want, "{file}: {raw}");
+        }
+    }
+
     #[test]
     fn memory_agents_gain_the_file_tools_and_a_memory_prompt() {
         let root = tempfile::tempdir().unwrap();
@@ -8418,6 +8480,57 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A wrong-typed tool list must be rejected, not coerced to "all tools".
+    ///
+    /// `"tools": "Read"` used to parse as `None` (the wildcard), and
+    /// `"disallowedTools": "Bash"` as `None` (no restriction), so a typo in a
+    /// user-authored JSON agent silently *widened* its permissions.
+    #[test]
+    fn json_agents_reject_wrong_typed_tool_lists_instead_of_widening() {
+        let base = |key: &str, value: Value| {
+            let mut object = json!({"description": "d", "prompt": "p"});
+            if let Some(object) = object.as_object_mut() {
+                object.insert(key.to_owned(), value);
+            }
+            object
+        };
+        for (key, value) in [
+            ("tools", json!("Read")),
+            ("tools", json!(["Read", 5])),
+            ("disallowedTools", json!("Bash")),
+            ("disallowedTools", json!([true])),
+            ("skills", json!("review")),
+            ("skills", json!(["review", null])),
+        ] {
+            let error = parse_agent_json("worker", &base(key, value), AgentSource::Flag)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(key), "{key}: {error}");
+            assert!(
+                error.contains("array of strings") || error.contains("must be strings"),
+                "{key}: {error}"
+            );
+        }
+        // `null` is JSON's absent spelling and remains the wildcard.
+        let absent = parse_agent_json(
+            "worker",
+            &json!({"description": "d", "prompt": "p", "tools": null, "disallowedTools": null}),
+            AgentSource::Flag,
+        )
+        .unwrap();
+        assert_eq!(absent.tools, None);
+        assert_eq!(absent.disallowed_tools, None);
+        // A valid list still round-trips.
+        let listed = parse_agent_json(
+            "worker",
+            &json!({"description": "d", "prompt": "p", "tools": ["Read"], "disallowedTools": ["Bash"]}),
+            AgentSource::Flag,
+        )
+        .unwrap();
+        assert_eq!(listed.tools, Some(vec!["Read".to_owned()]));
+        assert_eq!(listed.disallowed_tools, Some(vec!["Bash".to_owned()]));
     }
 
     /// Write a plugin with an `agents/<file>` into `dir`, returning its root.
@@ -9572,6 +9685,42 @@ mod tests {
             }))
             .is_err()
         );
+
+        // A present selector with the wrong type is an error, not a silent
+        // fallback: dropping `run_in_background` ran a background request in
+        // the foreground, and dropping `mode` ran a plan-mode child under the
+        // default permissions.
+        for (key, bad) in [
+            ("subagent_type", json!(7)),
+            ("run_in_background", json!("true")),
+            ("name", json!(false)),
+            ("team_name", json!([])),
+            ("mode", json!(3)),
+            ("isolation", json!(true)),
+            ("cwd", json!(9)),
+        ] {
+            let mut object = json!({"description": "d", "prompt": "p"});
+            if let Some(object) = object.as_object_mut() {
+                object.insert(key.to_owned(), bad);
+            }
+            let error = parse_agent_tool_input(&object).unwrap_err().to_string();
+            assert!(error.contains(key), "{key}: {error}");
+        }
+        // An unknown permission mode is rejected rather than passed through to
+        // a later `PermissionMode::parse` that would silently ignore it.
+        let error = parse_agent_tool_input(&json!({
+            "description": "d", "prompt": "p", "mode": "yolo"
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("mode"), "{error}");
+        assert!(error.contains("yolo"), "{error}");
+        // The accepted spelling still parses.
+        let parsed = parse_agent_tool_input(&json!({
+            "description": "d", "prompt": "p", "mode": "plan"
+        }))
+        .unwrap();
+        assert_eq!(parsed.mode.as_deref(), Some("plan"));
     }
 
     #[test]

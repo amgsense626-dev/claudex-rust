@@ -475,8 +475,7 @@ fn version_arrives_through_the_console() {
 fn package_version() -> String {
     let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/package.json"))
         .expect("package.json must be readable");
-    let value: serde_json::Value =
-        serde_json::from_str(&raw).expect("package.json must parse");
+    let value: serde_json::Value = serde_json::from_str(&raw).expect("package.json must parse");
     value["legacyVersion"]
         .as_str()
         .or_else(|| value["version"].as_str())

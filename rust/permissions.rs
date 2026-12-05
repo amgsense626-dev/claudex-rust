@@ -1,4 +1,4 @@
-﻿//! Permission policy primitives for tool calls.
+//! Permission policy primitives for tool calls.
 //!
 //! CLI parsing and interactive prompting stay outside this module.  Callers get
 //! a structured outcome and can decide whether an Ask outcome is interactive,
@@ -4538,7 +4538,10 @@ impl Permissions {
         if !leading_slash {
             return matches_rule(rule, name, input, Some(roots), intent);
         }
-        let provenance = roots_by_rule.get(rule).copied().unwrap_or(RuleRoots::project());
+        let provenance = roots_by_rule
+            .get(rule)
+            .copied()
+            .unwrap_or(RuleRoots::project());
         // The project root MUST be tried whenever any instance came from a
         // project-shaped source (or this is a CLI rule): dropping it is exactly
         // the weakened project-deny bug. The user root is tried only for an
