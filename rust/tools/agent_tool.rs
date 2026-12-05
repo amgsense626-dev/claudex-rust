@@ -1211,7 +1211,16 @@ fn looks_like_agent_id(value: &str) -> bool {
         return false;
     };
     match rest.rsplit_once('-') {
-        Some((label, suffix)) => !label.is_empty() && !label.starts_with('-') && hex(suffix, 16),
+        Some((label, suffix)) => {
+            // The label is model-controlled (SendMessage `to`) and reaches
+            // path construction, so keep it to the legacy alphabet: letters,
+            // digits, '_' and '-'. No dots or separators.
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+                && hex(suffix, 16)
+        }
         None => false,
     }
 }

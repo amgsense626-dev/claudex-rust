@@ -1717,6 +1717,30 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             }
         }
     };
+    // A process-based teammate is spawned with its identity on argv. The
+    // `get_agent_id`/`get_team_name` readers fall back to the environment, so
+    // publish it before any turn; the pane's inherited-env list forwards the
+    // id/team pair to grandchildren.
+    unsafe {
+        if let Some(value) = options.agent_id.as_deref() {
+            std::env::set_var(swarm::AGENT_ID_ENV_VAR, value);
+        }
+        if let Some(value) = options.agent_name.as_deref() {
+            std::env::set_var(swarm::AGENT_NAME_ENV_VAR, value);
+        }
+        if let Some(value) = options.team_name.as_deref() {
+            std::env::set_var(swarm::TEAM_NAME_ENV_VAR, value);
+        }
+        if let Some(value) = options.agent_color.as_deref() {
+            std::env::set_var(swarm::TEAMMATE_COLOR_ENV_VAR, value);
+        }
+        if let Some(value) = options.parent_session_id.as_deref() {
+            std::env::set_var(swarm::PARENT_SESSION_ID_ENV_VAR, value);
+        }
+        if options.plan_mode_required {
+            std::env::set_var(swarm::PLAN_MODE_REQUIRED_ENV_VAR, "1");
+        }
+    }
     // The mcp refusals below answer before any settings, trust or session
     // work, which is where commander answers them. They cannot live in the mcp
     // grammar's normal entry: clap consumes the literal `--` before
@@ -22114,6 +22138,12 @@ fn ask_rich(
                     .begin_request(busy_effort_mirror(client, registry), &mut options);
             }
             let turn = if registry.stream {
+                // Start this request's clock BEFORE the call. Without this the
+                // streaming path never ran `begin_request`, so the footer kept
+                // the previous turn's pinned rate and `request_started` stayed
+                // stale — the exact "tok/s is wrong" symptom. The fallback
+                // below emits it again for the replayed attempt.
+                tty::report_turn_event(tty::TurnEvent::ProviderRequestStarted);
                 let response = client.stream_rich(&request_history, &options, cancel, |event| {
                     // Legacy's streaming fallback (`query.ts:712-736`): tombstone
                     // the failed attempt's messages and discard its executor

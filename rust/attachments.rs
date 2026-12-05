@@ -2273,6 +2273,12 @@ fn rich_message_turn(message: &crate::api::RichMessage) -> TurnMessage {
                 tool_use_id: result.id.clone(),
                 is_error: result.is_error,
             },
+            // The second wire spelling of a tool result (`messages.rs`), so the
+            // turn it belongs to is NOT a human turn.
+            ContentBlock::ToolReferences { id, .. } => TurnBlock::ToolResult {
+                tool_use_id: id.clone(),
+                is_error: false,
+            },
             // Legacy `isThinkingBlock` (`messages.ts:4776-4780`) covers both
             // signed kinds as well as this port's unsigned reasoning.
             ContentBlock::Reasoning(_)
@@ -2281,10 +2287,12 @@ fn rich_message_turn(message: &crate::api::RichMessage) -> TurnMessage {
             _ => TurnBlock::Other,
         })
         .collect();
-    let has_tool_use_result = message
-        .content
-        .iter()
-        .any(|block| matches!(block, ContentBlock::ToolResult(_)));
+    let has_tool_use_result = message.content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }
+        )
+    });
     TurnMessage {
         kind,
         // Legacy's `isMeta` (`src/utils/messagePredicates.ts:6-8`). `None` and
@@ -2337,7 +2345,12 @@ fn rich_message_is_human_turn(message: &crate::api::RichMessage) -> bool {
         && !message
             .content
             .iter()
-            .any(|block| matches!(block, ContentBlock::ToolResult(_)))
+            .any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }
+                )
+            })
         && !(!message.content.is_empty()
             && message.content.iter().all(|block| {
                 matches!(block, ContentBlock::InstructionAttachment { path, .. } if !path.is_empty())

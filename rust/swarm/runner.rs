@@ -1071,7 +1071,15 @@ pub fn kill_in_process_teammate(
     });
     // `setTimeout(evictTerminalTask.bind(null, taskId, setAppState),
     // STOPPED_DISPLAY_MS)` (`:316-319`): deferred, so the record survives the
-    // 3s "stopped" display window.
+    // "stopped" display window and is then removed. A detached timer matches
+    // legacy's handle and does not require a consumer to notice the field.
+    let evict_id = task_id.to_owned();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(
+            super::state::STOPPED_DISPLAY_MS,
+        ));
+        evict_terminal_task(&evict_id);
+    });
     true
 }
 

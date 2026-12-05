@@ -216,6 +216,25 @@ mod tests {
         );
     }
 
+    /// A new request must clear the previous turn's pinned rate and observation
+    /// state, or the footer keeps showing the old speed for the new turn.
+    #[test]
+    fn begin_request_clears_a_pinned_rate_and_restarts_the_window() {
+        let usage = RequestUsage::default();
+        let start = Instant::now();
+        usage.begin_request(start);
+        usage.observe(&json!({"output_tokens":10}), ProviderKind::Anthropic, start);
+        let end = start + std::time::Duration::from_secs(1);
+        usage.finish(end);
+        assert_eq!(usage.snapshot(end).1, Some(10.0));
+        usage.begin_request(end);
+        assert_eq!(
+            usage.snapshot(end).1,
+            None,
+            "the pinned rate belongs to the previous request"
+        );
+    }
+
     #[test]
     fn a_finished_turn_commits_its_rate_and_context_into_the_idle_footer() {
         // The idle footer the prompt reads, and the band's clone of it.

@@ -547,7 +547,13 @@ pub fn truncate_path_middle(path: &str, max_width: usize) -> String {
     // and matching only `/` treated the whole path as a filename, so the
     // middle-truncation arm never ran and the directory context the tail is
     // supposed to keep was silently dropped.
-    let last_slash = path.rfind(['/', '\\']);
+    // Host-native separator only: on Unix a backslash is a legal filename byte,
+    // so splitting on it would misread `a\b.rs` as a path suffix.
+    let last_slash = if cfg!(windows) {
+        path.rfind(['/', '\\'])
+    } else {
+        path.rfind('/')
+    };
     let (directory, filename) = match last_slash {
         Some(index) => (&path[..index], &path[index..]),
         None => ("", path),

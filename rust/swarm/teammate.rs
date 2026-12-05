@@ -572,7 +572,10 @@ pub fn build_spawn_inherited_cli_flags(
 /// forwarded explicitly. The order is load-bearing: the generated `env A=1 B=2`
 /// prefix is compared in tests and appears verbatim in the pane command.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub const TEAMMATE_ENV_VARS: [&str; 17] = [
+pub const TEAMMATE_ENV_VARS: [&str; 19] = [
+    // The pane passes identity on the CLI, but a nested child inherits these.
+    "CLAUDE_CODE_AGENT_ID",
+    "CLAUDE_CODE_TEAM_NAME",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",

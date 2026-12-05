@@ -882,10 +882,13 @@ fn resolve_max_turns(
     // turn after the installed cap. The installed cap is kept separately from
     // `fallback` because `with_default_max_turns` can be called after
     // `with_agent_resource_limits`.
-    let max_turns = [requested, fallback, resource_cap]
-        .into_iter()
-        .flatten()
-        .min();
+    // Request/definition precedence is unchanged (`requested.or(fallback)`); only
+    // the installed RESOURCE cap may lower it. The fallback is a default, not a
+    // hard ceiling, as its field documents.
+    let max_turns = requested
+        .or(fallback)
+        .map(|value| resource_cap.map_or(value, |cap| value.min(cap)))
+        .or(resource_cap);
     if max_turns == Some(0) {
         bail!("subagent max_turns must be greater than zero");
     }

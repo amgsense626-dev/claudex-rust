@@ -1054,7 +1054,10 @@ fn two_column(
         2 + Span::raw(label).width() + 1 + Span::raw(value).width()
     });
     let right_used = Span::raw(right.0).width() + 1 + Span::raw(right.1).width();
-    if width >= 64 && left_used.max(34) + right_used <= width {
+    // The right pair starts at 34, or one cell past a longer left value so
+    // the two columns can never be glued together.
+    let right_start = (left_used + 1).max(34);
+    if width >= 64 && right_start + right_used <= width {
         let mut spans = Vec::new();
         let mut used = 2usize;
         match left {
@@ -1070,7 +1073,7 @@ fn two_column(
             }
             None => spans.push(Span::raw("  ")),
         }
-        spans.push(Span::raw(" ".repeat(34usize.saturating_sub(used))));
+        spans.push(Span::raw(" ".repeat(right_start.saturating_sub(used))));
         spans.push(Span::raw(right.0.to_owned()));
         spans.push(Span::raw(" "));
         spans.push(Span::styled(right.1.to_owned(), value_style));
@@ -1097,7 +1100,10 @@ fn heatmap_lines(
     // the grid must budget SIX cells for that gutter. Reserving four made the
     // row two cells wider than the pane at 14–56 columns, and the dialog's
     // Paragraph silently clipped the newest two weeks off the right edge.
-    let weeks = width.saturating_sub(6).clamp(10, 52);
+    let weeks = width.saturating_sub(6).min(52);
+    if weeks == 0 {
+        return Vec::new();
+    }
     let start = today
         - Duration::days(
             i64::from(today.weekday().num_days_from_sunday()) + (weeks as i64 - 1) * 7,
@@ -1173,17 +1179,20 @@ fn heatmap_lines(
         lines.push(Line::from(spans));
     }
     lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::raw("      Less "),
-        Span::styled("░".to_owned(), claude),
-        Span::raw(" "),
-        Span::styled("▒".to_owned(), claude),
-        Span::raw(" "),
-        Span::styled("▓".to_owned(), claude),
-        Span::raw(" "),
-        Span::styled("█".to_owned(), claude),
-        Span::raw(" More"),
-    ]));
+    // The legend is 23 cells; below that it would overrun the pane.
+    if width >= 23 {
+        lines.push(Line::from(vec![
+            Span::raw("      Less "),
+            Span::styled("░".to_owned(), claude),
+            Span::raw(" "),
+            Span::styled("▒".to_owned(), claude),
+            Span::raw(" "),
+            Span::styled("▓".to_owned(), claude),
+            Span::raw(" "),
+            Span::styled("█".to_owned(), claude),
+            Span::raw(" More"),
+        ]));
+    }
     lines
 }
 
