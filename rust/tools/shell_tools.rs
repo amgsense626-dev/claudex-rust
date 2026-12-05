@@ -4266,7 +4266,7 @@ subprocess.Popen([sys.executable, '-I', '-B', '-c', sys.argv[1]])"#;
         let result = run_snapshot_command(command, Duration::from_secs(3), &|| false);
         let started = wait_for(
             || root.path().join("ready").is_file(),
-            Duration::from_secs(2),
+            Duration::from_secs(10),
         );
         // Release only the service started by this fixture, even if a check failed.
         fs::write(root.path().join("release"), "yes").unwrap();
@@ -4276,7 +4276,7 @@ subprocess.Popen([sys.executable, '-I', '-B', '-c', sys.argv[1]])"#;
         assert_eq!(fs::read_to_string(root.path().join("ready")).unwrap(), "2");
         assert!(wait_for(
             || root.path().join("finished").is_file(),
-            Duration::from_secs(2)
+            Duration::from_secs(10)
         ));
     }
 

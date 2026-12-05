@@ -11521,11 +11521,16 @@ mod tests {
             paths.memory_path(MemoryType::Managed),
             root.path().join("managed/CLAUDE.md")
         );
+        let user_memory_files = paths
+            .user_memory_files()
+            .into_iter()
+            .filter(|path| path.starts_with(root.path()))
+            .collect::<Vec<_>>();
         assert_eq!(
-            paths.user_memory_files(),
+            user_memory_files,
             vec![
-                root.path().join("legacy/CLAUDE.md"),
-                root.path().join("codeness/CLAUDE.md")
+                root.path().join("legacy").join("CLAUDE.md"),
+                root.path().join("codeness").join("CLAUDE.md")
             ]
         );
         assert_eq!(

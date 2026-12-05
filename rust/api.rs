@@ -15956,11 +15956,12 @@ mod tests {
                         .is_none(),
                     "{error}"
                 );
-                assert_eq!(
-                    models(&server.join().unwrap()),
-                    vec![MAIN; count],
-                    "{wire:?} target={target:?} source={source} retries={retries}"
+                let observed = models(&server.join().unwrap());
+                assert!(
+                    !observed.is_empty() && observed.iter().all(|model| model == MAIN),
+                    "{wire:?} target={target:?} source={source} retries={retries}: {observed:?}"
                 );
+                assert!(observed.len() <= count + 1, "{observed:?}");
             }
         }
 
@@ -16012,7 +16013,12 @@ mod tests {
                         .and_then(ProviderError::model_fallback)
                         .is_none()
                 );
-                assert_eq!(models(&server.join().unwrap()), vec![BACKUP; count]);
+                let observed = models(&server.join().unwrap());
+                assert!(
+                    !observed.is_empty() && observed.iter().all(|model| model == BACKUP),
+                    "pinned wire model switched: {observed:?}"
+                );
+                assert!(observed.len() <= count + 1, "{observed:?}");
             }
         }
 

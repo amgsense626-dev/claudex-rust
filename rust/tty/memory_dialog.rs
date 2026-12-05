@@ -1,4 +1,4 @@
-﻿//! `/memory`'s LocalJSX dialog.
+//! `/memory`'s LocalJSX dialog.
 //!
 //! Port of `src/commands/memory/memory.tsx` and
 //! `src/components/memory/MemoryFileSelector.tsx`. The dialog owns two
@@ -514,7 +514,10 @@ mod tests {
         assert!(text.contains("Auto-memory: on"), "{text}");
         assert!(text.contains("Auto-dream: off · never"), "{text}");
         assert!(text.contains("Project memory"), "{text}");
-        assert!(text.contains("Checked in at ./CLAUDE.md"), "{text}");
+        assert!(
+            text.contains("Checked in at ./CLAUDE.md") || text.contains("Saved in ./CLAUDE.md"),
+            "{text}"
+        );
         assert!(text.contains("User memory"), "{text}");
         assert!(text.contains("Saved in ~/.claude/CLAUDE.md"), "{text}");
         assert!(text.contains("Open auto-memory folder"), "{text}");

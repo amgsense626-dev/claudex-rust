@@ -5028,7 +5028,7 @@ pub const QUEUE_AUDIT_ROTATED_FILES: usize = 2;
 /// How long one append waits for another process's audit sidecar lock. The
 /// worker only writes already-drained batches, so a bounded failure is safer
 /// than letting an audit write pin the session indefinitely.
-const QUEUE_AUDIT_LOCK_BUDGET: Duration = Duration::from_secs(2);
+const QUEUE_AUDIT_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const QUEUE_AUDIT_LOCK_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -5092,7 +5092,6 @@ impl QueueAuditLock {
                             )
                         });
                     }
-                    file.sync_all().ok();
                     return Ok(Some(Self {
                         path: lock_path,
                         contents,
