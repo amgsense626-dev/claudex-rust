@@ -2386,6 +2386,22 @@ impl PromptTurnHistory {
         self.batches.push(attachment_turns.to_vec());
     }
 
+    /// Drop every recorded batch because the conversation they described has
+    /// been replaced.
+    ///
+    /// The batches are aligned to the CURRENT history's human turns, newest
+    /// first ([`Self::messages`]). A `/resume` swaps in a different transcript,
+    /// `/clear` empties it, and `/rewind` truncates its newest turns; a batch
+    /// recorded for the old conversation would then be spliced onto a turn it
+    /// never belonged to (for example, the old session's `plan_mode` tag
+    /// suppressing the resumed session's first full reminder). Rebuilding the
+    /// tags is impossible because they are not in the provider transcript, so
+    /// the safe state is "nothing recorded": the counters then behave as they
+    /// do for a fresh process.
+    pub fn clear(&mut self) {
+        self.batches.clear();
+    }
+
     /// The recorded attachment turns, in turn order, batches flattened.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn recorded(&self) -> impl Iterator<Item = &TurnMessage> {
@@ -3999,45 +4015,79 @@ pub enum ChangeOutcome {
 /// stores `Date.now()` (read time) and Edit/Write store `mtimeMs`, a file written
 /// by the model has `timestamp == mtime` and is correctly skipped; a file changed
 /// externally has `mtime > timestamp`.
+#[allow(dead_code)] // the single-answer seam the branch tests call
 pub fn get_changed_file_for_path(
     file_path: &str,
     state: &FileState,
     env: &FileReadEnv<'_>,
     stat: Option<PathStat>,
 ) -> ChangeOutcome {
+    get_changed_file_for_path_with_refresh(file_path, state, env, stat).0
+}
+
+/// [`get_changed_file_for_path`] plus the read-file-cache write legacy performs
+/// after it emits an `edited_text_file`.
+///
+/// Legacy's cache walk ends the text arm with
+/// `readFileState.set(filePath, { content, timestamp: stats.mtimeMs, offset:
+/// undefined, limit: undefined })` (`attachments.ts:2100-2113`). Without that
+/// write the stored `timestamp` and `content` stay at the pre-edit values, so
+/// EVERY later turn sees `mtime > timestamp`, re-reads the file, diffs it
+/// against the stale content and ships the same `edited_text_file` snippet
+/// again. That is unbounded duplication, not a one-shot notice.
+///
+/// Returns the refreshed state alongside the outcome so the cache walk can
+/// install it; `None` on every branch that did not read fresh text.
+fn get_changed_file_for_path_with_refresh(
+    file_path: &str,
+    state: &FileState,
+    env: &FileReadEnv<'_>,
+    stat: Option<PathStat>,
+) -> (ChangeOutcome, Option<FileState>) {
     if state.offset.is_some() || state.limit.is_some() {
-        return ChangeOutcome::Skipped(ChangeSkip::PartialView);
+        return (ChangeOutcome::Skipped(ChangeSkip::PartialView), None);
     }
     let normalized = env.expand(file_path);
     let normalized_text = normalized.to_string_lossy().into_owned();
     if (env.is_read_denied)(&normalized_text) {
-        return ChangeOutcome::Skipped(ChangeSkip::Denied);
+        return (ChangeOutcome::Skipped(ChangeSkip::Denied), None);
     }
     let Some(mtime) = (env.mtime_ms)(&normalized) else {
         // `getFileModificationTimeAsync` threw. Legacy's catch evicts the entry
         // only on ENOENT (`:2143-2153`), so the caller decides via `is_enoent`.
-        return ChangeOutcome::Skipped(ChangeSkip::ReadFailed);
+        return (ChangeOutcome::Skipped(ChangeSkip::ReadFailed), None);
     };
     if mtime <= state.timestamp {
-        return ChangeOutcome::Skipped(ChangeSkip::Unmodified);
+        return (ChangeOutcome::Skipped(ChangeSkip::Unmodified), None);
     }
     if !(env.validate_input)(&normalized_text) {
-        return ChangeOutcome::Skipped(ChangeSkip::InvalidPath);
+        return (ChangeOutcome::Skipped(ChangeSkip::InvalidPath), None);
     }
     let result = match (env.call)(&normalized_text, None, None) {
         Ok(result) => result,
-        Err(_) => return ChangeOutcome::Skipped(ChangeSkip::ReadFailed),
+        Err(_) => return (ChangeOutcome::Skipped(ChangeSkip::ReadFailed), None),
     };
     match result {
         FileReadOutput::Text { file } => {
             let snippet = get_snippet_for_two_file_diff(&state.content, &file.content);
             if snippet.is_empty() {
-                return ChangeOutcome::Skipped(ChangeSkip::NoContentChange);
+                return (ChangeOutcome::Skipped(ChangeSkip::NoContentChange), None);
             }
-            ChangeOutcome::Attachment(Attachment::EditedTextFile {
-                filename: normalized_text,
-                snippet,
-            })
+            let refreshed = FileState {
+                content: file.content,
+                // Legacy stamps the stat it just read, not a second clock read.
+                timestamp: mtime,
+                offset: None,
+                limit: None,
+                is_partial_view: None,
+            };
+            (
+                ChangeOutcome::Attachment(Attachment::EditedTextFile {
+                    filename: normalized_text,
+                    snippet,
+                }),
+                Some(refreshed),
+            )
         }
         FileReadOutput::Image { .. } => {
             // Legacy re-reads the image under the token budget
@@ -4046,7 +4096,7 @@ pub fn get_changed_file_for_path(
             // re-read/compression skips the entry (`:2131-2136`,
             // `tengu_watched_file_compression_failed`), it does not evict.
             let _ = stat;
-            match crate::image_resizer::read_image_with_token_budget(
+            let outcome = match crate::image_resizer::read_image_with_token_budget(
                 &normalized,
                 &normalized_text,
                 ReadLimits::resolve_max_tokens_from_env() as usize,
@@ -4068,9 +4118,10 @@ pub fn get_changed_file_for_path(
                     },
                 }),
                 Err(_) => ChangeOutcome::Skipped(ChangeSkip::ImageCompressionFailed),
-            }
+            };
+            (outcome, None)
         }
-        _ => ChangeOutcome::Skipped(ChangeSkip::NotDiffable),
+        _ => (ChangeOutcome::Skipped(ChangeSkip::NotDiffable), None),
     }
 }
 
@@ -4081,6 +4132,11 @@ pub fn get_changed_file_for_path(
 /// is deliberate in legacy (the comment at `:2144-2150`): atomic-save races and
 /// EACCES churn must not evict, or the next Edit fails even though the model just
 /// read the file.
+///
+/// A file that produced an `edited_text_file` has its cache entry refreshed to
+/// the new content and mtime, which is legacy's write-back at `:2100-2113`.
+/// Without it the same edit is re-attached on every later turn, because the
+/// cached timestamp never catches up with the file's mtime.
 pub fn get_changed_files(
     env: &FileReadEnv<'_>,
     read_file_state: &mut FileStateCache,
@@ -4092,7 +4148,12 @@ pub fn get_changed_files(
         // `expandPath` runs inside the per-file body in legacy, so the ENOENT
         // probe is against the expanded path.
         let normalized = env.expand(&file_path);
-        match get_changed_file_for_path(&file_path, &state, env, path_stat(&normalized)) {
+        let (outcome, refreshed) =
+            get_changed_file_for_path_with_refresh(&file_path, &state, env, path_stat(&normalized));
+        if let Some(refreshed) = refreshed {
+            read_file_state.set(&file_path, refreshed);
+        }
+        match outcome {
             ChangeOutcome::Attachment(attachment) => out.push(attachment),
             ChangeOutcome::Skipped(ChangeSkip::ReadFailed) => {
                 if is_enoent(&normalized.to_string_lossy()) {
@@ -11643,6 +11704,33 @@ mod turn_history_tests {
         );
     }
 
+    /// `/resume`, `/clear` and `/rewind` replace the conversation the batches
+    /// were recorded against. Keeping them would splice the old session's tags
+    /// onto the new history's newest human turns — the exact misalignment
+    /// `clear` exists to prevent.
+    #[test]
+    fn clearing_the_turn_history_drops_tags_from_a_replaced_conversation() {
+        let history = vec![user("only turn"), assistant_text("a1")];
+        let mut recorded = PromptTurnHistory::new();
+        recorded.record(&[TurnMessage::attachment("plan_mode")]);
+        assert!(!recorded.is_empty());
+
+        recorded.clear();
+
+        assert!(recorded.is_empty(), "no batch may survive the reset");
+        assert!(
+            recorded
+                .messages(&history)
+                .iter()
+                .all(|turn| turn.kind != TurnKind::Attachment),
+            "a cleared history must splice nothing into the new turns"
+        );
+        assert_eq!(
+            recorded.messages(&history),
+            turn_messages_from_rich_history(&history)
+        );
+    }
+
     /// A resumed session's provider history is full of human turns this process
     /// never recorded. Alignment therefore runs from the newest human turn
     /// backwards, so the live batches land on the turns the counters actually
@@ -16197,6 +16285,78 @@ mod async_hook_attachment_tests {
         assert!(
             cache.get(&empty_name).is_some(),
             "a compression failure must not evict the cache entry"
+        );
+    }
+
+    /// `getChangedFiles`' text arm MUST write the re-read back into the cache
+    /// (`readFileState.set(...)`, attachments.ts:2100-2113). Without it the same
+    /// `edited_text_file` is re-emitted on every later turn: the cached
+    /// timestamp stays at the pre-edit value, so `mtime <= timestamp` never
+    /// holds and the diff always looks new.
+    #[test]
+    fn changed_text_file_refreshes_the_cache_so_the_next_turn_does_not_re_emit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edited.txt");
+        std::fs::write(&path, "second\n").unwrap();
+        let filename = path.to_string_lossy().into_owned();
+
+        let call = |path: &str, _offset: Option<usize>, _limit: Option<usize>| -> ReadOutcome {
+            Ok(FileReadOutput::Text {
+                file: FileReadTextFile {
+                    file_path: path.to_owned(),
+                    content: "second\n".to_owned(),
+                    num_lines: 2,
+                    start_line: 1,
+                    total_lines: 2,
+                },
+            })
+        };
+        let env = FileReadEnv {
+            validate_input: &|_| true,
+            call: &call,
+            is_read_denied: &|_| false,
+            within_read_size_limit: &|_| true,
+            pdf_page_count: &|_| None,
+            path_in_allowed_working_path: &|_| false,
+            mtime_ms: &(file_modification_time_ms as fn(&Path) -> Option<f64>),
+            cwd: dir.path(),
+            home: dir.path(),
+            is_windows: cfg!(windows),
+        };
+
+        let mut cache = FileStateCache::new();
+        cache.set(
+            &filename,
+            FileState {
+                content: "first\n".to_owned(),
+                timestamp: 0.0,
+                offset: None,
+                limit: None,
+                is_partial_view: None,
+            },
+        );
+
+        let first = get_changed_files(&env, &mut cache, &|_| false);
+        assert!(
+            matches!(first.as_slice(), [Attachment::EditedTextFile { .. }]),
+            "a genuinely changed file attaches once: {first:?}"
+        );
+        let refreshed = cache.get(&filename).expect("the entry stays cached");
+        assert_eq!(
+            refreshed.content, "second\n",
+            "the cache must hold the bytes the model was just shown"
+        );
+        assert_eq!(
+            refreshed.timestamp,
+            file_modification_time_ms(&path).unwrap(),
+            "the cache timestamp must become the mtime the diff was taken against"
+        );
+
+        // The next turn sees `mtime <= timestamp` and emits nothing.
+        let second = get_changed_files(&env, &mut cache, &|_| false);
+        assert!(
+            second.is_empty(),
+            "an already-reported edit must not be re-attached: {second:?}"
         );
     }
 }

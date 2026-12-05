@@ -25,12 +25,21 @@ impl LocaleFormatter {
     }
 
     pub fn set_locale(&self, locale: Locale) {
-        *self.locale.write().unwrap() = locale;
+        // A panic elsewhere must not make the formatter unusable; the locale
+        // it holds is a plain Copy value, so the poisoned guard still carries
+        // the last successfully written locale.
+        *self
+            .locale
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = locale;
     }
 
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn get_locale(&self) -> Locale {
-        *self.locale.read().unwrap()
+        *self
+            .locale
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Format a date in locale-specific format
@@ -173,7 +182,9 @@ impl LocaleFormatter {
     /// Format a number with locale-specific thousands separators
     pub fn format_number(&self, num: i64) -> String {
         let locale = self.get_locale();
-        let abs_num = num.abs();
+        // `i64::MIN.abs()` overflows (and panics in debug builds); the unsigned
+        // magnitude is exactly representable for every `i64`.
+        let abs_num = num.unsigned_abs();
         let sign = if num < 0 { "-" } else { "" };
 
         let num_str = abs_num.to_string();
@@ -216,20 +227,22 @@ impl LocaleFormatter {
         let sign = if num < 0.0 { "-" } else { "" };
         let abs_num = num.abs();
 
-        let integer_part = abs_num.trunc() as i64;
-        let fractional_part =
-            ((abs_num.fract() * 10_f64.powi(decimal_places as i32)).round()) as i64;
+        // Round the whole magnitude once: rounding the fractional part on its
+        // own can produce `10^decimal_places` (1.999 at two places became
+        // `1.100`) instead of carrying into the integer part (`2.00`).
+        let scale = 10_f64.powi(decimal_places as i32);
+        let scaled = (abs_num * scale).round();
+        let integer_part = (scaled / scale) as i64;
+        let fractional_part = (scaled % scale) as i64;
 
-        let integer_formatted = self.format_number(integer_part);
+        let integer_formatted = self
+            .format_number(integer_part)
+            .replace(",", thousands_separator);
+        if decimal_places == 0 {
+            return format!("{sign}{integer_formatted}");
+        }
         let fractional_str = format!("{:0width$}", fractional_part, width = decimal_places);
-
-        format!(
-            "{}{}{}{}",
-            sign,
-            integer_formatted.replace(",", thousands_separator),
-            decimal_separator,
-            fractional_str
-        )
+        format!("{sign}{integer_formatted}{decimal_separator}{fractional_str}")
     }
 
     /// Format file size in human-readable format
@@ -299,6 +312,39 @@ mod tests {
         let formatter = LocaleFormatter::new(Locale::English);
         let result = formatter.format_percentage(0.754);
         assert!(result.contains("75"));
+    }
+
+    #[test]
+    fn format_number_handles_the_extreme_negative_value() {
+        let formatter = LocaleFormatter::new(Locale::English);
+        assert_eq!(
+            formatter.format_number(i64::MIN),
+            "-9,223,372,036,854,775,808"
+        );
+        assert_eq!(formatter.format_number(-1_234), "-1,234");
+    }
+
+    #[test]
+    fn decimal_rounding_carries_into_the_integer_part() {
+        let formatter = LocaleFormatter::new(Locale::English);
+        assert_eq!(formatter.format_decimal(1.999, 2), "2.00");
+        assert_eq!(formatter.format_decimal(1.6, 0), "2");
+        assert_eq!(formatter.format_decimal(1234.5, 2), "1,234.50");
+
+        let spanish = LocaleFormatter::new(Locale::Spanish);
+        assert_eq!(spanish.format_decimal(1234.5, 2), "1.234,50");
+    }
+
+    #[test]
+    fn poisoned_locale_lock_is_recovered() {
+        let formatter = LocaleFormatter::new(Locale::English);
+        let cloned = formatter.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cloned.locale.write().expect("first lock is clean");
+            panic!("poison the formatter lock");
+        }));
+        formatter.set_locale(Locale::Spanish);
+        assert_eq!(formatter.get_locale(), Locale::Spanish);
     }
 
     #[test]

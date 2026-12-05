@@ -335,7 +335,10 @@ pub fn format_agent_id(agent_name: &str, team_name: &str) -> String {
 }
 
 /// `generateRequestId(type, agentId)` — `{type}-{Date.now()}@{agentId}`.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+///
+/// Used by [`send_structured_message`] to give a `shutdown_request` the id its
+/// responder must echo (`swarm/runner.rs::is_shutdown_request` reads
+/// `requestId`).
 pub fn generate_request_id(request_type: &str, agent_id: &str) -> String {
     format!("{request_type}-{}@{agent_id}", now_millis())
 }
@@ -936,6 +939,12 @@ fn validate_send_message(input: &Value) -> Result<String> {
             if to != TEAM_LEAD_NAME {
                 bail!("shutdown_response must be sent to \"{TEAM_LEAD_NAME}\"");
             }
+            // The advertised schema marks both fields required; the responder
+            // has to echo the request id the lead generated.
+            structured
+                .get("request_id")
+                .and_then(Value::as_str)
+                .context("request_id is required for shutdown_response")?;
             let approve = structured
                 .get("approve")
                 .map(|value| match value {
@@ -962,10 +971,115 @@ fn validate_send_message(input: &Value) -> Result<String> {
                 .get("request_id")
                 .and_then(Value::as_str)
                 .context("request_id is required for plan_approval_response")?;
+            // The schema requires a boolean; the previous presence-only check
+            // delivered `"approve": "no"` as a success.
+            match structured.get("approve") {
+                Some(Value::Bool(_)) => {}
+                Some(Value::String(text)) if matches!(text.as_str(), "true" | "false") => {}
+                Some(_) => bail!("approve must be a boolean"),
+                None => bail!("approve is required for plan_approval_response"),
+            }
         }
-        Some(_) | None => {}
+        Some("shutdown_request") => {
+            // Accepted as-is: `send_structured_message` mints `requestId` and
+            // stamps `from`; the advertised schema requires only `type`.
+            // Without this arm the catch-all rejected every shutdown request
+            // before it could reach the sender.
+        }
+        Some(_) | None => {
+            // `call()` only reaches the structured arm for the three protocol
+            // types; anything else is legacy's type error, not a message that
+            // silently becomes a no-op (the previous `{}` arm accepted it and
+            // then failed later with the unrelated string-message error).
+            bail!(
+                "message must be a string or one of shutdown_request, shutdown_response, plan_approval_response"
+            );
+        }
     }
     Ok(to.to_owned())
+}
+
+/// Deliver one structured protocol message (`SendMessageTool.call`'s
+/// shutdown/plan-approval arm).
+///
+/// The mailbox stores the message's JSON as its `text`, exactly as the
+/// receiving side reads it: `swarm/runner.rs::is_shutdown_request` parses
+/// `text` for `type == "shutdown_request"` and reads `from`/`requestId`, while
+/// a lead or teammate model receives the same JSON wrapped in the usual
+/// teammate-message envelope. Before this function existed, `send_message`
+/// unconditionally required `message` to be a string, so every protocol
+/// response the description tells the model to send failed with
+/// "tool requires string message".
+///
+/// The request earns a generated `requestId` (`generateRequestId("shutdown",
+/// "<name>@<team>")`) because the advertised `shutdown_request` schema has no
+/// id field of its own — the responder has to echo an id created here. The
+/// responses carry the caller's `request_id` through as `requestId`, the
+/// camelCase spelling the protocol JSON uses.
+fn send_structured_message(
+    store: &TeamStore,
+    to: &str,
+    team_name: &str,
+    sender_name: &str,
+    identity: &TeamIdentity,
+    message: &Value,
+) -> Result<String> {
+    let mut value = message.clone();
+    let (kind, color) = {
+        let object = value
+            .as_object_mut()
+            .context("structured message must be an object")?;
+        let kind = object
+            .get("type")
+            .and_then(Value::as_str)
+            .context("structured message requires a string type")?
+            .to_owned();
+        let color = match kind.as_str() {
+            "shutdown_request" => {
+                object.insert(
+                    "requestId".into(),
+                    json!(generate_request_id(
+                        "shutdown",
+                        &format_agent_id(to, team_name)
+                    )),
+                );
+                object.insert("from".into(), json!(sender_name));
+                // `MailboxMessage::to_json` documents the shutdown-request
+                // entry as carrying the sender's color.
+                identity.color.clone()
+            }
+            "shutdown_response" | "plan_approval_response" => {
+                if let Some(request_id) = object.remove("request_id") {
+                    object.insert("requestId".into(), request_id);
+                }
+                object.insert("from".into(), json!(sender_name));
+                None
+            }
+            other => bail!(
+                "message must be a string or one of shutdown_request, shutdown_response, plan_approval_response (got {other:?})"
+            ),
+        };
+        (kind, color)
+    };
+    let mailbox = MailboxMessage {
+        from: sender_name.to_owned(),
+        text: value.to_string(),
+        timestamp: super::task_store::iso_timestamp(),
+        color,
+        // Protocol messages are one machine-readable sentence; a summary
+        // preview would be a second, redundant line.
+        summary: None,
+    };
+    store.write_to_mailbox(to, &mailbox, team_name)?;
+    let label = match kind.as_str() {
+        "shutdown_request" => "Shutdown request",
+        "shutdown_response" => "Shutdown response",
+        _ => "Plan approval response",
+    };
+    Ok(Object::new()
+        .set("success", true)
+        .set("message", format!("{label} sent to {to}"))
+        .to_compact_string())
 }
 
 /// `SendMessageTool`'s text-message routes: a direct message to one teammate's
@@ -985,16 +1099,21 @@ pub fn send_message(
     // `z.object`, and `backfillObservableInput` tolerates the extra keys the
     // legacy UI writes, so unknown keys are ignored rather than rejected.
     let to = validate_send_message(input)?;
-    let content = input
-        .get("message")
-        .and_then(Value::as_str)
-        .context("tool requires string message")?;
+    let team_name = resolve_team_name(context, identity);
+    let sender_name = identity.sender_name();
+    let message = input.get("message").context("tool requires message")?;
+    // `validate_send_message` has already accepted the three protocol objects
+    // and the caller-to-lead/response constraints. A non-string message is
+    // therefore one of them: write its JSON to the recipient's mailbox. The
+    // old code fell straight through to `as_str()` and reported "tool requires
+    // string message", so shutdown/plan-approval replies could never be sent.
+    let Some(content) = message.as_str() else {
+        return send_structured_message(store, &to, &team_name, &sender_name, identity, message);
+    };
     let summary = input
         .get("summary")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let team_name = resolve_team_name(context, identity);
-    let sender_name = identity.sender_name();
     if to == "*" {
         return broadcast(
             store,
@@ -1948,6 +2067,187 @@ mod tests {
         // is released after each write.
         assert!(store.read_mailbox("nobody", "core").is_empty());
         assert!(!lock_path(&path).exists());
+    }
+
+    fn team_context() -> TeamContext {
+        TeamContext {
+            team_name: Some("core".into()),
+            ..Default::default()
+        }
+    }
+
+    fn lead() -> TeamIdentity {
+        TeamIdentity {
+            agent_name: Some("team-lead".into()),
+            team_name: Some("core".into()),
+            color: Some("red".into()),
+            ..Default::default()
+        }
+    }
+
+    fn researcher() -> TeamIdentity {
+        TeamIdentity {
+            agent_name: Some("researcher".into()),
+            team_name: Some("core".into()),
+            ..Default::default()
+        }
+    }
+
+    /// The last protocol message written to `agent`'s inbox.
+    fn mailbox_json(store: &TeamStore, agent: &str) -> Value {
+        let messages = store.read_mailbox(agent, "core");
+        let entry = messages
+            .last()
+            .unwrap_or_else(|| panic!("{agent} inbox is empty"));
+        let text = entry
+            .get("text")
+            .and_then(Json::as_str)
+            .expect("mailbox text is a string");
+        serde_json::from_str(text).expect("protocol message text is JSON")
+    }
+
+    /// `SendMessage`'s structured arm is advertised in the description as the
+    /// way to answer a shutdown/plan-approval protocol message. The executor
+    /// used to require `message` to be a string unconditionally, so every one
+    /// of those calls failed with "tool requires string message". Each protocol
+    /// shape now becomes the JSON `text` the recipient reads.
+    #[test]
+    fn structured_protocol_messages_are_written_to_the_recipient_inbox() {
+        let (_dir, store) = store();
+
+        // Lead -> teammate: a shutdown request carries the id the responder
+        // echoes, and the sender for `is_shutdown_request`.
+        let result = send_message(
+            &store,
+            &team_context(),
+            &lead(),
+            &json!({"to": "researcher", "message": {"type": "shutdown_request", "reason": "done"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap()["success"],
+            json!(true)
+        );
+        let request = mailbox_json(&store, "researcher");
+        assert_eq!(request["type"], json!("shutdown_request"));
+        assert_eq!(request["from"], json!("team-lead"));
+        assert_eq!(request["reason"], json!("done"));
+        let request_id = request["requestId"]
+            .as_str()
+            .expect("a shutdown request gets an id");
+        assert!(request_id.starts_with("shutdown-"), "{request_id}");
+        assert!(
+            request_id.ends_with("@researcher@core"),
+            "the id names the target agent: {request_id}"
+        );
+        // The entry itself is the shutdown-request shape (color, no summary).
+        let entries = store.read_mailbox("researcher", "core");
+        let entry = &entries[0];
+        assert_eq!(entry.get("color").and_then(Json::as_str), Some("red"));
+        assert_eq!(entry.get("summary"), None);
+
+        // Teammate -> lead: the response echoes that id under the protocol's
+        // camelCase spelling and names the responder.
+        let result = send_message(
+            &store,
+            &team_context(),
+            &researcher(),
+            &json!({"to": "team-lead", "message": {
+                "type": "shutdown_response",
+                "request_id": request_id,
+                "approve": true
+            }}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap()["success"],
+            json!(true)
+        );
+        let response = mailbox_json(&store, "team-lead");
+        assert_eq!(response["type"], json!("shutdown_response"));
+        assert_eq!(response["requestId"], json!(request_id));
+        assert_eq!(response["approve"], json!(true));
+        assert_eq!(response["from"], json!("researcher"));
+
+        // Lead -> teammate: a plan approval response is delivered the same way.
+        send_message(
+            &store,
+            &team_context(),
+            &lead(),
+            &json!({"to": "researcher", "message": {
+                "type": "plan_approval_response",
+                "request_id": "plan-1@researcher@core",
+                "approve": false,
+                "feedback": "add error handling"
+            }}),
+        )
+        .unwrap();
+        let approval = mailbox_json(&store, "researcher");
+        assert_eq!(approval["type"], json!("plan_approval_response"));
+        assert_eq!(approval["requestId"], json!("plan-1@researcher@core"));
+        assert_eq!(approval["approve"], json!(false));
+        assert_eq!(approval["feedback"], json!("add error handling"));
+        assert_eq!(approval["from"], json!("team-lead"));
+    }
+
+    /// An object that is not one of the three protocol messages is a type
+    /// error naming the accepted shapes, not a silently accepted no-op.
+    #[test]
+    fn unknown_structured_message_types_are_rejected() {
+        let (_dir, store) = store();
+        let error = send_message(
+            &store,
+            &team_context(),
+            &lead(),
+            &json!({"to": "researcher", "message": {"type": "idle_notification"}}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("message must be a string or one of shutdown_request"),
+            "{error}"
+        );
+        assert!(store.read_mailbox("researcher", "core").is_empty());
+    }
+
+    /// The advertised response schemas mark `request_id`/`approve` required; the
+    /// validator now rejects their absence instead of delivering a reply the
+    /// receiver cannot correlate.
+    #[test]
+    fn structured_responses_require_their_schema_fields() {
+        let (_dir, store) = store();
+        let error = send_message(
+            &store,
+            &team_context(),
+            &researcher(),
+            &json!({"to": "team-lead", "message": {
+                "type": "shutdown_response",
+                "approve": true
+            }}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("request_id is required for shutdown_response"),
+            "{error}"
+        );
+        let error = send_message(
+            &store,
+            &team_context(),
+            &lead(),
+            &json!({"to": "researcher", "message": {
+                "type": "plan_approval_response",
+                "request_id": "plan-1@researcher@core"
+            }}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("approve is required for plan_approval_response"),
+            "{error}"
+        );
+        assert!(store.read_mailbox("team-lead", "core").is_empty());
+        assert!(store.read_mailbox("researcher", "core").is_empty());
     }
 
     #[test]

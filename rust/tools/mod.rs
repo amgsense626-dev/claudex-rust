@@ -2521,21 +2521,23 @@ pub fn definitions_advertised_for_with_tool_search(
     swarms_enabled: bool,
     interactive: bool,
     enable_tasks_env: Option<String>,
-    _tool_search_enabled: bool,
+    tool_search_enabled: bool,
 ) -> Vec<ToolDefinition> {
     let (config_enabled, powershell_enabled) = optional_tool_gates_from_process();
-    definitions_advertised_for_gated(
+    definitions_advertised_for_gated_with_tool_search(
         swarms_enabled,
         interactive,
         enable_tasks_env,
         config_enabled,
         powershell_enabled,
+        tool_search_enabled,
     )
 }
 
 /// Every gate stated as an argument — the only place in this family where all
 /// five axes are simultaneously controllable, which is what makes the
 /// `Config`/`PowerShell` wiring testable without touching `USER_TYPE`.
+#[allow(dead_code)] // test-only wrapper: the live path calls the _with_tool_search form
 pub fn definitions_advertised_for_gated(
     swarms_enabled: bool,
     interactive: bool,
@@ -2643,20 +2645,22 @@ pub fn definitions_candidate_for_with_tool_search(
     swarms_enabled: bool,
     interactive: bool,
     enable_tasks_env: Option<String>,
-    _tool_search_enabled: bool,
+    tool_search_enabled: bool,
 ) -> Vec<ToolDefinition> {
     let (config_enabled, powershell_enabled) = optional_tool_gates_from_process();
-    definitions_candidate_for_gated(
+    definitions_candidate_for_gated_with_tool_search(
         swarms_enabled,
         interactive,
         enable_tasks_env,
         config_enabled,
         powershell_enabled,
+        tool_search_enabled,
     )
 }
 
 /// [`definitions_candidate_for`] with both `Config`/`PowerShell` gate inputs
 /// pinned.
+#[allow(dead_code)] // test-only wrapper: the live path calls the _with_tool_search form
 pub fn definitions_candidate_for_gated(
     swarms_enabled: bool,
     interactive: bool,
@@ -4614,6 +4618,14 @@ impl LocalTools {
     fn execute_tool_search(&self, call: &ToolCall) -> Result<String> {
         let mut local_definitions = definitions();
         local_definitions.push(lsp_tool::definition());
+        // The cron trio is appended to the advertised set AFTER `definitions()`
+        // by `cron::append_advertised` (`main.rs`), so it is absent from the
+        // base table above. Without this lookup every cron name fell through
+        // the `definition == None` arm: empty description, `deferred == false`,
+        // and therefore invisible to keyword search even though the tool
+        // declares `shouldDefer: true`. Selecting one by exact name still
+        // worked, which is what hid the gap.
+        local_definitions.extend(cron::advertised_definitions());
         let mut pool: Vec<tool_search::SearchableTool> = Vec::new();
         for name in self.advertised_tool_names() {
             if name == tool_search::TOOL_SEARCH_TOOL_NAME {
@@ -7297,6 +7309,36 @@ mod tests {
             );
             assert_eq!(tool_search_enabled_for_session(), pinned);
         }
+
+        /// The two `_with_tool_search` wrappers promise that the verdict is a
+        /// function of their arguments alone. They used to drop the argument
+        /// and re-read the session environment through the `_gated` helpers, so
+        /// an explicit `false` still advertised `ToolSearch` when the process
+        /// verdict was on (and an explicit `true` omitted it when off). Asking
+        /// for both spellings in one process makes the defect deterministic
+        /// regardless of the ambient environment.
+        #[test]
+        fn explicit_tool_search_wrappers_honour_their_argument() {
+            for (off, on) in [
+                (
+                    definitions_advertised_for_with_tool_search(false, false, None, false),
+                    definitions_advertised_for_with_tool_search(false, false, None, true),
+                ),
+                (
+                    definitions_candidate_for_with_tool_search(false, false, None, false),
+                    definitions_candidate_for_with_tool_search(false, false, None, true),
+                ),
+            ] {
+                assert!(
+                    !has_tool_search(&off),
+                    "explicit false must omit ToolSearch"
+                );
+                assert!(
+                    has_tool_search(&on),
+                    "explicit true must advertise ToolSearch"
+                );
+            }
+        }
     }
 
     /// The Agent tool must be reachable through the executor's own surface, not
@@ -8101,6 +8143,37 @@ mod tests {
             "ToolSearch must dispatch, not bail: {}",
             invalid.content
         );
+    }
+
+    /// The cron trio reaches the advertised pool through
+    /// `cron::append_advertised`, not through `definitions()`. The local
+    /// executor builds its search pool from `definitions()` plus LSP, so a cron
+    /// name used to land in the `definition == None` arm with an empty
+    /// description and `deferred == false`: keyword search (which only scans
+    /// deferred tools) could never find it, although `select:` could. The tool
+    /// declares `shouldDefer: true`, so the hint/description must be in the
+    /// pool too.
+    #[test]
+    fn cron_tools_are_keyword_searchable_through_local_tools() {
+        let (_dir, mut tools) = tools();
+        tools.set_advertised_tools(vec![
+            "Read".to_owned(),
+            cron::CRON_CREATE_TOOL_NAME.to_owned(),
+        ]);
+        let result = tools.execute(&call(
+            "cron",
+            tool_search::TOOL_SEARCH_TOOL_NAME,
+            json!({"query": "cron", "max_results": 5}),
+        ));
+        assert!(!result.is_error, "{}", result.content);
+        let result: Value = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(
+            result["matches"],
+            json!([cron::CRON_CREATE_TOOL_NAME]),
+            "the deferred cron tool must be keyword-searchable: {}",
+            result["matches"]
+        );
+        assert_eq!(result["total_deferred_tools"], json!(1));
     }
 
     /// `searchHint` (`src/Tool.ts:378`) is the curated capability phrase

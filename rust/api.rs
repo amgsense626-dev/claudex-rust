@@ -4151,8 +4151,20 @@ fn merge_extra_body_params(wire_body: &mut Value, extra: &serde_json::Map<String
             }
         }
     }
-    if let Some(speed) = built_speed {
-        body.insert("speed".to_owned(), speed);
+    match built_speed {
+        // The transport wrote fast mode, so its value wins over the operator's
+        // copy: legacy re-emits `speed` after the spread when it wrote one.
+        Some(speed) => {
+            body.insert("speed".to_owned(), speed);
+        }
+        // No fast mode: the operator's `speed` is the only one, and legacy's
+        // spread puts it on the wire. Dropping it here silently downgraded an
+        // operator-configured fast request to standard.
+        None => {
+            if let Some(speed) = extra.get("speed") {
+                body.insert("speed".to_owned(), speed.clone());
+            }
+        }
     }
 }
 
@@ -4988,11 +5000,16 @@ impl ApiClient {
         }
         let bytes = read_response_cancelable(response, cancel).ok()?;
         let listing = serde_json::from_slice::<Value>(&bytes).ok()?;
-        let row = listing["data"]
-            .as_array()?
-            .iter()
-            .find(|m| m["id"].as_str() == Some(model))?;
-        Some(crate::deployment_limits::parse_model_row(row))
+        let data = listing["data"].as_array()?;
+        if let Some(row) = data.iter().find(|m| m["id"].as_str() == Some(model)) {
+            return Some(crate::deployment_limits::parse_model_row(row));
+        }
+        // The requested id is an alias the listing does not name (a proxy such
+        // as `scnet/SCNet-Max` routed to one backend). Adopt the published
+        // window/output only when EVERY row agrees; a heterogeneous listing
+        // says nothing about the alias.
+        let uniform = crate::deployment_limits::uniform_limits(data);
+        (uniform.context_window.is_some() || uniform.max_output.is_some()).then_some(uniform)
     }
 
     pub fn credential_refresher(&self) -> Option<CredentialRefresher> {
@@ -9968,6 +9985,37 @@ pub(crate) fn provider_sse_error(data: &str) -> anyhow::Error {
     ))
 }
 
+/// The largest frame one SSE stream may accumulate before it is rejected.
+const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Bytes one accumulating frame occupies, including the newline each `data:`
+/// line contributes when the frame is later joined for the parser.
+///
+/// `SseDecoder::data` stores one entry per `data:` line and the frame handed to
+/// the parser is `data.join("\n")`: N lines occupy `sum(len) + (N - 1)` bytes.
+/// Counting only the string bodies (the pre-fix accounting) let a peer pad one
+/// frame with arbitrarily many EMPTY `data:` lines — each holds no bytes but
+/// still costs a `String` header and a newline in the joined payload — so the
+/// 1 MiB ceiling never fired and the vector grew without bound. Counting the
+/// separators closes that hole.
+fn accumulated_sse_frame_bytes<'a>(
+    pending: usize,
+    event: Option<&str>,
+    data: impl IntoIterator<Item = &'a str>,
+) -> usize {
+    let mut lines = 0usize;
+    let mut total = pending.saturating_add(event.map_or(0, str::len));
+    for line in data {
+        total = total.saturating_add(line.len());
+        lines = lines.saturating_add(1);
+    }
+    if lines > 0 {
+        total.saturating_add(lines.saturating_sub(1))
+    } else {
+        total
+    }
+}
+
 /// Incremental SSE decoder: event boundaries are blank lines, not network reads.
 ///
 /// Both fields of [`SseFrame`] are accumulated across `push` calls, so a split
@@ -10024,11 +10072,12 @@ impl SseDecoder {
         if cursor > 0 {
             self.pending.drain(..cursor);
         }
-        if self.pending.len()
-            + self.event.as_ref().map_or(0, String::len)
-            + self.data.iter().map(String::len).sum::<usize>()
-            > 1024 * 1024
-        {
+        let accumulated = accumulated_sse_frame_bytes(
+            self.pending.len(),
+            self.event.as_deref(),
+            self.data.iter().map(String::as_str),
+        );
+        if accumulated > MAX_SSE_FRAME_BYTES {
             bail!("provider SSE frame exceeds 1 MiB");
         }
         Ok(frames)
@@ -12375,6 +12424,31 @@ mod tests {
         decoder.push(b"data: [DONE]").unwrap();
         assert!(decoder.flush_terminator().is_some());
         assert!(decoder.flush_terminator().is_none());
+    }
+
+    /// A frame made only of empty `data:` lines used to evade the 1 MiB
+    /// ceiling: the accounting summed the string bodies (all zero) and ignored
+    /// that both the decoder's `data` vector and the joined payload still grow
+    /// by one entry/newline per line, so a peer could pad a single frame
+    /// without bound.
+    #[test]
+    fn empty_data_lines_cannot_pad_past_the_sse_frame_cap() {
+        assert_eq!(
+            accumulated_sse_frame_bytes(0, None, std::iter::repeat_n("", MAX_SSE_FRAME_BYTES + 1)),
+            MAX_SSE_FRAME_BYTES,
+            "N empty lines join to N - 1 separator bytes"
+        );
+        assert!(
+            accumulated_sse_frame_bytes(0, None, std::iter::repeat_n("", MAX_SSE_FRAME_BYTES + 2))
+                > MAX_SSE_FRAME_BYTES
+        );
+        // End to end: the decoder rejects the padded frame instead of buffering
+        // it. Before the fix this push returned `Ok` with a `data` vector of
+        // over a million empty strings.
+        let mut decoder = SseDecoder::default();
+        let wire = "data:\n".repeat(MAX_SSE_FRAME_BYTES + 2);
+        let error = decoder.push(wire.as_bytes()).unwrap_err().to_string();
+        assert!(error.contains("frame exceeds"), "{error}");
     }
 
     /// Regression for the decoder's old per-line `drain`: it moved the whole
@@ -22453,6 +22527,32 @@ mod proxy_tests {
             wire.get("speed"),
             None,
             "no fast mode and no operator speed leaves the field absent: {wire}"
+        );
+    }
+
+    /// Legacy spreads the operator's fields last and only re-emits `speed`
+    /// when THIS transport wrote one (fast mode). With no fast mode the
+    /// operator's value is therefore the only one and must reach the wire;
+    /// when fast mode wrote `fast`, that value wins.
+    #[test]
+    fn operator_speed_survives_unless_fast_mode_wrote_one() {
+        let mut extra = serde_json::Map::new();
+        extra.insert("speed".to_owned(), json!("standard"));
+
+        let mut wire = json!({"model": "m"});
+        merge_extra_body_params(&mut wire, &extra);
+        assert_eq!(
+            wire["speed"],
+            json!("standard"),
+            "the operator's speed is the only one, so it must survive the merge: {wire}"
+        );
+
+        let mut wire = json!({"model": "m", "speed": "fast"});
+        merge_extra_body_params(&mut wire, &extra);
+        assert_eq!(
+            wire["speed"],
+            json!("fast"),
+            "a transport-written speed is re-emitted after the spread and wins: {wire}"
         );
     }
 }

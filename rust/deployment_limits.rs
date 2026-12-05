@@ -214,6 +214,29 @@ pub(crate) fn parse_model_row(row: &Value) -> DeploymentLimits {
     }
 }
 
+/// One window for a listing whose exact model id is absent.
+///
+/// OpenAI-compatible gateways and local proxies often accept arbitrary alias
+/// ids (`scnet/SCNet-Max`, `raccoon/sn-deepseek-...`) and route them to a
+/// single backend; their `/models` rows then describe the backend, not the
+/// alias. Only a UNIFORM window across every published row is safe to adopt —
+/// a heterogeneous listing says nothing about an unknown id. Returns `None`
+/// when the listing is empty, mixed, or publishes no window.
+pub(crate) fn uniform_limits(rows: &[Value]) -> DeploymentLimits {
+    let parsed = rows.iter().map(parse_model_row).collect::<Vec<_>>();
+    // Every row must publish the field: one silent row means the listing is
+    // not uniform, and adopting the others would invent a fact.
+    let uniform = |values: Vec<Option<u64>>| -> Option<u64> {
+        let values = values.into_iter().collect::<Option<Vec<_>>>()?;
+        let first = *values.first()?;
+        values.iter().all(|value| *value == first).then_some(first)
+    };
+    DeploymentLimits {
+        context_window: uniform(parsed.iter().map(|limits| limits.context_window).collect()),
+        max_output: uniform(parsed.iter().map(|limits| limits.max_output).collect()),
+    }
+}
+
 /// Cache root for discovered deployment limits.
 pub(crate) fn cache_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("cache").join("deployment-limits")
@@ -353,6 +376,29 @@ pub(crate) fn snapshot() -> BTreeMap<(String, String), DeploymentLimits> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_uniform_listing_describes_an_alias_but_a_mixed_one_does_not() {
+        let one_m = |id: &str| serde_json::json!({"id": id, "context_window": 1_000_000});
+        assert_eq!(
+            uniform_limits(&[one_m("a"), one_m("b")]).context_window,
+            Some(1_000_000)
+        );
+        assert_eq!(
+            uniform_limits(&[
+                one_m("a"),
+                serde_json::json!({"id": "b", "context_window": 128_000})
+            ])
+            .context_window,
+            None,
+            "mixed windows must not be applied to an alias"
+        );
+        assert_eq!(uniform_limits(&[]).context_window, None);
+        assert_eq!(
+            uniform_limits(&[serde_json::json!({"id": "a"})]).context_window,
+            None
+        );
+    }
 
     #[test]
     fn every_published_window_spelling_is_read() {

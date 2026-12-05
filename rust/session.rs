@@ -1599,6 +1599,10 @@ impl Session {
         self.rich_history = aligned[..boundaries[message_count]].to_vec();
         self.resumed_history_len = self.resumed_history_len.min(self.rich_history.len());
         self.messages.truncate(message_count);
+        // The saved usage described the removed assistant turn; a later resume
+        // would re-seed it and make the proactive check compact a shortened
+        // conversation.
+        self.metadata.last_usage = None;
 
         // Drop replacement records for tool_use ids this rewind removed. The
         // budget treats a recorded id as FROZEN ("already replaced"), so a
@@ -3050,8 +3054,16 @@ pub fn replay_history_for_provider(
             requested_provider
         );
     }
-    if contains_unreplayable_reasoning(rich) && history_alignment(messages, rich).is_none() {
-        bail!("rich session history with reasoning is not aligned with visible turns");
+    if contains_unreplayable_reasoning(rich)
+        && history_alignment_allow_trailing_internal(messages, rich).is_none()
+    {
+        // Divergence is recoverable, not fatal. A mid-session `/effort` change
+        // can append a reasoning-only row after the last visible turn, and a
+        // text-only turn can leave the two tracks differently shaped. Bailing
+        // here rejected EVERY later message in the session; replaying the
+        // canonical text track (the same fallback every other divergence uses)
+        // keeps the conversation usable and drops only unreplayable reasoning.
+        return Ok(reconcile_rich_history(messages, rich));
     }
     let aligned = reconcile_rich_history(messages, rich);
     if saved_provider.is_some_and(|saved| saved != requested_provider)
@@ -10042,6 +10054,42 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("signature metadata"));
+    }
+
+    /// A reasoning row that no longer matches the visible transcript (an
+    /// effort change, or a text-only turn) must not brick the session: replay
+    /// the text track instead of failing every subsequent request.
+    #[test]
+    fn misaligned_chat_reasoning_falls_back_to_text_instead_of_failing() {
+        let messages = vec![
+            Message::user("question"),
+            Message::assistant("answer".into()),
+        ];
+        let rich = vec![
+            RichMessage::user("question"),
+            RichMessage {
+                is_meta: None,
+                role: "assistant".into(),
+                content: vec![
+                    ContentBlock::Reasoning("private chain".into()),
+                    ContentBlock::Text("a different visible answer".into()),
+                ],
+            },
+        ];
+        let replayed = replay_history_for_provider(
+            &messages,
+            &rich,
+            Some(ApiFormat::Openai),
+            ApiFormat::Openai,
+        )
+        .expect("misalignment must fall back, not fail");
+        assert_eq!(replayed.len(), 2);
+        assert!(replayed.iter().all(|message| {
+            message
+                .content
+                .iter()
+                .all(|block| matches!(block, ContentBlock::Text(_)))
+        }));
     }
 
     #[test]

@@ -6537,6 +6537,12 @@ fn handle_action(
                 session_is_non_interactive(options, io::stdout().is_terminal()),
             );
             registry.history = history;
+            // The batches recorded for the conversation being replaced do not
+            // describe the resumed transcript, and they are aligned to human
+            // turns rather than to message ids. Drop them so the reminder
+            // counters start from "nothing recorded", as they do on a fresh
+            // process, instead of splicing old tags onto new turns.
+            registry.turn_history.clear();
             registry
                 .instructions_tracker
                 .reset_eager(agents::InstructionsLoadReason::SessionStart);
@@ -7406,6 +7412,15 @@ fn handle_action(
             }
             *messages = session.messages.clone();
             registry.history = session.replay_history_for_provider(client.api_format())?;
+            // The tag log is aligned to the newest human turns; truncating the
+            // history would move those turns under batches recorded for the
+            // turns just removed. Reset rather than misattribute.
+            registry.turn_history.clear();
+            // The usage snapshot described the turns this rewind removed; a
+            // stale value makes the next proactive check compact a
+            // conversation the user just rewound.
+            registry.last_usage = None;
+            registry.last_input_tokens = None;
             state.save()?;
             println!("Rewound session to {count} messages.");
             Ok(())
@@ -7562,6 +7577,10 @@ fn handle_action(
             registry.prompt_usage = Default::default();
             registry.last_usage = None;
             registry.last_input_tokens = None;
+            // The attachment tag log described the conversation just discarded;
+            // aligning it against the new one would attach old session tags to
+            // the fresh turns' counters.
+            registry.turn_history.clear();
             bind_queue_audit(queue, state);
             if state.locator.is_none() {
                 bind_session_task_outputs(registry, state)?;
@@ -7842,13 +7861,31 @@ fn input_tokens_from_usage(usage: Option<&serde_json::Value>) -> Option<u64> {
 /// first turn, or a wire that omits it), fall back to the local estimator rather
 /// than reporting zero, which would suppress compaction entirely.
 fn context_tokens_in_use(registry: &ToolRegistry, conversation: &[RichMessage]) -> i64 {
-    registry
+    let Some(tokens) = registry
         .last_usage
         .as_ref()
         .map(crate::attachments::token_count_from_usage)
         .filter(|tokens| *tokens > 0)
         .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX))
-        .unwrap_or_else(|| compact::estimate_rich_messages_tokens(conversation))
+    else {
+        return compact::estimate_rich_messages_tokens(conversation);
+    };
+    // `tokenCountWithEstimation` (`tokens.ts:214-261`, the input
+    // `autoCompact.ts:225` reads) is the newest response's full context PLUS a
+    // rough estimate of every message appended after it. This port's usage is
+    // not attached to a message, but every provider response is an assistant
+    // turn, so the last assistant turn is that boundary: the prompt,
+    // attachments and tool results that follow it have not been billed yet and
+    // must be estimated on top of the reported usage. Returning the usage alone
+    // (the previous shape) undercounted by exactly the new turn's bytes, so the
+    // proactive check ran against the PREVIOUS request's context and could send
+    // one over-threshold request before compacting.
+    let tail_start = conversation
+        .iter()
+        .rposition(|message| message.role == "assistant")
+        .map_or(0, |index| index.saturating_add(1));
+    let tail = compact::estimate_rich_messages_tokens(&conversation[tail_start..]);
+    tokens.saturating_add(tail)
 }
 
 /// Transcript path for a session, used for the `read the full transcript at:`
@@ -8140,6 +8177,12 @@ fn apply_rewind_request(
             }
             *messages = session.messages.clone();
             registry.history = session.replay_history_for_provider(client.api_format())?;
+            // Rewinding truncates the newest turns; the batch recorded for each
+            // removed turn would otherwise be zipped onto an older human turn.
+            registry.turn_history.clear();
+            registry.last_usage = None;
+            registry.last_input_tokens = None;
+            session.metadata.last_usage = None;
             state.session = Some(session);
             if let Err(error) = state.save() {
                 state.session = Some(original);
@@ -8240,6 +8283,12 @@ fn apply_rewind_request(
     }
     *messages = session.messages.clone();
     registry.history = session.replay_history_for_provider(client.api_format())?;
+    // Suffix compaction replaced the newest (non-meta) turns with a summary:
+    // the tag log and the usage snapshot both described the removed tail.
+    registry.turn_history.clear();
+    registry.last_usage = None;
+    registry.last_input_tokens = None;
+    session.metadata.last_usage = None;
     state.session = Some(session);
     if let Err(error) = state.save() {
         state.session = Some(original);
@@ -24007,6 +24056,65 @@ mod command_queue_turn_tests {
             // behind in bare/remote mode.
             session_memory: session_memory::SessionMemoryRuntime::disabled(),
         }
+    }
+
+    /// `context_tokens_in_use` must be `tokenCountWithEstimation`: the last
+    /// response's usage plus an estimate of everything appended after it
+    /// (`tokens.ts:214-261`, the figure `autoCompact.ts:225` compares). Returning
+    /// the usage alone let the proactive check run against the previous
+    /// request's context, so a turn whose prompt/attachments pushed it over the
+    /// threshold was sent before compaction was considered.
+    #[test]
+    fn context_tokens_in_use_estimates_the_tail_after_the_last_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = test_registry(dir.path());
+        let conversation = vec![
+            RichMessage::user("an earlier prompt"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![api::ContentBlock::Text("an earlier answer".into())],
+                is_meta: None,
+            },
+            RichMessage::user("the new prompt the usage does not cover"),
+        ];
+
+        // No reported usage: the whole conversation is estimated.
+        registry.last_usage = None;
+        assert_eq!(
+            context_tokens_in_use(&registry, &conversation),
+            compact::estimate_rich_messages_tokens(&conversation)
+        );
+
+        // With usage, the estimate covers only the messages after the last
+        // assistant turn, and is ADDED to the response total.
+        registry.last_usage = Some(serde_json::json!({
+            "input_tokens": 1_000,
+            "cache_read_input_tokens": 500,
+            "output_tokens": 100,
+        }));
+        let tail = compact::estimate_rich_messages_tokens(&conversation[2..]);
+        assert!(tail > 0, "the new prompt must contribute tokens");
+        assert_eq!(
+            context_tokens_in_use(&registry, &conversation),
+            1_600 + tail,
+            "the tail after the last response must be estimated on top of usage"
+        );
+    }
+
+    /// Every action that replaces or truncates the provider transcript must
+    /// also drop the process-local attachment tag log: it is aligned to the
+    /// current history's human turns, so keeping it re-attributes the old
+    /// session's reminders to the new turns. The four sites are `/clear`,
+    /// `/resume`, `/rewind` and the interactive rewind picker.
+    #[test]
+    fn session_boundaries_clear_the_attachment_turn_history() {
+        // Normalize CRLF: a Windows checkout must not make this count zero.
+        let src = include_str!("main.rs").replace("\r\n", "\n");
+        let sites = src.matches("registry.turn_history.clear();").count();
+        assert!(
+            sites >= 5,
+            "each transcript-replacing action must clear the tag log; found {sites} site(s)"
+        );
     }
 
     /// `inputModes`: exactly one leading `!` selects bash mode; the second is
