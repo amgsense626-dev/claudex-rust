@@ -1825,12 +1825,15 @@ fn read_file(path: &Path) -> SettingsFile {
 /// `~/.claudex` (or `$CLAUDEX_CONFIG_DIR`) — the writable Rust home. `None`
 /// only when neither the variable nor a home directory is available.
 pub fn claudex_home() -> Option<PathBuf> {
-    env::var_os("CLAUDEX_CONFIG_DIR")
+    // Normalise exactly once: the previous chain normalised the env-derived
+    // path and then passed it through `map(normalize_path_nfc)` a second time,
+    // doubling the NFC tables walk on a function every startup config read
+    // calls.
+    let raw = env::var_os("CLAUDEX_CONFIG_DIR")
         .map(PathBuf::from)
         .filter(|value| !value.as_os_str().is_empty())
-        .map(|value| normalize_path_nfc(&value))
-        .or_else(|| home_dir().map(|home| home.join(".claudex")))
-        .map(|value| normalize_path_nfc(&value))
+        .or_else(|| home_dir().map(|home| home.join(".claudex")))?;
+    Some(normalize_path_nfc(&raw))
 }
 
 /// Where a corrupt config file is backed up when no home could be resolved at
@@ -7652,7 +7655,13 @@ pub fn filter_default_values(
     serde_json::Value::Object(filtered)
 }
 
-/// Backup file names for a config file, newest first (timestamps sort).
+/// Backup file names for a config file, newest first.
+///
+/// Sorted by the parsed timestamp rather than by the name string: a
+/// lexicographic sort puts `….backup.10` before `….backup.9`, so pruning could
+/// delete the newest backup whenever the timestamps differ in digit count.
+/// Equal timestamps fall back to descending name order for determinism, and a
+/// non-numeric suffix sorts last (oldest) so it is pruned first.
 pub fn backup_names(entries: &[String], file_base: &str) -> Vec<String> {
     let prefix = format!("{file_base}.backup.");
     let mut names: Vec<String> = entries
@@ -7660,8 +7669,11 @@ pub fn backup_names(entries: &[String], file_base: &str) -> Vec<String> {
         .filter(|name| name.starts_with(&prefix))
         .cloned()
         .collect();
-    names.sort();
-    names.reverse();
+    names.sort_by(|left, right| {
+        let left_ts = backup_timestamp(left, file_base);
+        let right_ts = backup_timestamp(right, file_base);
+        right_ts.cmp(&left_ts).then_with(|| right.cmp(left))
+    });
     names
 }
 
@@ -7758,20 +7770,27 @@ pub fn load_global_config(
 ) -> GlobalConfigLoad {
     let contents = match fs::read_to_string(file) {
         Ok(contents) => contents,
-        Err(_) => {
-            let mut messages = Vec::new();
-            if let Some(backup) = find_most_recent_backup(backup_dir, file) {
-                messages.push(format!(
-                    "Claudex configuration file not found at: {}\nA backup file exists at: {}\nYou can manually restore it by running: cp \"{}\" \"{}\"",
-                    file.display(),
-                    backup.display(),
-                    backup.display(),
-                    file.display()
-                ));
-            }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A genuinely missing file keeps the ENOENT contract: defaults plus
+            // a pointer to a backup when one exists.
             return GlobalConfigLoad {
                 config: defaults.clone(),
-                messages,
+                messages: missing_config_messages(file, backup_dir),
+                corrupted: false,
+                backup_created: None,
+            };
+        }
+        Err(error) => {
+            // A permissions/lock/directory error is not "not found": reporting
+            // the missing-file notice (and its restore hint) would send the
+            // user looking in the wrong place. Same recover-to-defaults
+            // contract as the typed reader in `read_native_settings_file`.
+            return GlobalConfigLoad {
+                config: defaults.clone(),
+                messages: vec![format!(
+                    "Claudex configuration file at {} could not be read: {error}",
+                    file.display()
+                )],
                 corrupted: false,
                 backup_created: None,
             };
@@ -8516,7 +8535,12 @@ pub fn run_startup_migrations_with_pending(
             ..MigrationRun::default()
         });
     }
-    let mut config = load_global_config(&file, &defaults, &backup, 0).config;
+    // One clock read for both the corrupted-backup name and the migrators'
+    // timestamps. Passing `0` here would name every damaged-backup copy
+    // `config.json.corrupted.0`, so a later, different corruption could
+    // overwrite the only copy of the earlier bytes.
+    let now_ms = now_millis();
+    let mut config = load_global_config(&file, &defaults, &backup, now_ms).config;
     // `getGlobalConfig` -> `migrateConfigFields` (`config.ts:1108-1113`). Legacy
     // applies this in memory on every read; persisting it is the version gate's
     // job below.
@@ -8533,10 +8557,6 @@ pub fn run_startup_migrations_with_pending(
         // Legacy's order (`src/main.tsx:328-341`), in-scope members only.
         // Each migrator swallows its own failure in legacy (`logError` inside
         // a `try`), so a broken one must not abort the rest.
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
         let facts = startup_eligibility_facts(paths);
         // `getProjectPathForConfig()` (`src/utils/config.ts:1624-1637`): the
         // canonical git root, else the resolved cwd. `canonical_git_root`
@@ -8886,7 +8906,10 @@ pub fn process_device_id() -> String {
                     let file = paths.claudex_home.join("config.json");
                     let backup = paths.claudex_home.join("backups");
                     let defaults = default_global_config();
-                    let mut config = load_global_config(&file, &defaults, &backup, 0).config;
+                    // A real clock stamp keeps a corrupted-backup copy from
+                    // colliding at `.corrupted.0` with an earlier, different one.
+                    let mut config =
+                        load_global_config(&file, &defaults, &backup, now_millis()).config;
                     let persisted = config
                         .get("userID")
                         .and_then(serde_json::Value::as_str)
@@ -14407,6 +14430,10 @@ mod tests {
             "config.json.backup.100".to_owned(),
             "config.json.backup.300".to_owned(),
             "config.json.backup.200".to_owned(),
+            // Digit-count mismatch: a string sort would put 9 before 10 and
+            // pruning would then discard the newer backup.
+            "config.json.backup.9".to_owned(),
+            "config.json.backup.10".to_owned(),
             "other.json.backup.999".to_owned(),
         ];
         let backups = backup_names(&names, "config.json");
@@ -14415,7 +14442,9 @@ mod tests {
             vec![
                 "config.json.backup.300",
                 "config.json.backup.200",
-                "config.json.backup.100"
+                "config.json.backup.100",
+                "config.json.backup.10",
+                "config.json.backup.9"
             ]
         );
         assert_eq!(
@@ -14524,6 +14553,39 @@ mod tests {
                 .iter()
                 .any(|message| message.contains("You can manually restore it by running")),
             "{:?}",
+            loaded.messages
+        );
+    }
+
+    #[test]
+    fn unreadable_global_config_reports_the_io_error_not_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("config.json");
+        let backup_dir = root.path().join("backups");
+        let defaults = default_global_config();
+
+        // A directory where the file should be makes `read_to_string` fail with
+        // a non-ENOENT error on every platform. That is not "the file is
+        // missing", and the missing-file notice would send the user to look for
+        // a backup instead of fixing the permissions/path.
+        fs::create_dir(&file).unwrap();
+        let loaded = load_global_config(&file, &defaults, &backup_dir, 1);
+        assert_eq!(loaded.config, defaults);
+        assert!(!loaded.corrupted);
+        assert!(
+            loaded
+                .messages
+                .iter()
+                .any(|message| message.contains("could not be read")),
+            "{:?}",
+            loaded.messages
+        );
+        assert!(
+            !loaded
+                .messages
+                .iter()
+                .any(|message| message.contains("not found")),
+            "an unreadable file must not be reported as missing: {:?}",
             loaded.messages
         );
     }
@@ -15130,6 +15192,35 @@ mod tests {
         // First launch must not create the file: writing defaults here would
         // pre-empt the startup path that owns that decision.
         assert!(!paths.claudex_home.join("config.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_migrations_stamp_corrupted_backups_with_a_real_clock() {
+        let root = std::env::temp_dir().join(format!(
+            "claudex-r6-startup-corrupt-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("claudex")).unwrap();
+        let paths = startup_paths(&root);
+        let file = paths.claudex_home.join("config.json");
+        fs::write(&file, "{truncated").unwrap();
+
+        let run = run_startup_migrations(&paths).unwrap();
+        assert!(run.config_present);
+        let backups = directory_names(&paths.backup_dir());
+        let corrupted: Vec<&String> = backups
+            .iter()
+            .filter(|name| name.starts_with("config.json.corrupted."))
+            .collect();
+        assert_eq!(corrupted.len(), 1, "{backups:?}");
+        assert_ne!(
+            corrupted[0].as_str(),
+            "config.json.corrupted.0",
+            "a real clock stamp is required so a later corruption cannot overwrite this copy"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

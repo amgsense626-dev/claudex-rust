@@ -91,6 +91,18 @@ const MCP_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// channel while no request is in flight.
 const MCP_MAX_PENDING_FRAMES: usize = 16;
 const MCP_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// How long one blocking WebSocket read may wait before the request loop
+/// re-checks its own deadline and cancellation flag.
+///
+/// tungstenite has no request timeout and `WebSocket::read` blocks until the
+/// peer sends a frame. Without a socket read timeout the `Instant::now() >=
+/// deadline` check in [`WsMcpClient::request_with_cancel`] is unreachable once
+/// the read starts, so a server that accepts the upgrade and then goes silent
+/// hangs an `initialize`/`tools/list`/`tools/call` forever. The socket gets this
+/// poll-sized read timeout and the loop treats the resulting
+/// `WouldBlock`/`TimedOut` as a poll tick, exactly as
+/// [`WsMcpClient::note_socket_error`] already documents.
+const MCP_WS_READ_POLL: Duration = Duration::from_millis(50);
 
 /// Default deadline for one MCP *tool* call, matching
 /// `DEFAULT_MCP_TOOL_TIMEOUT_MS` (effectively infinite -- ~27.8 hours). A tool
@@ -11053,6 +11065,31 @@ fn mcp_user_agent() -> String {
     )
 }
 
+/// Put a poll-sized read timeout on the TCP stream under a tungstenite socket.
+///
+/// `std::net::TcpStream::set_read_timeout` takes `&self`, so the socket can stay
+/// owned by the `WebSocket`; the TLS arm reaches the wrapped stream through
+/// `StreamOwned::sock`. The timeout belongs to the stream, not the request, so
+/// it only decides how often a blocked read returns to the request loop, which
+/// still enforces the real deadline and cancellation flag.
+fn set_ws_read_poll_timeout(
+    socket: &tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    timeout: Duration,
+) {
+    use tungstenite::stream::MaybeTlsStream;
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => {
+            let _ = stream.set_read_timeout(Some(timeout));
+        }
+        MaybeTlsStream::Rustls(stream) => {
+            let _ = stream.sock.set_read_timeout(Some(timeout));
+        }
+        // `MaybeTlsStream` is `#[non_exhaustive]`; a future stream kind keeps
+        // blocking reads and the deadline check stays at the loop boundary.
+        _ => {}
+    }
+}
+
 /// One newline-delimited JSON-RPC WebSocket transport, matching the legacy
 /// `ws` server type: text frames carry one JSON-RPC message each, and the
 /// client answers server-initiated requests.
@@ -11192,6 +11229,10 @@ impl WsMcpClient {
             .max_frame_size(Some(MCP_MAX_FRAME_BYTES));
         let (socket, _) = tungstenite::client::connect_with_config(builder, Some(config), 3)
             .with_context(|| format!("could not connect MCP WebSocket {}", name))?;
+        // The transport's own read timeout is a deadline, not a socket option;
+        // arm the stream so a silent peer cannot block past it (see
+        // [`MCP_WS_READ_POLL`]).
+        set_ws_read_poll_timeout(&socket, MCP_WS_READ_POLL);
         Ok(Self {
             name,
             socket,
@@ -11291,6 +11332,20 @@ impl WsMcpClient {
             }
             let message = match self.socket.read() {
                 Ok(message) => message,
+                // The socket's poll-sized read timeout elapsed: a normal tick for
+                // a request that is still early. Loop so the deadline and the
+                // cancellation flag above are re-evaluated instead of reporting a
+                // transport failure (or blocking forever) on a silent peer.
+                Err(tungstenite::Error::Io(io_error))
+                    if matches!(
+                        io_error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
                 Err(tungstenite::Error::ConnectionClosed) => {
                     self.remote_closed = true;
                     return Err(error(
@@ -14484,6 +14539,10 @@ impl McpRegistry {
         S: FnMut(Duration),
     {
         if self.reconnect_cancelled {
+            // A cancelled run has no in-flight attempt, so a `Pending` row left
+            // by an earlier iteration would claim one forever. Legacy's
+            // cancellation arms leave no `reconnectAttempt` on the connection.
+            self.reconnect.remove(server);
             return McpReconnectOutcome::Cancelled { attempts: 0 };
         }
         if self.is_disabled(server) {
@@ -14491,6 +14550,7 @@ impl McpRegistry {
                 server,
                 "Server is disabled, skipping automatic reconnection",
             );
+            self.reconnect.remove(server);
             return McpReconnectOutcome::Cancelled { attempts: 0 };
         }
         let max_attempts = policy.max_attempts.max(1);
@@ -14504,6 +14564,9 @@ impl McpRegistry {
                     server,
                     "Server disabled during reconnection, stopping retry",
                 );
+                // The previous iteration recorded `Pending`; this run is over,
+                // so that row must not outlive it.
+                self.reconnect.remove(server);
                 return McpReconnectOutcome::Cancelled {
                     attempts: attempt - 1,
                 };
@@ -14751,6 +14814,7 @@ impl McpRegistry {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if guard.reconnect_cancelled {
                     guard.reconnect_inflight.remove(server);
+                    guard.reconnect.remove(server);
                     return McpReconnectOutcome::Cancelled {
                         attempts: attempt.saturating_sub(1),
                     };
@@ -14761,6 +14825,8 @@ impl McpRegistry {
                         "Server disabled during reconnection, stopping retry",
                     );
                     guard.reconnect_inflight.remove(server);
+                    // The prior attempt left a `Pending` row; the run is over.
+                    guard.reconnect.remove(server);
                     return McpReconnectOutcome::Cancelled {
                         attempts: attempt - 1,
                     };
@@ -14782,11 +14848,11 @@ impl McpRegistry {
                         .reconnect_cancelled;
                     if cancelled {
                         let _ = client.close();
-                        registry
+                        let mut guard = registry
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .reconnect_inflight
-                            .remove(server);
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.reconnect_inflight.remove(server);
+                        guard.reconnect.remove(server);
                         return McpReconnectOutcome::Cancelled {
                             attempts: attempt.saturating_sub(1),
                         };
@@ -31593,6 +31659,80 @@ for line in sys.stdin:
         server.join().unwrap();
     }
 
+    /// A peer that completes the upgrade and then never replies must hit the
+    /// request deadline, not block the calling thread forever.
+    ///
+    /// tungstenite's `WebSocket::read` has no timeout of its own, so the old
+    /// loop could not reach its `Instant::now() >= deadline` check once the read
+    /// began: a silent `ws://` server hung `initialize` (and every later
+    /// request) indefinitely. The socket now carries a poll-sized read timeout
+    /// and the loop treats `WouldBlock`/`TimedOut` as a poll tick.
+    ///
+    /// The server holds the socket open until the test releases it (or three
+    /// seconds pass), so a regression fails the elapsed-time assertion instead
+    /// of hanging the suite.
+    #[test]
+    fn a_silent_websocket_peer_times_out_at_the_request_deadline() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let _env = crate::test_support::process_env_guard();
+        struct Guard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.1.take() {
+                        Some(value) => std::env::set_var(self.0, value),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+        let _guard = Guard("MCP_TIMEOUT", std::env::var_os("MCP_TIMEOUT"));
+        unsafe { std::env::set_var("MCP_TIMEOUT", "200") };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let Some(mut socket) = accept_mcp_websocket_with(stream, |_| {}) else {
+                return;
+            };
+            // Consume `initialize`, then stay silent. The bounded wait is a
+            // safety net for a broken client: it fails the elapsed check rather
+            // than wedging `server.join()`.
+            let _ = socket.read();
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            drop(socket);
+        });
+        let config = WsServerConfig {
+            name: "silent".into(),
+            transport: WsConfig {
+                url: format!("ws://{address}/mcp"),
+                headers: BTreeMap::new(),
+                headers_helper: None,
+                auth_token: None,
+                scope: None,
+            },
+        };
+        let mut client = WsMcpClient::connect(&config).unwrap();
+        let started = Instant::now();
+        let error = client
+            .initialize()
+            .expect_err("a peer that never replies must hit the connection deadline");
+        let elapsed = started.elapsed();
+        release_tx.send(()).ok();
+        assert_eq!(error_kind(&error), Some(McpErrorKind::Transport));
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the 200ms deadline took {elapsed:?}; the blocking read was not bounded"
+        );
+        let _ = client.close();
+        server.join().ok();
+    }
+
     // -- error classification ---------------------------------------------
 
     #[test]
@@ -45356,6 +45496,58 @@ mod reconnect_tests {
         assert!(attempts.is_empty(), "a disabled server gets no attempt");
         assert_eq!(registry.status_text("off"), Some(MCP_STATUS_DISABLED));
         assert_eq!(registry.reconnect_state("off"), None);
+    }
+
+    /// A server switched off while a background run is waiting between
+    /// attempts must not keep reporting `reconnecting (n/m)…`.
+    ///
+    /// The prior iteration recorded `Pending`; the next iteration's disabled
+    /// gate returns `Cancelled`, releases the in-flight claim and must also drop
+    /// that row. Otherwise `reconnect_status_text` describes a retry that has no
+    /// worker behind it, and `status_text` only hides the lie because the
+    /// disabled slot is checked first.
+    #[test]
+    fn a_run_cancelled_mid_backoff_clears_its_pending_state() {
+        let registry = Arc::new(std::sync::Mutex::new(McpRegistry::new()));
+        registry
+            .lock()
+            .unwrap()
+            .register("remote", Box::new(ClosingClient::healthy("remote")))
+            .unwrap();
+
+        let disable_registry = Arc::clone(&registry);
+        assert!(McpRegistry::spawn_background_reconnect(
+            &registry,
+            "remote",
+            "HTTP",
+            policy_with(3),
+            move |_attempt| {
+                // Switch the server off while this attempt is in flight; the
+                // next iteration's disabled gate cancels the run.
+                disable_registry
+                    .lock()
+                    .unwrap()
+                    .note_disabled("remote", "http");
+                Err(error(McpErrorKind::Transport, "connection refused"))
+            },
+            |_| {},
+        ));
+
+        for _ in 0..2_000 {
+            if !registry.lock().unwrap().is_reconnect_in_flight("remote") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let guard = registry.lock().unwrap();
+        assert!(!guard.is_reconnect_in_flight("remote"));
+        assert_eq!(
+            guard.reconnect_state("remote"),
+            None,
+            "a cancelled run must not leave a Pending reconnect row"
+        );
+        assert_eq!(guard.reconnect_status_text("remote"), None);
+        assert_eq!(guard.status_text("remote"), Some(MCP_STATUS_DISABLED));
     }
 
     #[test]

@@ -8532,16 +8532,18 @@ mod completion_tests {
     /// `command_registry::tests` records at its own `USER_TYPE` note. Each test
     /// takes the lock and pins the external-build value, which is what the
     /// emitted script is expected to reflect.
-    static COMPLETION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn completion_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        // One binary-wide env lock: a module-local mutex cannot exclude the
+        // other tests that mutate `USER_TYPE` under the shared lock.
+        crate::test_support::process_env_guard()
+    }
 
     /// Pin `USER_TYPE` for one test and hand back the table it produces together
     /// with the advertised name list. Every assertion then renders and compares
     /// against one snapshot, so no second read can observe a different gating
     /// state than the one the script was built from.
     fn snapshot() -> (Vec<CompletionEntry>, Vec<&'static str>) {
-        let guard = COMPLETION_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = completion_env_lock();
         let previous = std::env::var("USER_TYPE").ok();
         // SAFETY: `COMPLETION_ENV_LOCK` serialises every test that reads or
         // writes `USER_TYPE` through here.

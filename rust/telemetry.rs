@@ -1143,7 +1143,7 @@ impl InstalledTelemetry {
     /// [`flush_on_exit`]: Self::flush_on_exit
     pub fn queue(&mut self, batch: TelemetryBatch) -> bool {
         if self.gate.is_err() || self.transport.is_none() {
-            self.refused += 1;
+            self.refused = self.refused.saturating_add(1);
             return false;
         }
         self.pending.push(batch);
@@ -2784,30 +2784,36 @@ impl TraceEvent {
     /// Serialize to the JSON object legacy writes, omitting unset optionals.
     /// Key order is the literal order of the object at `perfettoTracing.ts:59`.
     fn write_to(&self, out: &mut String) {
+        use std::fmt::Write as _;
+
         out.push('{');
         out.push_str(&json_string("name"));
         out.push(':');
         out.push_str(&json_string(&self.name));
-        out.push_str(&format!(
+        // Write straight into the destination: `format!` allocated a fresh
+        // String for every scalar on every event, and a 100k-event snapshot
+        // serialises five of them per event.
+        let _ = write!(
+            out,
             ",\"cat\":{},\"ph\":\"{}\",\"ts\":{},\"pid\":{},\"tid\":{}",
             json_string(&self.cat),
             self.ph.as_str(),
             self.ts,
             self.pid,
             self.tid
-        ));
+        );
         if let Some(dur) = self.dur {
-            out.push_str(&format!(",\"dur\":{dur}"));
+            let _ = write!(out, ",\"dur\":{dur}");
         }
         if let Some(args) = &self.args {
             out.push_str(",\"args\":");
             args.write_to(out);
         }
         if let Some(id) = &self.id {
-            out.push_str(&format!(",\"id\":{}", json_string(id)));
+            let _ = write!(out, ",\"id\":{}", json_string(id));
         }
         if let Some(scope) = &self.scope {
-            out.push_str(&format!(",\"scope\":{}", json_string(scope)));
+            let _ = write!(out, ",\"scope\":{}", json_string(scope));
         }
         out.push('}');
     }
@@ -3911,6 +3917,15 @@ impl PerfettoTracer {
             .chain(self.events.iter())
             .cloned()
             .collect();
+        TraceDocument {
+            trace_events,
+            metadata: self.trace_metadata(session_id),
+        }
+    }
+
+    /// The `metadata` object of the trace document. Split out so the
+    /// no-clone renderer below emits the same values in the same order.
+    fn trace_metadata(&self, session_id: &str) -> Args {
         let mut metadata = Args::new();
         metadata.insert("session_id", Value::String(session_id.to_string()));
         metadata.insert(
@@ -3922,10 +3937,31 @@ impl PerfettoTracer {
             "total_event_count",
             Value::from((self.metadata_events.len() + self.events.len()) as i64),
         );
-        TraceDocument {
-            trace_events,
-            metadata,
+        metadata
+    }
+
+    /// Render the document directly from `self`, without the `Vec<TraceEvent>`
+    /// clone [`Self::build_trace_document`] needs. A full snapshot can hold
+    /// [`MAX_EVENTS`] events (~30 MB), so cloning every one of them on each
+    /// periodic tick doubles the serialization cost for no benefit: the bytes
+    /// written are identical to `build_trace_document(session_id).render()`.
+    fn render_trace(&self, session_id: &str) -> String {
+        let mut out = String::from("{\"traceEvents\":[");
+        for (index, event) in self
+            .metadata_events
+            .iter()
+            .chain(self.events.iter())
+            .enumerate()
+        {
+            if index > 0 {
+                out.push(',');
+            }
+            event.write_to(&mut out);
         }
+        out.push_str("],\"metadata\":");
+        self.trace_metadata(session_id).write_to(&mut out);
+        out.push('}');
+        out
     }
 
     /// `periodicWrite` (`:990-1005`) — writes the FULL snapshot, does not
@@ -3933,11 +3969,13 @@ impl PerfettoTracer {
     /// so one transient I/O failure does not kill the session; the next tick
     /// retries with a complete snapshot.
     pub fn periodic_write(&mut self) -> std::io::Result<bool> {
-        if !self.enabled || self.trace_path.is_none() || self.trace_written {
+        if !self.enabled || self.trace_written {
             return Ok(false);
         }
-        let path = self.trace_path.clone().unwrap();
-        match write_trace_file(&path, &self.build_trace_document(&self.session_id.clone())) {
+        let Some(path) = self.trace_path.clone() else {
+            return Ok(false);
+        };
+        match write_trace_text(&path, &self.render_trace(&self.session_id)) {
             Ok(()) => Ok(true),
             // Legacy logs and continues.
             Err(error) => {
@@ -3952,13 +3990,15 @@ impl PerfettoTracer {
     /// on success (a failed write leaves the flag false so another path can
     /// still try).
     pub fn write_trace_final(&mut self, now_ms: i64) -> std::io::Result<bool> {
-        if !self.enabled || self.trace_path.is_none() || self.trace_written {
+        if !self.enabled || self.trace_written {
             return Ok(false);
         }
+        let Some(path) = self.trace_path.clone() else {
+            return Ok(false);
+        };
         self.close_open_spans(now_ms);
-        let path = self.trace_path.clone().unwrap();
-        let document = self.build_trace_document(&self.session_id.clone());
-        match write_trace_file(&path, &document) {
+        let text = self.render_trace(&self.session_id);
+        match write_trace_text(&path, &text) {
             Ok(()) => {
                 self.trace_written = true;
                 Ok(true)
@@ -3973,12 +4013,18 @@ impl PerfettoTracer {
 /// and `:1058-1062`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_trace_file(path: &std::path::Path, document: &TraceDocument) -> std::io::Result<()> {
+    write_trace_text(path, &document.render())
+}
+
+/// Create the parent directory and write an already-rendered trace document.
+/// Shared by [`write_trace_file`] and the tracer's no-clone snapshot path.
+fn write_trace_text(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, document.render())
+    std::fs::write(path, text)
 }
 
 pub(crate) use crate::timestamps::iso_millis as to_iso8601;
@@ -4202,9 +4248,15 @@ fn json_string(value: &str) -> String {
 /// [`js_number`] at the point of construction, so no reformatting happens here.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn write_scalar(out: &mut String, value: &Value) {
+    use std::fmt::Write as _;
+
     match value {
         Value::String(s) => out.push_str(&json_string(s)),
-        Value::Bool(_) | Value::Number(_) => out.push_str(&value.to_string()),
+        // serde_json's `Display` is its compact form, so writing it directly
+        // avoids a temporary `String` per number/boolean.
+        Value::Bool(_) | Value::Number(_) => {
+            let _ = write!(out, "{value}");
+        }
         // `null` is a real JSON value here: `JSON.stringify([undefined])` is
         // `[null]`, and the trace format has no optional array element.
         Value::Null => out.push_str("null"),
@@ -7247,6 +7299,27 @@ mod tests {
         tracer.end_tool_span(&span_id, None, 5);
         assert!(tracer.periodic_write().unwrap());
         assert!(std::fs::read_to_string(&path).unwrap().contains("\"E\""));
+    }
+
+    #[test]
+    fn the_no_clone_snapshot_renderer_matches_the_document_renderer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracer = enabled_tracer(dir.path());
+        let info = agent();
+        let span_id = tracer.start_tool_span("Read", None, &info, 0);
+        tracer.end_tool_span(&span_id, None, 4);
+        tracer.emit_counter(
+            "tokens",
+            &trace_args(vec![("count", Some(Value::from(3)))]),
+            &info,
+            6,
+        );
+
+        assert_eq!(
+            tracer.render_trace(&tracer.session_id),
+            tracer.build_trace_document(&tracer.session_id).render(),
+            "the snapshot path must emit exactly the document path's bytes"
+        );
     }
 
     #[test]

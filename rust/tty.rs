@@ -35593,10 +35593,9 @@ mod interactive_tests {
         use permissions::PermissionMode as Mode;
 
         // `USER_TYPE` is read at call time (legacy `getNextPermissionMode`);
-        // hold the lock so the ant-gate test cannot flip it mid-assertion.
-        let _guard = USER_TYPE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // hold the process-wide env lock so no other module's test can flip it
+        // mid-assertion.
+        let _guard = crate::test_support::process_env_guard();
 
         assert_eq!(
             InteractiveState::next_permission_mode(Mode::Default, false),
@@ -35629,10 +35628,6 @@ mod interactive_tests {
         );
     }
 
-    /// Serialises the two tests that pin `USER_TYPE` (legacy
-    /// `getNextPermissionMode` reads `process.env.USER_TYPE` at call time).
-    static USER_TYPE_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn permission_mode_cycle_honours_the_ant_gate() {
         // Probe `.tmp-vim-probe/tty-parity.ts` (`modeCycle.ant`): with
@@ -35641,13 +35636,12 @@ mod interactive_tests {
         // `default`.
         use permissions::PermissionMode as Mode;
 
-        let _guard = USER_TYPE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = std::env::var("USER_TYPE").ok();
-        // SAFETY: `USER_TYPE_LOCK` serialises every test that reads or writes
-        // this variable, and the previous value is restored below.
-        unsafe { std::env::set_var("USER_TYPE", "ant") };
+        // `USER_TYPE` is process state shared with every other module's tests.
+        // `EnvGuard` takes the one process-wide test-env lock and restores the
+        // previous value on unwind, so a panic cannot leave `ant` set for later
+        // tests. (Modules that still use a private lock remain a known
+        // cross-module race, documented in the audit backlog.)
+        let _user = crate::env_guard::EnvGuard::set("USER_TYPE", "ant");
 
         assert_eq!(
             InteractiveState::next_permission_mode(Mode::Default, true),
@@ -35657,11 +35651,6 @@ mod interactive_tests {
             InteractiveState::next_permission_mode(Mode::Default, false),
             Mode::Default
         );
-
-        match previous {
-            Some(value) => unsafe { std::env::set_var("USER_TYPE", value) },
-            None => unsafe { std::env::remove_var("USER_TYPE") },
-        }
     }
 
     #[test]

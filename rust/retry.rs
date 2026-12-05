@@ -1302,7 +1302,10 @@ fn get_rate_limit_reset_delay_ms(error: &ApiFailure, now_ms: i64) -> Option<i64>
     if !reset_unix_sec.is_finite() {
         return None;
     }
-    let delay_ms = (reset_unix_sec * 1000.0) as i64 - now_ms;
+    // The header is server-controlled: a huge negative value saturates the
+    // float cast to `i64::MIN`, and a plain `- now_ms` then underflows in a
+    // debug build (panic) instead of reading as "no future reset".
+    let delay_ms = ((reset_unix_sec * 1000.0) as i64).saturating_sub(now_ms);
     if delay_ms <= 0 {
         return None;
     }
@@ -2879,6 +2882,18 @@ mod tests {
     #[test]
     fn rate_limit_reset_delay_is_capped_and_ignores_past_resets() {
         let now = 1_000_000;
+        // A hostile reset timestamp must not panic the subtraction: the float
+        // cast saturates to `i64::MIN`, which an unchecked `- now_ms` would
+        // underflow in a debug build.
+        for hostile in ["-1e300", "-9223372036854775808", "-1e18"] {
+            let failure =
+                ApiFailure::api(429, "x").with_header("anthropic-ratelimit-unified-reset", hostile);
+            assert_eq!(
+                get_rate_limit_reset_delay_ms(&failure, now),
+                None,
+                "{hostile} must read as no future reset"
+            );
+        }
         let future =
             ApiFailure::api(429, "x").with_header("anthropic-ratelimit-unified-reset", "1100");
         assert_eq!(get_rate_limit_reset_delay_ms(&future, now), Some(100_000));

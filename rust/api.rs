@@ -10231,13 +10231,10 @@ impl StreamState {
             serde_json::from_str(&frame.data).context("invalid provider SSE JSON")?;
         emit(StreamEvent::Raw(value.clone()));
         if value.get("error").is_some() || value["type"] == "error" {
-            bail!(
-                "provider SSE error: {}",
-                value["error"]
-                    .as_str()
-                    .or_else(|| value.pointer("/error/message").and_then(Value::as_str))
-                    .unwrap_or("provider error")
-            );
+            // Same envelope as `RichStream::accept`; both readers must keep the
+            // provider type so the retry classifier can see overload/rate
+            // limit instead of treating the frame as malformed.
+            bail!("{}", providers::provider_error_envelope(&value));
         }
         let delta = match self.kind {
             // Bedrock's event-stream `response` payload *is* an Anthropic

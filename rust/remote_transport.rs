@@ -749,7 +749,18 @@ pub fn select_transport_for_url(
             other => other,
         };
         let path = format!("{}/worker/events/stream", parts.path.trim_end_matches('/'));
-        let stream_url = format!("{}://{}{}", scheme, parts.authority, path);
+        // `new URL(...); url.pathname = ...` leaves the search string in
+        // place, so a session URL carrying `?token=...` (or any routing query)
+        // must keep it when only the pathname is rewritten.
+        let mut stream_url = format!("{}://{}{}", scheme, parts.authority, path);
+        if let Some(query) = &parts.query {
+            stream_url.push('?');
+            stream_url.push_str(query);
+        }
+        if let Some(fragment) = &parts.fragment {
+            stream_url.push('#');
+            stream_url.push_str(fragment);
+        }
         let post_url = convert_sse_url_to_post_url(&stream_url);
         return Ok(TransportPlan::Sse {
             stream_url,
@@ -1110,6 +1121,20 @@ pub enum PostOutcome {
     Cancelled,
 }
 
+/// Lock a shared transport mutex, recovering from poisoning.
+///
+/// Both transport reader threads are detached and their errors are reported
+/// through these mutexes. A panic while one is held (for example inside a
+/// provider's `send`) must not turn every later `read_line`/`close` into a
+/// second panic: the stored state is a plain value, not an invariant that a
+/// panic can leave half-written, so taking the guard back is safe and is the
+/// difference between a reported transport error and a process abort.
+fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct SseShared {
     state: AtomicU8,
@@ -1139,16 +1164,14 @@ impl SseShared {
     /// Record a terminal reader error before flipping the state to `Closed`, so
     /// `read_line` observes both atomically enough for a caller.
     fn set_error(&self, kind: io::ErrorKind, message: impl Into<String>) {
-        *self.last_error.lock().unwrap() = Some((kind, message.into()));
+        *lock_recover(&self.last_error) = Some((kind, message.into()));
         // A terminal reader error also cancels writes; nothing about this
         // connection remains usable.
         self.stop.store(true, Ordering::SeqCst);
     }
 
     fn take_error(&self) -> Option<io::Error> {
-        self.last_error
-            .lock()
-            .unwrap()
+        lock_recover(&self.last_error)
             .take()
             .map(|(kind, message)| io::Error::new(kind, message))
     }
@@ -1166,11 +1189,11 @@ impl SseShared {
     }
 
     fn set_close_code(&self, code: i32) {
-        *self.close_code.lock().unwrap() = Some(code);
+        *lock_recover(&self.close_code) = Some(code);
     }
 
     fn close_code(&self) -> Option<i32> {
-        *self.close_code.lock().unwrap()
+        *lock_recover(&self.close_code)
     }
 
     /// Every frame - including a keepalive comment - resets the liveness timer
@@ -2458,7 +2481,7 @@ impl WsConnection {
     }
 
     pub fn close_code(&self) -> Option<u16> {
-        *self.shared.close_code.lock().unwrap()
+        *lock_recover(&self.shared.close_code)
     }
 
     pub fn is_connected_status(&self) -> bool {
@@ -2522,7 +2545,7 @@ impl WsConnection {
         if self.shared.state() != WsState::Connected {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "not connected"));
         }
-        let mut guard = self.shared.socket.lock().unwrap();
+        let mut guard = lock_recover(&self.shared.socket);
         let Some(socket) = guard.as_mut() else {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "not connected"));
         };
@@ -2539,7 +2562,7 @@ impl WsConnection {
         let (_discard_sender, discard_receiver) = std::sync::mpsc::sync_channel(1);
         self.receiver = discard_receiver;
         // Drop the socket so the reader's next poll returns immediately.
-        self.shared.socket.lock().unwrap().take();
+        lock_recover(&self.shared.socket).take();
         Ok(())
     }
 }
@@ -2589,7 +2612,7 @@ fn ws_reader_loop(
         match ws_connect(&url, &headers) {
             Ok(mut socket) => {
                 set_ws_read_timeout(&mut socket, timings.poll_ms);
-                *shared.socket.lock().unwrap() = Some(socket);
+                *lock_recover(&shared.socket) = Some(socket);
                 shared.set_state(WsState::Connected);
                 attempts = 0;
                 budget_start = None;
@@ -2609,7 +2632,7 @@ fn ws_reader_loop(
                 // three times alone and failed once inside the full suite.
                 shared.set_state(WsState::Reconnecting);
                 let code = close_code.unwrap_or(1006);
-                *shared.close_code.lock().unwrap() = Some(code);
+                *lock_recover(&shared.close_code) = Some(code);
 
                 // 4003 may be retried when refreshHeaders returns a new token
                 // (`WebSocketTransport.ts:427-455`).
@@ -2638,7 +2661,7 @@ fn ws_reader_loop(
                 if shared.stopping() {
                     return;
                 }
-                *shared.socket.lock().unwrap() = None;
+                *lock_recover(&shared.socket) = None;
                 shared.set_state(WsState::Reconnecting);
             }
         }
@@ -2690,7 +2713,7 @@ fn ws_read_messages(shared: &WsShared, sender: &SyncSender<String>) -> Option<u1
         if shared.stopping() {
             return None;
         }
-        let mut guard = shared.socket.lock().unwrap();
+        let mut guard = lock_recover(&shared.socket);
         let Some(socket) = guard.as_mut() else {
             return Some(1006);
         };
@@ -3742,6 +3765,29 @@ mod tests {
     }
 
     #[test]
+    fn selection_ccr_v2_preserves_query_and_fragment_on_the_stream_url() {
+        let plan = select_transport_for_url(
+            "wss://api.example.test/v1/code/sessions/s1?token=t#frag",
+            &TransportFlags {
+                use_ccr_v2: true,
+                post_for_session_ingress_v2: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            plan,
+            TransportPlan::Sse {
+                stream_url:
+                    "https://api.example.test/v1/code/sessions/s1/worker/events/stream?token=t#frag"
+                        .to_string(),
+                // The POST rewrite is origin + pathname, as `convertSSEUrlToPostUrl`
+                // defines it; the stream read must not lose its query string.
+                post_url: "https://api.example.test/v1/code/sessions/s1/worker/events".to_string(),
+            }
+        );
+    }
+
+    #[test]
     fn selection_hybrid_and_websocket_default() {
         let url = "ws://127.0.0.1:9/ws/s1";
         let hybrid = select_transport_for_url(
@@ -3786,6 +3832,30 @@ mod tests {
         // Jitter stays within ±25% of the base delay.
         let jittered = reconnect_delay_ms(3, 1_000, 30_000, true);
         assert!((3_000..=5_000).contains(&jittered), "got {jittered}");
+    }
+
+    #[test]
+    fn shared_transport_locks_survive_poisoning() {
+        // A detached reader thread panicking while it holds one of these
+        // mutexes used to make every later read/close panic at the same lock.
+        let shared = SseShared::new(0);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = shared.close_code.lock().unwrap();
+            panic!("poison the close-code mutex");
+        }));
+        assert!(poisoned.is_err());
+        shared.set_close_code(4001);
+        assert_eq!(shared.close_code(), Some(4001));
+        shared.set_error(std::io::ErrorKind::Other, "after a panic");
+        assert!(shared.take_error().is_some());
+
+        let ws = WsShared::new();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ws.socket.lock().unwrap();
+            panic!("poison the socket mutex");
+        }));
+        assert!(poisoned.is_err());
+        assert!(lock_recover(&ws.socket).take().is_none());
     }
 
     #[test]

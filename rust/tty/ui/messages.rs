@@ -496,7 +496,7 @@ fn decorate_markdown_rows(
         // short code lines. `Line::style` is what the transcript painter fills across the
         // whole row (`ui::render_transcript`), so the code surface becomes a real band
         // without padding the text and without touching the copy buffer.
-        if false && let Some(background) = block_style.bg {
+        if let Some(background) = block_style.bg {
             for row in &mut rows.lines[first_row..] {
                 row.line.style = row.line.style.bg(background);
             }
@@ -602,6 +602,33 @@ mod tests {
                 assert_eq!(after.style.bg, None);
             }
         }
+    }
+
+    #[test]
+    fn code_rows_paint_the_surface_across_the_whole_row() {
+        // The span background only covers the glyphs, leaving a ragged edge on
+        // short code lines. The row-level style is what `render_transcript`
+        // fills across the full frame width, so every code row must carry it
+        // (and prose/label rows must not).
+        let theme = Theme::from_name("dark");
+        let surface = theme
+            .color("bashMessageBackgroundColor")
+            .expect("the dark palette ships a code surface");
+        let rows = assistant_themed_rows("```rust\nok\n```", 40, &theme);
+        let code = rows
+            .iter()
+            .find(|row| row.line.to_string().trim() == "ok")
+            .expect("the code row is painted");
+        assert_eq!(code.line.style.bg, Some(surface));
+        assert!(
+            rows.iter()
+                .filter(|row| row.line.to_string().trim() != "ok")
+                .all(|row| row.line.style.bg != Some(surface)),
+            "only code rows own the code surface: {:?}",
+            rows.iter()
+                .map(|row| row.line.to_string())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

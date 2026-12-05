@@ -1872,8 +1872,10 @@ mod tests {
 
     impl TempSettings {
         fn new(name: &str) -> Self {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // One process-wide env lock: `HOME`/`CLAUDEX_CONFIG_DIR` are read by
+            // other modules' tests too, and two different mutexes would let a
+            // concurrent `set_var` race them.
+            let lock = crate::test_support::process_env_guard();
             let dir = std::env::temp_dir().join(format!(
                 "claudex-theme-picker-{name}-{}",
                 std::process::id()

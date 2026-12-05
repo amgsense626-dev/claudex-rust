@@ -662,6 +662,13 @@ pub fn scope_key(message: &Value) -> String {
     format!("{session_id}:{parent}")
 }
 
+/// Upper bound on the provider block index this accumulator will allocate
+/// state for. A response's block index is provider-controlled; `resize(index +
+/// 1)` on a crafted or buggy index is an unbounded allocation (or a capacity
+/// overflow abort) for a field that only ever numbers a handful of content
+/// blocks. Out-of-range deltas are passed through unchanged below.
+const MAX_ACCUMULATED_BLOCK_INDEX: i64 = 4096;
+
 /// `accumulateStreamEvents` (`:141-203`). Each touched text block emits one
 /// event carrying the full-so-far text and reusing the first text-delta UUID.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -719,6 +726,13 @@ pub fn accumulate_stream_events(
                     .and_then(|event| event.get("index"))
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                if !(0..=MAX_ACCUMULATED_BLOCK_INDEX).contains(&index) {
+                    // Negative and absurd indices cannot be a real block
+                    // position. Pass the delta through instead of growing a
+                    // Vec to an attacker-chosen size.
+                    out.push(message.clone());
+                    continue;
+                }
                 let text = event
                     .and_then(|event| event.get("delta"))
                     .and_then(|delta| delta.get("text"))
@@ -3304,6 +3318,39 @@ mod tests {
         });
         let out = accumulate_stream_events(&[delta.clone()], &mut state);
         assert_eq!(out, vec![delta]);
+    }
+
+    #[test]
+    fn accumulate_passes_through_out_of_range_block_indices_without_allocating() {
+        let start = json!({
+            "type": "stream_event",
+            "uuid": "u0",
+            "session_id": "s",
+            "parent_tool_use_id": null,
+            "event": { "type": "message_start", "message": { "id": "m1" } },
+        });
+        for index in [i64::MAX, -1] {
+            let mut state = create_stream_accumulator();
+            accumulate_stream_events(&[start.clone()], &mut state);
+            let delta = json!({
+                "type": "stream_event",
+                "uuid": "u1",
+                "session_id": "s",
+                "parent_tool_use_id": null,
+                "event": {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": { "type": "text_delta", "text": "x" },
+                },
+            });
+            // Passed through rather than used as a `Vec` length; a `resize`
+            // on `i64::MAX` would abort the process.
+            assert_eq!(
+                accumulate_stream_events(&[delta.clone()], &mut state),
+                vec![delta]
+            );
+            assert!(state.by_message["m1"].is_empty());
+        }
     }
 
     #[test]
