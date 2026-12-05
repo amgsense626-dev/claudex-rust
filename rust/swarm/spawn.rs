@@ -229,6 +229,14 @@ pub struct RecordingBackend {
     fail_send_keys: Mutex<Option<String>>,
 }
 
+/// Lock a stub backend's bookkeeping, recovering from a poisoned guard. A
+/// panic in one recorded call must not make every later capture panic.
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl RecordingBackend {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -258,14 +266,14 @@ impl RecordingBackend {
     }
 
     fn record(&self, program: &str, args: &[&str]) {
-        self.calls.lock().expect("poisoned").push(RecordedCall {
+        lock_or_recover(&self.calls).push(RecordedCall {
             program: program.to_owned(),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         });
     }
 
     fn next_pane(&self) -> String {
-        let mut counter = self.panes.lock().expect("poisoned");
+        let mut counter = lock_or_recover(&self.panes);
         *counter += 1;
         format!("%{counter}")
     }
@@ -290,7 +298,7 @@ impl PaneBackend for RecordingBackend {
         color: &str,
     ) -> Result<CreatePaneResult> {
         let first = {
-            let counter = self.panes.lock().expect("poisoned");
+            let counter = lock_or_recover(&self.panes);
             *counter == 0
         };
         self.record(
@@ -363,7 +371,7 @@ impl PaneBackend for RecordingBackend {
         self.record("tmux", &["has-session", "-t", session_name]);
         // A fresh server has no sessions, which is what makes `ensureSession`
         // create one; a recorded `new-session` means it exists.
-        Ok(self.calls.lock().expect("poisoned").iter().any(|call| {
+        Ok(lock_or_recover(&self.calls).iter().any(|call| {
             call.args.first().map(String::as_str) == Some("new-session")
                 && call.args.last().map(String::as_str) == Some(session_name)
         }))
@@ -371,12 +379,10 @@ impl PaneBackend for RecordingBackend {
 
     fn new_session(&self, session_name: &str) -> Result<std::result::Result<(), String>> {
         self.record("tmux", &["new-session", "-d", "-s", session_name]);
-        Ok(
-            match self.fail_new_session.lock().expect("poisoned").take() {
-                Some(stderr) => Err(stderr),
-                None => Ok(()),
-            },
-        )
+        Ok(match lock_or_recover(&self.fail_new_session).take() {
+            Some(stderr) => Err(stderr),
+            None => Ok(()),
+        })
     }
 
     fn new_window(
@@ -397,24 +403,22 @@ impl PaneBackend for RecordingBackend {
                 "#{pane_id}",
             ],
         );
-        Ok(
-            match self.fail_new_window.lock().expect("poisoned").take() {
-                Some(stderr) => Err(stderr),
-                None => Ok(self.next_pane()),
-            },
-        )
+        Ok(match lock_or_recover(&self.fail_new_window).take() {
+            Some(stderr) => Err(stderr),
+            None => Ok(self.next_pane()),
+        })
     }
 
     fn send_keys(&self, target: &str, command: &str) -> Result<std::result::Result<(), String>> {
         self.record("tmux", &["send-keys", "-t", target, command, "Enter"]);
-        Ok(match self.fail_send_keys.lock().expect("poisoned").take() {
+        Ok(match lock_or_recover(&self.fail_send_keys).take() {
             Some(stderr) => Err(stderr),
             None => Ok(()),
         })
     }
 
     fn calls(&self) -> Vec<RecordedCall> {
-        self.calls.lock().expect("poisoned").clone()
+        lock_or_recover(&self.calls).clone()
     }
 }
 

@@ -196,6 +196,49 @@ impl ModelCatalog {
             .unwrap_or_else(|| self.default_descriptor(provider))
     }
 
+    /// [`Self::lookup`] for a caller that does NOT know the wire provider.
+    ///
+    /// The context-window helpers are asked with just a model id, and an id is
+    /// unambiguous within the table: Claude ids only exist in the Anthropic
+    /// scope and OpenAI ids only in the OpenAI scope. Querying the Anthropic
+    /// scope alone made every OpenAI model read the conservative 200k default
+    /// instead of its published window. Resolution order: an exact Anthropic
+    /// match, then an exact OpenAI match, then the same two matches on the last
+    /// `/`-separated segment, then the Anthropic default (the conservative
+    /// baseline the pre-catalog code used).
+    ///
+    /// The segment fallback is for OpenAI-compatible routers and gateways that
+    /// qualify a known id with their own namespace (`anthropic/claude-opus-4-6`,
+    /// `openai/gpt-4.1`, `openrouter:anthropic/claude-sonnet-4-6`). Without it a
+    /// 1M Claude behind such a router read as the 200k unknown-model default
+    /// even though the catalogue knows the bare id. A genuinely opaque
+    /// deployment id (`scnet/SCNet-Max`) still misses both scopes.
+    pub(crate) fn lookup_any(&self, model: &str) -> ModelDescriptor {
+        self.lookup_any_known(model)
+            .unwrap_or_else(|| self.default_descriptor(ProviderKind::Anthropic))
+    }
+
+    /// [`Self::lookup_any`] without the conservative default: `None` means the
+    /// table genuinely does not know the id. Callers that label a value as
+    /// approximate (the footer's `~200000`) need this distinction.
+    pub(crate) fn lookup_any_known(&self, model: &str) -> Option<ModelDescriptor> {
+        if let Some(descriptor) = self
+            .lookup_known(model, ProviderKind::Anthropic)
+            .or_else(|| self.lookup_known(model, ProviderKind::OpenAiChat))
+        {
+            return Some(descriptor);
+        }
+        if let Some((_, bare)) = model.rsplit_once('/')
+            && !bare.is_empty()
+            && let Some(descriptor) = self
+                .lookup_known(bare, ProviderKind::Anthropic)
+                .or_else(|| self.lookup_known(bare, ProviderKind::OpenAiChat))
+        {
+            return Some(descriptor);
+        }
+        None
+    }
+
     /// Every built-in entry paired with each provider scope it belongs to.
     /// Test-only: cross-module differential tests enumerate the shipped table
     /// without duplicating the id list.
@@ -457,6 +500,13 @@ fn builtin_entries() -> Vec<CatalogEntry> {
 }
 
 const CONTEXT_200K: u64 = 200_000;
+/// The other windows the table needs: one per published family limit.
+const CONTEXT_4K: u64 = 4_000;
+const CONTEXT_8K: u64 = 8_000;
+const CONTEXT_16K: u64 = 16_000;
+const CONTEXT_128K: u64 = 128_000;
+const CONTEXT_400K: u64 = 400_000;
+const CONTEXT_1M: u64 = 1_000_000;
 
 const PRICE_OPUS_5_25: Option<ModelPricing> = Some(ModelPricing {
     input_tokens: 5.0,
@@ -551,6 +601,19 @@ const fn claude_descriptor(
     }
 }
 
+/// Override the conservative 200k baseline for one entry with the window the
+/// model actually publishes.
+///
+/// `claude_descriptor` keeps every Claude row at `CONTEXT_200K` because that is
+/// the safe floor for the family, but the 2026 frontier ids (`opus-4-6`,
+/// `sonnet-4-6`) ship a 1M input window. Leaving them on the baseline made the
+/// footer, the context panel and auto-compact all believe the model had five
+/// times less room than it does, so a 1M session compacted at ~167k.
+const fn with_context_window(mut descriptor: ModelDescriptor, window: u64) -> ModelDescriptor {
+    descriptor.context_window = window;
+    descriptor
+}
+
 const fn openai_caps(effort: bool) -> ModelCapabilities {
     ModelCapabilities {
         effort,
@@ -579,10 +642,23 @@ const fn openai_caps(effort: bool) -> ModelCapabilities {
     }
 }
 
-const fn openai_descriptor(effort: bool, display_name: &'static str) -> ModelDescriptor {
+/// One OpenAI-family entry with the model's published context window.
+///
+/// The window is a per-model fact, so it is an argument rather than one shared
+/// constant: the table used to give every OpenAI id 200k, which under-reported
+/// the 1M-window families (`gpt-5.4*`, `gpt-4.1*`, `o1`, `o3`, `o4-mini`) to the
+/// context panel, the footer's `Context used/capacity` field and the
+/// auto-compact threshold. Windows are the providers' published limits, and a
+/// deployment that really wants a different number can still say so with a
+/// `[<n>k]`/`[<n>m]` model suffix or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
+const fn openai_descriptor(
+    effort: bool,
+    context_window: u64,
+    display_name: &'static str,
+) -> ModelDescriptor {
     ModelDescriptor {
         capabilities: openai_caps(effort),
-        context_window: CONTEXT_200K,
+        context_window,
         max_output_default: 32_000,
         max_output_upper: 64_000,
         thinking_budget_upper: 64_000,
@@ -721,29 +797,35 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
     CatalogEntry {
         id: "claude-opus-4-6",
         scope: ProviderScope::AnthropicMessages,
-        descriptor: claude_descriptor(
-            claude_caps(
-                true, true, true, true, true, true, true, true, true, false, true,
+        descriptor: with_context_window(
+            claude_descriptor(
+                claude_caps(
+                    true, true, true, true, true, true, true, true, true, false, true,
+                ),
+                64_000,
+                128_000,
+                128_000,
+                PRICE_OPUS_5_25,
+                Some("Opus 4.6"),
             ),
-            64_000,
-            128_000,
-            128_000,
-            PRICE_OPUS_5_25,
-            Some("Opus 4.6"),
+            CONTEXT_1M,
         ),
     },
     CatalogEntry {
         id: "claude-sonnet-4-6",
         scope: ProviderScope::AnthropicMessages,
-        descriptor: claude_descriptor(
-            claude_caps(
-                true, true, true, true, false, true, true, true, true, true, true,
+        descriptor: with_context_window(
+            claude_descriptor(
+                claude_caps(
+                    true, true, true, true, false, true, true, true, true, true, true,
+                ),
+                32_000,
+                128_000,
+                128_000,
+                PRICE_SONNET_3_15,
+                Some("Sonnet 4.6"),
             ),
-            32_000,
-            128_000,
-            128_000,
-            PRICE_SONNET_3_15,
-            Some("Sonnet 4.6"),
+            CONTEXT_1M,
         ),
     },
     CatalogEntry {
@@ -920,92 +1002,92 @@ static OPENAI_ENTRIES: &[CatalogEntry] = &[
     CatalogEntry {
         id: "gpt-4o-mini",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(false, "GPT-4o mini"),
+        descriptor: openai_descriptor(false, CONTEXT_128K, "GPT-4o mini"),
     },
     CatalogEntry {
         id: "gpt-4o",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(false, "GPT-4o"),
+        descriptor: openai_descriptor(false, CONTEXT_128K, "GPT-4o"),
     },
     CatalogEntry {
         id: "gpt-4.1-mini",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(false, "GPT-4.1 mini"),
+        descriptor: openai_descriptor(false, CONTEXT_1M, "GPT-4.1 mini"),
     },
     CatalogEntry {
         id: "gpt-4.1-nano",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(false, "GPT-4.1 nano"),
+        descriptor: openai_descriptor(false, CONTEXT_1M, "GPT-4.1 nano"),
     },
     CatalogEntry {
         id: "gpt-4.1",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(false, "GPT-4.1"),
+        descriptor: openai_descriptor(false, CONTEXT_1M, "GPT-4.1"),
     },
     CatalogEntry {
         id: "gpt-4-turbo",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(false, "GPT-4 Turbo"),
+        descriptor: openai_descriptor(false, CONTEXT_128K, "GPT-4 Turbo"),
     },
     CatalogEntry {
         id: "gpt-4",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(false, "GPT-4"),
+        descriptor: openai_descriptor(false, CONTEXT_8K, "GPT-4"),
     },
     CatalogEntry {
         id: "gpt-3.5-turbo",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(false, "GPT-3.5 Turbo"),
+        descriptor: openai_descriptor(false, CONTEXT_16K, "GPT-3.5 Turbo"),
     },
     CatalogEntry {
         id: "gpt-3.5",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(false, "GPT-3.5"),
+        descriptor: openai_descriptor(false, CONTEXT_4K, "GPT-3.5"),
     },
     CatalogEntry {
         id: "gpt-5.4-mini",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(true, "GPT-5.4 mini"),
+        descriptor: openai_descriptor(true, CONTEXT_400K, "GPT-5.4 mini"),
     },
     CatalogEntry {
         id: "gpt-5.4",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(true, "GPT-5.4"),
+        descriptor: openai_descriptor(true, CONTEXT_400K, "GPT-5.4"),
     },
     CatalogEntry {
         id: "gpt-5-mini",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(true, "GPT-5 mini"),
+        descriptor: openai_descriptor(true, CONTEXT_400K, "GPT-5 mini"),
     },
     CatalogEntry {
         id: "gpt-5",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(true, "GPT-5"),
+        descriptor: openai_descriptor(true, CONTEXT_400K, "GPT-5"),
     },
     CatalogEntry {
         id: "o4-mini",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(true, "o4-mini"),
+        descriptor: openai_descriptor(true, CONTEXT_1M, "o4-mini"),
     },
     CatalogEntry {
         id: "o3-mini",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(true, "o3-mini"),
+        descriptor: openai_descriptor(true, CONTEXT_200K, "o3-mini"),
     },
     CatalogEntry {
         id: "o3",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(true, "o3"),
+        descriptor: openai_descriptor(true, CONTEXT_1M, "o3"),
     },
     CatalogEntry {
         id: "o1-mini",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(true, "o1-mini"),
+        descriptor: openai_descriptor(true, CONTEXT_128K, "o1-mini"),
     },
     CatalogEntry {
         id: "o1",
         scope: ProviderScope::OpenAi,
-        descriptor: openai_descriptor(true, "o1"),
+        descriptor: openai_descriptor(true, CONTEXT_1M, "o1"),
     },
 ];
 
@@ -1088,6 +1170,72 @@ mod tests {
                 catalog.lookup_known(id, provider).is_none(),
                 "{id} {provider:?}"
             );
+        }
+    }
+
+    /// The 2026 frontier Claude ids publish a 1M input window; older families
+    /// keep the 200k baseline. These are the numbers the footer, the context
+    /// panel and auto-compact read, so the table must not drift back to a
+    /// single shared 200k for the whole family.
+    #[test]
+    fn claude_entries_carry_their_published_context_windows() {
+        let catalog = ModelCatalog::builtin();
+        for (id, window) in [
+            ("claude-opus-4-6", CONTEXT_1M),
+            ("claude-sonnet-4-6", CONTEXT_1M),
+            ("claude-opus-4-5", CONTEXT_200K),
+            ("claude-sonnet-4-5", CONTEXT_200K),
+            ("claude-haiku-4-5", CONTEXT_200K),
+        ] {
+            let descriptor = catalog
+                .lookup_known(id, ProviderKind::Anthropic)
+                .unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(descriptor.context_window, window, "{id}");
+        }
+    }
+
+    /// Each OpenAI entry carries its family's published window instead of one
+    /// shared 200k. The 1M rows are the ones this test exists for: they were
+    /// the under-reported entries the user saw as "200k" for a 1M model.
+    #[test]
+    fn openai_entries_carry_their_published_context_windows() {
+        let catalog = ModelCatalog::builtin();
+        for (id, window) in [
+            ("gpt-5.4", CONTEXT_400K),
+            ("gpt-5.4-mini", CONTEXT_400K),
+            ("gpt-5", CONTEXT_400K),
+            ("gpt-4.1", CONTEXT_1M),
+            ("gpt-4.1-mini", CONTEXT_1M),
+            ("o1", CONTEXT_1M),
+            ("o3", CONTEXT_1M),
+            ("o4-mini", CONTEXT_1M),
+            ("o3-mini", CONTEXT_200K),
+            ("gpt-4o", CONTEXT_128K),
+            ("o1-mini", CONTEXT_128K),
+            ("gpt-4", CONTEXT_8K),
+        ] {
+            let descriptor = catalog
+                .lookup_known(id, ProviderKind::OpenAiChat)
+                .unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(descriptor.context_window, window, "{id}");
+        }
+    }
+
+    /// Router/gateway-qualified spellings resolve to the bare id's window.
+    /// An opaque deployment id still falls to the conservative default.
+    #[test]
+    fn router_qualified_ids_resolve_to_the_bare_model_window() {
+        let catalog = ModelCatalog::builtin();
+        for (id, window) in [
+            ("anthropic/claude-opus-4-6", CONTEXT_1M),
+            ("openrouter:anthropic/claude-sonnet-4-6", CONTEXT_1M),
+            ("openai/gpt-4.1", CONTEXT_1M),
+            ("azure/openai/gpt-4o", CONTEXT_128K),
+            ("custom/claude-sonnet-4-5", CONTEXT_200K),
+            ("scnet/SCNet-Max", CONTEXT_200K),
+            ("org/my-model", CONTEXT_200K),
+        ] {
+            assert_eq!(catalog.lookup_any(id).context_window, window, "{id} window");
         }
     }
 
@@ -1427,7 +1575,7 @@ mod tests {
                 opus.max_output_upper,
                 opus.thinking_budget_upper
             ),
-            (200_000, 64_000, 128_000, 128_000)
+            (1_000_000, 64_000, 128_000, 128_000)
         );
         let haiku = catalog
             .lookup_known("claude-haiku-4-5", ProviderKind::Vertex)

@@ -30,7 +30,7 @@ fn runtime_module_accessible() {
 #[test]
 fn words_module_accessible() {
     // Verify the words module is exposed and can generate word slugs.
-    use claudex::words::{generate_word_slug, SystemRng};
+    use claudex::words::{SystemRng, generate_word_slug};
 
     let mut rng = SystemRng;
 

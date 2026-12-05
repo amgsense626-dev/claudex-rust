@@ -180,60 +180,11 @@ fn legacy_model_supports_tool_search(model: &str) -> bool {
 }
 
 fn context_window(model: &str) -> u64 {
-    if std::env::var("USER_TYPE").ok().as_deref() == Some("ant") {
-        if let Some(tokens) = std::env::var("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
-            .ok()
-            .and_then(|value| {
-                value
-                    .trim_start()
-                    .trim_start_matches('+')
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u64>()
-                    .ok()
-            })
-            .filter(|tokens| *tokens > 0)
-        {
-            return tokens;
-        }
-    }
-    let disabled = std::env::var("CLAUDE_CODE_DISABLE_1M_CONTEXT")
-        .ok()
-        .is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
-    if !disabled {
-        if let Some((base, suffix)) = model
-            .trim()
-            .strip_suffix(']')
-            .and_then(|s| s.rsplit_once('['))
-        {
-            if !base.trim().is_empty() {
-                let suffix = suffix.to_ascii_lowercase();
-                let (digits, multiplier) = if let Some(s) = suffix.strip_suffix('m') {
-                    (s, 1_000_000)
-                } else if let Some(s) = suffix.strip_suffix('k') {
-                    (s, 1_000)
-                } else {
-                    (suffix.as_str(), 1)
-                };
-                if let Some(tokens) = digits
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|n| n.checked_mul(multiplier))
-                    .filter(|n| *n > 0)
-                {
-                    return tokens;
-                }
-            }
-        }
-    }
-    // Dynamic model-capability and experiment overrides remain unported.
-    200_000
+    // One resolver for the footer, the context panel and tool-search
+    // budgeting. The previous local copy mirrored the env override and the
+    // `[1m]` suffix but omitted deployment discovery, so a gateway that
+    // published 1M still budgeted tool search against 200k.
+    crate::compact::model_context_window(model).max(0) as u64
 }
 
 /// The effective `isDeferredTool` verdict: the caller's runtime set (MCP, LSP,
@@ -296,6 +247,32 @@ pub fn request_history(history: &[RichMessage], enabled: bool) -> Vec<RichMessag
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The auto-mode threshold divides by the model's window, so it must see
+    /// the real one: a suffix wins, a known id reads its catalog entry, and an
+    /// unknown id keeps the conservative default.
+    #[test]
+    fn context_window_reads_the_suffix_then_the_catalog() {
+        // `EnvGuard` takes the process-wide test-env lock itself; a second
+        // `process_env_guard()` here would deadlock on the non-reentrant mutex.
+        let enabled = crate::env_guard::EnvGuard::set_multiple(&[
+            ("USER_TYPE", "not-ant"),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "0"),
+        ]);
+        assert_eq!(context_window("claude-opus-4-6[1m]"), 1_000_000);
+        assert_eq!(context_window("deployment[1500k]"), 1_500_000);
+        // The 2026 frontier ids publish a 1M window in the catalog, so a bare
+        // id reads 1M here exactly as it does in the footer and the panel.
+        assert_eq!(context_window("claude-opus-4-6"), 1_000_000);
+        assert_eq!(context_window("claude-opus-4-5"), 200_000);
+        assert_eq!(context_window("totally-unknown"), 200_000);
+        drop(enabled);
+        let _disabled = crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
+        // The beta gate only removes the suffix path; the catalog's published
+        // window is still the model's real capacity.
+        assert_eq!(context_window("claude-opus-4-6[1m]"), 1_000_000);
+    }
+
     #[test]
     fn catalog_tool_search_gate_matches_the_legacy_haiku_rule() {
         let catalog = crate::model_catalog::ModelCatalog::builtin();

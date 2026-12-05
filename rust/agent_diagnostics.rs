@@ -114,7 +114,12 @@ impl AgentDiagnostics {
                     diagnostics.resource_critical.push(violation.message());
                 }
                 for warning in &limit_check.warnings {
-                    diagnostics.resource_warnings.push(warning.message());
+                    // A warning is below the limit; render the "approaching"
+                    // text so a diagnostic never reports a healthy run as
+                    // "limit exceeded".
+                    diagnostics
+                        .resource_warnings
+                        .push(warning.warning_message());
                 }
             }
         }
@@ -1132,6 +1137,52 @@ mod tests {
         assert_eq!(diagnostics.agent_id, "agent1");
         assert!(diagnostics.is_running);
         assert!(!diagnostics.recommendations.is_empty());
+    }
+
+    /// A run at 90% of its turn budget is healthy, so the diagnostics list must
+    /// describe it as approaching the limit rather than as an exceeded one.
+    #[test]
+    fn resource_warnings_do_not_report_a_healthy_run_as_exceeded() {
+        let metrics = MetricsSnapshot::new(
+            "agent1".to_string(),
+            "general-purpose".to_string(),
+            "session1".to_string(),
+        );
+        let health = HealthStatus::new(vec![HealthCheckResult::ok("check1", "ok")]);
+        let mut context = AgentExecutionContext::new(
+            "agent1".to_string(),
+            "general-purpose".to_string(),
+            "session1".to_string(),
+            ResourceLimits {
+                max_turns: Some(10),
+                max_memory_mb: None,
+                ..ResourceLimits::default()
+            },
+        );
+        context.usage.turns = 9;
+
+        let diagnostics = AgentDiagnostics::new(
+            "agent1".to_string(),
+            "general-purpose".to_string(),
+            "session1".to_string(),
+            AgentLifecycleState::Running,
+            metrics,
+            health,
+            Some(&context),
+        );
+        assert!(!diagnostics.resource_warnings.is_empty());
+        assert!(diagnostics.resource_critical.is_empty());
+        for warning in &diagnostics.resource_warnings {
+            assert!(!warning.contains("exceeded"), "{warning}");
+        }
+        assert!(
+            diagnostics
+                .resource_warnings
+                .iter()
+                .any(|warning| warning.contains("Approaching")),
+            "{:?}",
+            diagnostics.resource_warnings
+        );
     }
 
     #[test]

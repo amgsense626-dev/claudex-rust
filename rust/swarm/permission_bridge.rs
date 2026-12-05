@@ -1345,10 +1345,22 @@ struct BridgeState {
     permission_context: Option<SetToolPermissionContext>,
 }
 
+/// Lock the process-global bridge, recovering from a poisoned guard.
+///
+/// These setters run in the REPL thread and are read from teammate threads. A
+/// panic while the bridge was held used to make every later register/read
+/// panic; the state is a pair of replace-whole-value closures, so the last
+/// complete state is still meaningful for both the reader and the writer.
+fn bridge_lock() -> std::sync::MutexGuard<'static, BridgeState> {
+    bridge()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// `registerLeaderToolUseConfirmQueue` (`leaderPermissionBridge.ts:28-32`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn register_leader_tool_use_confirm_queue(setter: SetToolUseConfirmQueue) {
-    bridge().lock().expect("poisoned bridge").confirm_queue = Some(setter);
+    bridge_lock().confirm_queue = Some(setter);
 }
 
 /// `getLeaderToolUseConfirmQueue` (`:34-36`). `None` means the mailbox fallback
@@ -1356,39 +1368,31 @@ pub fn register_leader_tool_use_confirm_queue(setter: SetToolUseConfirmQueue) {
 /// `inProcessRunner.ts:195-198`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_leader_tool_use_confirm_queue() -> Option<SetToolUseConfirmQueue> {
-    bridge()
-        .lock()
-        .expect("poisoned bridge")
-        .confirm_queue
-        .clone()
+    bridge_lock().confirm_queue.clone()
 }
 
 /// `unregisterLeaderToolUseConfirmQueue` (`:38-40`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn unregister_leader_tool_use_confirm_queue() {
-    bridge().lock().expect("poisoned bridge").confirm_queue = None;
+    bridge_lock().confirm_queue = None;
 }
 
 /// `registerLeaderSetToolPermissionContext` (`:42-46`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn register_leader_set_tool_permission_context(setter: SetToolPermissionContext) {
-    bridge().lock().expect("poisoned bridge").permission_context = Some(setter);
+    bridge_lock().permission_context = Some(setter);
 }
 
 /// `getLeaderSetToolPermissionContext` (`:48-50`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_leader_set_tool_permission_context() -> Option<SetToolPermissionContext> {
-    bridge()
-        .lock()
-        .expect("poisoned bridge")
-        .permission_context
-        .clone()
+    bridge_lock().permission_context.clone()
 }
 
 /// `unregisterLeaderSetToolPermissionContext` (`:52-54`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn unregister_leader_set_tool_permission_context() {
-    bridge().lock().expect("poisoned bridge").permission_context = None;
+    bridge_lock().permission_context = None;
 }
 
 /// Both at once — a convenience for the REPL teardown path.
@@ -2185,6 +2189,27 @@ mod tests {
         );
         unregister_leader_bridge();
         assert!(get_leader_set_tool_permission_context().is_none());
+    }
+
+    /// A panic on the REPL thread while the leader bridge is held must not make
+    /// every teammate's permission read panic for the rest of the process.
+    #[test]
+    fn a_poisoned_leader_bridge_is_recovered_by_readers_and_writers() {
+        let _bridge = bridge_guard();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = bridge().lock().expect("first bridge lock");
+            panic!("poison the bridge while holding it");
+        }));
+        assert!(poisoned.is_err());
+
+        // Writer and reader both survive.
+        register_leader_set_tool_permission_context(Arc::new(|_, _| {}));
+        assert!(get_leader_set_tool_permission_context().is_some());
+        register_leader_tool_use_confirm_queue(Arc::new(|_| {}));
+        assert!(get_leader_tool_use_confirm_queue().is_some());
+        unregister_leader_bridge();
+        assert!(get_leader_set_tool_permission_context().is_none());
+        assert!(get_leader_tool_use_confirm_queue().is_none());
     }
 
     #[test]

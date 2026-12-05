@@ -1,4 +1,4 @@
-﻿//! Legacy's multi-server approval — `src/components/MCPServerMultiselectDialog.tsx`
+//! Legacy's multi-server approval — `src/components/MCPServerMultiselectDialog.tsx`
 //! (132 lines) with its shared copy `MCPServerDialogCopy.tsx`, reached from
 //! `src/services/mcpServerApproval.tsx` when two or more `.mcp.json` project
 //! servers are still `pending` (`getProjectMcpServerStatus() === 'pending'`).
@@ -365,11 +365,7 @@ impl McpMultiselectDialog {
             let is_focused = index == self.focused;
             let marker = if is_focused {
                 POINTER
-            } else if index > self.visible_from
-                && index < visible_to.saturating_sub(1)
-                && self.visible_from > 0
-                && index == self.visible_from
-            {
+            } else if index == self.visible_from && self.visible_from > 0 {
                 "↑"
             } else if index == visible_to.saturating_sub(1) && visible_to < count {
                 "↓"
@@ -385,7 +381,14 @@ impl McpMultiselectDialog {
         } else {
             DIALOG_HINT.to_owned()
         });
-        rows
+        // The row count is the erase accounting (`repaint`/`erase` walk back
+        // over it), so no row may exceed the terminal width: the terminal would
+        // soft-wrap it into a second screen row and the next erase would land
+        // one row off. Only the body used to be wrapped; the title, link,
+        // option names (which can be CJK) and hint are clipped here.
+        rows.into_iter()
+            .map(|row| super::truncate_to_width(&row, width))
+            .collect()
     }
 }
 
@@ -459,25 +462,50 @@ impl McpChoice {
     }
 }
 
-/// Greedy wrap, matching the approval dialog's rule: a word wider than the room
-/// is emitted whole and the caller's terminal folds it, rather than this being
-/// cut. The dialog's own rows are short except the body paragraph.
+/// Greedy word wrap measured in display columns (not characters, so a CJK
+/// word is not counted as half its painted width). A word wider than the room
+/// is broken on a grapheme boundary rather than emitted whole: this dialog
+/// paints with `Print`, so an over-wide row would soft-wrap and desynchronise
+/// the erase count. The caller still clips every row, which is the final guard.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return vec![text.to_owned()];
     }
     let mut rows: Vec<String> = Vec::new();
     let mut current = String::new();
+    let mut used = 0usize;
     for word in text.split(' ') {
-        if current.is_empty() {
-            current.push_str(word);
-        } else if current.chars().count() + 1 + word.chars().count() <= width {
-            current.push(' ');
-            current.push_str(word);
-        } else {
+        let word_width = super::band_width(word);
+        if !current.is_empty() {
+            if used + 1 + word_width <= width {
+                current.push(' ');
+                current.push_str(word);
+                used += 1 + word_width;
+                continue;
+            }
             rows.push(std::mem::take(&mut current));
-            current.push_str(word);
         }
+        if word_width <= width {
+            current.push_str(word);
+            used = word_width;
+            continue;
+        }
+        // Break an unbreakable word on display-column boundaries.
+        let mut piece = String::new();
+        let mut piece_width = 0usize;
+        for glyph in
+            ratatui::text::Span::raw(word).styled_graphemes(ratatui::style::Style::default())
+        {
+            let cells = super::band_width(glyph.symbol);
+            if piece_width + cells > width && !piece.is_empty() {
+                rows.push(std::mem::take(&mut piece));
+                piece_width = 0;
+            }
+            piece.push_str(glyph.symbol);
+            piece_width += cells;
+        }
+        current = piece;
+        used = piece_width;
     }
     if !current.is_empty() {
         rows.push(current);
@@ -531,7 +559,7 @@ fn run_with_terminal<W: Write>(
     if let Some(refusal) = refusal_for(stdin_is_terminal) {
         return Err(refusal);
     }
-    let width = terminal_size()
+    let mut width = terminal_size()
         .map(|(width, _)| width as usize)
         .unwrap_or(80);
     enable_raw_mode()?;
@@ -548,7 +576,18 @@ fn run_with_terminal<W: Write>(
                     break choice;
                 }
             }
-            Event::Resize(..) => {}
+            Event::Resize(columns, _) => {
+                // The terminal has already reflowed the rows painted at the old
+                // width, so a plain repaint would desync `painted` from the
+                // physical screen. Clear everything and repaint at the new
+                // width instead.
+                let next = usize::from(columns).max(1);
+                if next != width {
+                    width = next;
+                    queue!(out, crossterm::cursor::MoveTo(0, 0), Clear(ClearType::All))?;
+                    painted = 0;
+                }
+            }
             _ => {}
         }
     };
@@ -1011,6 +1050,45 @@ mod tests {
             .expect("body end");
         assert!(body_end > body_start, "the body wraps: {rows:?}");
         assert_eq!(rows[body_start..=body_end].join(" "), DIALOG_BODY);
+    }
+
+    #[test]
+    fn every_row_fits_the_painted_width_including_wide_names() {
+        let mut dialog =
+            McpMultiselectDialog::new(names(&["服务器名字非常长的一串中文名称", "beta"]));
+        for width in [1usize, 4, 8, 20, 40] {
+            let rows = dialog.lines(width);
+            for row in &rows {
+                assert!(
+                    crate::tty::band_width(row) <= width,
+                    "width {width}: {row:?} in {rows:?}"
+                );
+            }
+        }
+        // A Ctrl-C armed hint replaces the normal hint with a longer line.
+        dialog.interrupt_pending = true;
+        let rows = dialog.lines(10);
+        assert!(
+            rows.iter().all(|row| crate::tty::band_width(row) <= 10),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_measures_cells_and_breaks_an_unbroken_wide_word() {
+        // Widths at or above one wide glyph: `lines` clips the narrower cases.
+        for width in [2usize, 3, 5, 10] {
+            let rows = wrap("甲乙丙丁戊", width);
+            assert!(!rows.is_empty());
+            for row in &rows {
+                assert!(
+                    crate::tty::band_width(row) <= width,
+                    "width {width}: {row:?} in {rows:?}"
+                );
+            }
+        }
+        // Greedy word wrap still joins words with a single space when they fit.
+        assert_eq!(wrap("alpha beta gamma", 11).join("|"), "alpha beta|gamma");
     }
 
     #[test]

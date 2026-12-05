@@ -500,10 +500,7 @@ impl TeammateRuntime {
 
     /// `registerTask`'s observable half: the task is in the registry under its id.
     pub fn registered(&self) -> bool {
-        task_registry()
-            .lock()
-            .map(|tasks| tasks.contains_key(&self.task_id))
-            .unwrap_or(false)
+        registry_lock().contains_key(&self.task_id)
     }
 
     /// `updateTaskState` for this runtime's own field set: `onIdleCallbacks`
@@ -531,30 +528,35 @@ fn task_registry() -> &'static Mutex<BTreeMap<String, TeammateRuntime>> {
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Lock the registry, recovering from a poisoned guard.
+///
+/// The map is a set of independent task records. A panic while one record was
+/// being updated leaves no partially-written key behind (`BTreeMap` operations
+/// are not observable mid-update), so recovering the guard is strictly better
+/// than the old `if let Ok` / `.ok()`, which silently dropped a spawn (the
+/// teammate ran but was untracked) or made `get_task` report "missing".
+fn registry_lock() -> std::sync::MutexGuard<'static, BTreeMap<String, TeammateRuntime>> {
+    task_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// `registerTask` (`src/utils/task/framework.ts`): insert under `task.id`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn register_task(runtime: TeammateRuntime) {
-    if let Ok(mut tasks) = task_registry().lock() {
-        tasks.insert(runtime.task_id.clone(), runtime);
-    }
+    registry_lock().insert(runtime.task_id.clone(), runtime);
 }
 
 /// `getTask(taskId)`; `None` for an unknown id.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_task(task_id: &str) -> Option<TeammateRuntime> {
-    task_registry()
-        .lock()
-        .ok()
-        .and_then(|tasks| tasks.get(task_id).cloned())
+    registry_lock().get(task_id).cloned()
 }
 
 /// Every registered teammate task, in id order. Used by the leader-side waiters
 /// and by tests.
 pub fn list_teammate_tasks() -> Vec<TeammateRuntime> {
-    task_registry()
-        .lock()
-        .map(|tasks| tasks.values().cloned().collect())
-        .unwrap_or_default()
+    registry_lock().values().cloned().collect()
 }
 
 /// `updateTaskState` (`inProcessRunner.ts:519-541`) against the registry:
@@ -571,9 +573,7 @@ pub fn update_task_state<F>(task_id: &str, updater: F) -> bool
 where
     F: FnOnce(&mut TeammateRuntime) -> bool,
 {
-    let Ok(mut tasks) = task_registry().lock() else {
-        return false;
-    };
+    let mut tasks = registry_lock();
     let Some(task) = tasks.get_mut(task_id) else {
         return false;
     };
@@ -627,18 +627,13 @@ pub fn handle_plan_approval_response(task_id: &str) -> bool {
 /// pill stops showing it.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn evict_terminal_task(task_id: &str) -> bool {
-    task_registry()
-        .lock()
-        .map(|mut tasks| tasks.remove(task_id).is_some())
-        .unwrap_or(false)
+    registry_lock().remove(task_id).is_some()
 }
 
 /// Everything the registry holds, for a lane that needs to reset between cases.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_task_registry() {
-    if let Ok(mut tasks) = task_registry().lock() {
-        tasks.clear();
-    }
+    registry_lock().clear();
 }
 
 /// Serialize tests that own the task registry, and own it *exclusively*.
@@ -990,6 +985,31 @@ fn sample(items: &[String], random: Option<&[u8]>, offset: usize) -> Option<Stri
     Some(items[(byte as usize) % items.len()].clone())
 }
 
+/// Atomically claim a `running` task for its one terminal transition.
+///
+/// The claim both aborts the task and stamps it `Killed`, under the registry
+/// lock. The status change is load-bearing: the first phase of
+/// [`kill_in_process_teammate`] used to leave the status at `Running` while it
+/// released the lock, so two concurrent kills could both pass the `Running`
+/// check and each emit a terminal SDK event / remove the team member. (Legacy's
+/// JS is single-threaded, so its two-phase shape had no such window.) Setting
+/// the terminal status here makes the second kill observe `Killed` and return
+/// `false`.
+fn claim_running_task(task_id: &str) -> Option<TeammateRuntime> {
+    let mut snapshot: Option<TeammateRuntime> = None;
+    let claimed = update_task_state(task_id, |task| {
+        if task.status != TaskStatus::Running {
+            return false;
+        }
+        // Capture identity for the file work done outside the lock.
+        snapshot = Some(task.clone());
+        task.abort.abort();
+        task.status = TaskStatus::Killed;
+        true
+    });
+    if claimed { snapshot } else { None }
+}
+
 /// `killInProcessTeammate` (`spawnInProcess.ts:227-328`).
 ///
 /// Returns `false` (and changes nothing) when the task is missing, is not an
@@ -1004,21 +1024,7 @@ pub fn kill_in_process_teammate(
     teammates: Option<&mut super::spawn::TeamContextState>,
     emit: &mut dyn FnMut(SdkTaskTerminated),
 ) -> bool {
-    let mut snapshot: Option<TeammateRuntime> = None;
-    let killed = update_task_state(task_id, |task| {
-        if task.status != TaskStatus::Running {
-            return false;
-        }
-        // Capture identity for the file work the source does *after* the state
-        // update, to avoid file I/O inside the callback (`:301-304`).
-        snapshot = Some(task.clone());
-        task.abort.abort();
-        true
-    });
-    if !killed {
-        return false;
-    }
-    let Some(previous) = snapshot else {
+    let Some(previous) = claim_running_task(task_id) else {
         return false;
     };
 
@@ -1349,12 +1355,22 @@ pub fn run_in_process_teammate(
         // `createAbortController()` per turn (`:1056-1063`): Escape stops the
         // turn; the lifecycle controller stops the teammate.
         let work_abort = AbortHandle::new();
-        update_task_state(task_id, |task| {
+        // Do not resurrect a task a concurrent kill has already claimed: the
+        // kill sets `Killed` (and aborts) between the loop condition above and
+        // this update. Writing `Running` blindly here could then make the
+        // completion path below emit "completed" for a killed teammate.
+        let started = update_task_state(task_id, |task| {
+            if task.status.is_terminal() {
+                return false;
+            }
             task.work_abort = work_abort.clone();
             task.status = TaskStatus::Running;
             task.is_idle = false;
             true
         });
+        if !started {
+            break;
+        }
 
         let context_messages = all_messages.clone();
         let user_message = Json::String(current_prompt.clone());
@@ -2309,6 +2325,40 @@ mod tests {
             &mut |_| {}
         ));
         assert_eq!(emitted.len(), 1, "no double bookend");
+        clear_task_registry();
+    }
+
+    /// The kill's claim is atomic: the status flips to terminal inside the one
+    /// registry update that also aborts, so a second claim (a racing kill) sees
+    /// `Killed` and gets `None` instead of running the terminal side effects a
+    /// second time.
+    #[test]
+    fn a_running_task_can_be_claimed_only_once() {
+        let _registry = registry_guard();
+        clear_task_registry();
+        let runtime =
+            spawn_in_process_teammate(&config("tester"), "sess-1", Some("toolu-1")).expect("spawn");
+
+        let first = claim_running_task(&runtime.task_id).expect("the running task is claimed");
+        assert_eq!(first.task_id, runtime.task_id);
+        assert!(runtime.abort.is_aborted(), "the claim aborts the task");
+        assert_eq!(
+            get_task(&runtime.task_id).map(|task| task.status),
+            Some(TaskStatus::Killed),
+            "the claim stamps the terminal state before releasing the lock"
+        );
+        assert!(
+            claim_running_task(&runtime.task_id).is_none(),
+            "a second claim must not run the terminal side effects again"
+        );
+        // A task that never ran is not claimable either.
+        let mut pending = TeammateRuntime {
+            status: TaskStatus::Pending,
+            ..runtime.clone()
+        };
+        pending.task_id = "t-pending".to_owned();
+        register_task(pending);
+        assert!(claim_running_task("t-pending").is_none());
         clear_task_registry();
     }
 

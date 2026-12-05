@@ -1,4 +1,3 @@
-﻿
 #[cfg(not(target_os = "windows"))]
 compile_error!("Claudex is Windows-only; macOS/Linux builds are unsupported.");
 
@@ -75,6 +74,7 @@ mod context_analysis;
 mod context_breakdown;
 mod custom_api_storage;
 mod deep_link;
+mod deployment_limits;
 mod diagnostics;
 mod direct_connect;
 mod embedded_search;
@@ -322,11 +322,11 @@ use bootstrap::{DispatchTarget, apply_rewrites, classify};
 use cli_args::{InputFormat, Options, OutputFormat, PermissionMode};
 use command_queue::{PromptInputMode, QueueAuditSink, QueuePriority, TurnQueue};
 use commands::dispatch_command;
-use provider_types::ApiFormat;
 use config::Settings;
 use hooks::{HookEvent, HookOutcome, Hooks};
 use output::{OutputMetadata, OutputTransaction, OutputWriter, StructuredMessage};
 use permissions::{Decision, PermissionContext, Permissions};
+use provider_types::ApiFormat;
 use session::{Session, SessionLocator};
 use tools::{LocalTools, ToolCall, ToolDefinition, ToolResult};
 
@@ -2476,10 +2476,17 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         None => ApiClient::new(settings.clone())?,
     }
     .with_fast_mode(Some(persisted_fast_mode));
+    // Learn the deployment's published window before anything reads it. The
+    // footer, the context panel and the auto-compact threshold all resolve the
+    // window from the catalogue when they are built, so a gateway model that
+    // published 1M would otherwise spend the whole session believing it has
+    // 200k. Cheap: one cached file, or one 2-second `/models` probe on a custom
+    // endpoint only.
+    client.warm_deployment_limits(&client.model());
     // Refresh PERSISTS `oauth.json`, so it targets the writable home, not the
     // `--settings` document root (`settings.config_dir`). See
     // `config::Settings::state_dir`.
-    let credential_refresher = api::oauth_refresher_for(&settings.state_dir);
+    let credential_refresher = api::oauth_refresher_for(settings.state_dir());
     client.enable_oauth_refresh_with(credential_refresher.clone());
     if interactive_flow && session_state.locator.is_some() {
         let db_path = sandbox_paths.claudex_home.join("command_history.db");
@@ -2770,17 +2777,12 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     if options.effort.is_none() {
         options.effort = agent_selection.effort.clone();
     }
-    // `--thinking enabled` is the deprecated explicit opt-in and has always
-    // meant high effort in this port. Seed it here — after the agent's own
-    // preference but before `ModelRuntime` reads `options.effort` — so the
-    // single `request_effort()` resolution carries it to the wire instead of
-    // the later registry refresh overwriting the startup value. An explicit
-    // `--effort` (including `none`/`auto`) or `CLAUDE_CODE_EFFORT_LEVEL` still
-    // outranks this default.
-    if options.effort.is_none() {
-        let implied = thinking_implied_effort(&options).map(str::to_owned);
-        options.effort = implied;
-    }
+    // `--thinking enabled` implies high effort, but it is NOT seeded into
+    // `options.effort` here: `ModelRuntime::with_catalog` resolves the
+    // implied level below a configured `effortLevel`, and an explicit
+    // `--effort` (including `none`/`auto`) or `CLAUDE_CODE_EFFORT_LEVEL`
+    // outranks both. Seeding it here used to take the explicit-flag branch
+    // in that resolution and silently override the settings level.
     let agent_initial_prompt = agent_selection.initial_prompt.clone();
     if agent_selection.agent_type.is_some() {
         session_state.save()?;
@@ -3049,10 +3051,21 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         // does not open until `:2591`. So legacy fetches on BOTH the headless and
         // the REPL path, and this call is deliberately not behind `options.print`.
         //
-        // Fire-and-forget in legacy (`void`); here it is synchronous and bounded
-        // by the 5 s fetch timeout. A failure is logged and swallowed, which is
-        // `fetchBootstrapData`'s own `catch (error) { logError(error) }`
-        // (`bootstrap.ts:140-142`): a cache warm must never fail a run.
+        // Legacy is fire-and-forget (`void`) and this port must be too: the
+        // fetch is bounded at 5 s, and running it inline delayed the first TUI
+        // frame on every credentialed start even though its only product is a
+        // cache the model picker reads back. Spawning keeps the first frame
+        // immediate, exactly like the `populate_account_info_at_startup` and
+        // settings-sync spawns below.
+        //
+        // The no-config cold start stays network-free in either shape:
+        // `fetch_bootstrap_with` returns `BootstrapSkip::NoCredentials` before
+        // sending when there is neither a usable OAuth token nor an API key, so
+        // this thread exits at once and never probes the network.
+        //
+        // A failure is logged and swallowed, which is `fetchBootstrapData`'s own
+        // `catch (error) { logError(error) }` (`bootstrap.ts:140-142`): a cache
+        // warm must never fail a run.
         //
         // The throttle is `0` — legacy's `getFeatureValue_CACHED_MAY_BE_STALE(
         // 'tengu_cicada_nap_ms', 0)` default. This tree has no GrowthBook client
@@ -3063,28 +3076,39 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             let file = paths.legacy_global_config_file();
             let defaults = config::default_global_config();
             let backup_dir = paths.claudex_home.join("backups");
+            let bare = options.bare;
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_millis() as u64)
                 .unwrap_or(0);
-            if let Err(error) = bootstrap_api::run_startup_prefetch(
-                &file,
-                &defaults,
-                &backup_dir,
-                options.bare,
-                0,
-                now_ms,
-            ) {
-                // Legacy's equivalent is `void`-ed and reports through the debug
-                // log (`src/utils/telemetry/bootstrap.ts:42-109`), never stderr.
-                // Writing it to stderr made every `-p` run emit
-                // `[Bootstrap] Skipped: no usable OAuth or API key` on a host
-                // without credentials, which is a divergence a caller can see:
-                // any script comparing stderr gets a line legacy never writes.
-                crate::diagnostics::log_for_debugging(
-                    &format!("{error}"),
-                    crate::diagnostics::DebugLogLevel::Warn,
-                );
+            // Legacy's equivalent is `void`-ed and reports through the debug
+            // log (`src/utils/telemetry/bootstrap.ts:42-109`), never stderr:
+            // writing it to stderr made every `-p` run emit
+            // `[Bootstrap] Skipped: no usable OAuth or API key` on a host
+            // without credentials, a line legacy never writes.
+            let prefetch = std::thread::spawn(move || {
+                if let Err(error) = bootstrap_api::run_startup_prefetch(
+                    &file,
+                    &defaults,
+                    &backup_dir,
+                    bare,
+                    0,
+                    now_ms,
+                ) {
+                    crate::diagnostics::log_for_debugging(
+                        &format!("{error}"),
+                        crate::diagnostics::DebugLogLevel::Warn,
+                    );
+                }
+            });
+            // A detached std::thread does NOT keep the process alive the way a
+            // pending Node handle does, so a short `-p` run would exit before
+            // the cache write. Headless has no "first frame" to protect, so
+            // join there and keep its observable behaviour unchanged. The
+            // interactive path stays detached: the REPL outlives the 5 s fetch
+            // window, and the user sees the prompt immediately.
+            if !interactive_flow {
+                let _ = prefetch.join();
             }
         }
         // Legacy's preAction slot: after the managed-settings / policy-limits
@@ -6618,6 +6642,15 @@ fn handle_action(
                 {
                     models.apply_session_effort(options, Some(level));
                     registry.effort = models.request_effort();
+                } else {
+                    // The resumed session saved no level (or `auto`), which is
+                    // an explicit "provider default" preference. The process is
+                    // still carrying the PREVIOUS session's level, so without
+                    // this arm a mid-session `/resume` inherits an effort the
+                    // resumed transcript never ran with. Session-only: this
+                    // must not write the user's settings file.
+                    models.apply_session_effort(options, None);
+                    registry.effort = models.request_effort();
                 }
                 if let Some(mode) = resumed
                     .metadata
@@ -7224,9 +7257,11 @@ fn handle_action(
                     "Effort setting: {} (session preference).\n{}\n{}",
                     models.app_effort_level().as_deref().unwrap_or("auto"),
                     describe(registry),
-                    registry.prompt_usage.status(tokens::ReportedOutputUsage::from_usage(
-                        registry.last_usage.as_ref()
-                    ))
+                    registry
+                        .prompt_usage
+                        .status(tokens::ReportedOutputUsage::from_usage(
+                            registry.last_usage.as_ref()
+                        ))
                 ),
                 "auto" | "unset" => {
                     models.set_effort_level(options, None)?;
@@ -7770,7 +7805,13 @@ fn handle_action(
 }
 
 const MAX_COMPACT_INSTRUCTIONS: usize = 4 * 1024;
-const MAX_COMPACT_TRANSCRIPT_CHARS: usize = 120_000;
+/// Input budget for the compaction transcript, in estimated tokens.
+///
+/// A character cap is the wrong unit: 120k chars of Chinese source is roughly
+/// 120k tokens, while 120k chars of English prose is ~30k, so the same constant
+/// meant two very different fractions of the summarizer's window. Tokens are
+/// what the provider bills and what the model can hold.
+const MAX_COMPACT_TRANSCRIPT_TOKENS: usize = 60_000;
 
 /// Input-side token count of one provider turn. Each provider names the field
 /// differently, so all three spellings are accepted and `None` is honest about
@@ -7782,6 +7823,32 @@ fn input_tokens_from_usage(usage: Option<&serde_json::Value>) -> Option<u64> {
         .or_else(|| usage.get("prompt_tokens"))
         .or_else(|| usage.get("promptTokenCount"))
         .and_then(serde_json::Value::as_u64)
+}
+
+/// Tokens the model is actually holding in context right now.
+///
+/// This is the figure the auto-compact threshold and the context panel must
+/// compare against, and it is NOT the input half alone: Anthropic reports the
+/// prompt as three separate fields (`input_tokens`, `cache_creation_input_tokens`,
+/// `cache_read_input_tokens`) and on a long cached session the cache reads are
+/// the overwhelming majority of the context. A threshold fed by `input_tokens`
+/// therefore fires hundreds of thousands of tokens late — the turn is already
+/// over the limit before compaction is considered. OpenAI-compatible wires fold
+/// the cached part into `prompt_tokens` and report it again as
+/// `cached_tokens`/`prompt_tokens_details.cached_tokens`, which
+/// [`attachments::token_count_from_usage`] already knows how to read.
+///
+/// When the provider reported no usage at all (a resumed session before its
+/// first turn, or a wire that omits it), fall back to the local estimator rather
+/// than reporting zero, which would suppress compaction entirely.
+fn context_tokens_in_use(registry: &ToolRegistry, conversation: &[RichMessage]) -> i64 {
+    registry
+        .last_usage
+        .as_ref()
+        .map(crate::attachments::token_count_from_usage)
+        .filter(|tokens| *tokens > 0)
+        .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX))
+        .unwrap_or_else(|| compact::estimate_rich_messages_tokens(conversation))
 }
 
 /// Transcript path for a session, used for the `read the full transcript at:`
@@ -7849,9 +7916,23 @@ fn compact_transcript(session: &Session, prefix_count: usize) -> String {
 /// Serialize a message slice for a compaction prompt. `end` is clamped to
 /// the message count; callers pass `index..len` for `/rewind`'s
 /// "Summarize from here" arm.
+///
+/// The RICH track is preferred whenever it aligns with the text track. The text
+/// track is one string per visible turn, so a summary built from it never sees
+/// a single `tool_use` argument, `tool_result` body, read file, or applied edit —
+/// the model is asked to "preserve file paths and decisions" about a
+/// conversation in which every file path lived inside a tool result it was not
+/// shown. Falling back to the text projection is still correct for a legacy
+/// session that never had a rich track, and for a mid-turn interruption whose
+/// two tracks disagree (the alignment check refuses those).
 fn compact_transcript_range(session: &Session, start: usize, end: usize) -> String {
     let start = start.min(session.messages.len());
     let end = end.min(session.messages.len()).max(start);
+    if let Some(rich) =
+        session::rich_slice_for_messages(&session.messages, &session.rich_history, start, end)
+    {
+        return rich_conversation_transcript(rich);
+    }
     let mut transcript = String::new();
     for message in &session.messages[start..end] {
         transcript.push_str(match message.role.as_str() {
@@ -7863,15 +7944,32 @@ fn compact_transcript_range(session: &Session, start: usize, end: usize) -> Stri
         transcript.push_str(message.content.trim());
         transcript.push_str("\n\n");
     }
-    if transcript.chars().count() > MAX_COMPACT_TRANSCRIPT_CHARS {
-        let truncated: String = transcript
-            .chars()
-            .skip(transcript.chars().count() - MAX_COMPACT_TRANSCRIPT_CHARS)
-            .collect();
-        format!("[earlier transcript truncated]\n\n{truncated}")
-    } else {
-        transcript
+    cap_compact_transcript(transcript)
+}
+
+/// Hold a compaction transcript to [`MAX_COMPACT_TRANSCRIPT_TOKENS`], keeping the
+/// START and the END of the conversation.
+///
+/// Keeping only the tail (what this used to do) threw away the goals, the
+/// constraints and the first file paths — precisely the facts a handoff summary
+/// is supposed to preserve — while keeping the most recent tool chatter. The
+/// head/tail split keeps the opening instructions and the current work item and
+/// drops the middle, which is where repeated file dumps live.
+fn cap_compact_transcript(transcript: String) -> String {
+    if crate::compact::rough_token_count(&transcript) <= MAX_COMPACT_TRANSCRIPT_TOKENS as i64 {
+        return transcript;
     }
+    let chars: Vec<char> = transcript.chars().collect();
+    // Roughly 4 chars per token for prose and code; use the same rule the
+    // estimator uses so the two agree about when the cap is hit.
+    let keep_chars = (MAX_COMPACT_TRANSCRIPT_TOKENS * 4).min(chars.len());
+    let head_chars = keep_chars / 4;
+    let tail_chars = keep_chars - head_chars;
+    let head: String = chars[..head_chars].iter().collect();
+    let tail: String = chars[chars.len() - tail_chars..].iter().collect();
+    format!(
+        "{head}\n\n[middle of the conversation truncated to fit the summarizer's input budget]\n\n{tail}"
+    )
 }
 
 fn request_compact_summary(
@@ -12318,7 +12416,11 @@ fn record_local_command(
     }
 
     if let Err(error) = state.update_with_provider(
-        messages, &history, None, registry.last_usage.clone(), registry.prompt_usage,
+        messages,
+        &history,
+        None,
+        registry.last_usage.clone(),
+        registry.prompt_usage,
     ) {
         registry.history = previous_history;
         return Err(error);
@@ -12385,7 +12487,11 @@ fn run_bash_mode_prompt(
         history.push(RichMessage::user(text));
     }
     if let Err(error) = state.update_with_provider(
-        messages, &history, None, registry.last_usage.clone(), registry.prompt_usage,
+        messages,
+        &history,
+        None,
+        registry.last_usage.clone(),
+        registry.prompt_usage,
     ) {
         messages.truncate(base);
         registry.history = previous_history;
@@ -18395,7 +18501,7 @@ fn check_max_budget_usd(registry: &ToolRegistry) -> Result<()> {
 
 #[cfg(test)]
 mod session_thinking_tests {
-    use super::{resolve_session_thinking, resolve_session_thinking_mode};
+    use super::{resolve_session_thinking, resolve_session_thinking_mode, thinking_from_sources};
 
     /// Legacy's resolution order (`main.tsx:2462-2494`): explicit CLI mode wins;
     /// otherwise a positive `MAX_THINKING_TOKENS` selects a budget, an explicit
@@ -18457,6 +18563,35 @@ mod session_thinking_tests {
         assert_eq!(
             resolve_session_thinking(None, Some(-1.0), None),
             Some(("adaptive".into(), None))
+        );
+    }
+
+    /// The merges upstream of `resolve_session_thinking`: an explicit CLI
+    /// budget outranks `MAX_THINKING_TOKENS` (the fallback-only contract the
+    /// provider layer pins), and the env ≤0/garbage disable shortcut only
+    /// fires when no CLI budget was given.
+    #[test]
+    fn cli_thinking_budget_outranks_env_budget() {
+        assert_eq!(
+            thinking_from_sources(None, Some("1024"), Some(32_000.0), None),
+            ("enabled".into(), Some(32_000))
+        );
+        assert_eq!(
+            thinking_from_sources(None, Some("0"), Some(8192.0), None),
+            ("enabled".into(), Some(8192))
+        );
+        // Env fallback is unchanged when no CLI budget is present.
+        assert_eq!(
+            thinking_from_sources(None, Some("1024"), None, None),
+            ("enabled".into(), Some(1024))
+        );
+        assert_eq!(
+            thinking_from_sources(None, Some("0"), None, None),
+            ("disabled".into(), None)
+        );
+        assert_eq!(
+            thinking_from_sources(None, Some("garbage"), None, None),
+            ("disabled".into(), None)
         );
     }
 }
@@ -19868,7 +20003,15 @@ mod max_budget_usd_tests {
     }
 }
 
+/// Serialize a rich conversation for the compaction prompt.
+///
+/// Every block kind that carries information the next turn may need is
+/// represented, and long tool results are individually capped rather than
+/// dropped: one `Read` of a 2 MB log must not consume the whole summarizer
+/// budget and hide the forty file paths that came before it.
 fn rich_conversation_transcript(messages: &[RichMessage]) -> String {
+    /// Largest slice of one tool result the summarizer sees.
+    const TOOL_RESULT_CHARS: usize = 4_000;
     let mut transcript = String::new();
     for message in messages {
         transcript.push_str(match message.role.as_str() {
@@ -19891,22 +20034,41 @@ fn rich_conversation_transcript(messages: &[RichMessage]) -> String {
                     ));
                 }
                 api::ContentBlock::ToolResult(result) => {
-                    transcript.push_str(&format!("[tool_result {}]\n", result.content.trim()));
+                    let content = result.content.trim();
+                    if content.chars().count() > TOOL_RESULT_CHARS {
+                        let head: String = content.chars().take(TOOL_RESULT_CHARS).collect();
+                        transcript.push_str(&format!(
+                            "[tool_result ({chars} chars, truncated) {head}]\n",
+                            chars = content.chars().count()
+                        ));
+                    } else {
+                        transcript.push_str(&format!("[tool_result {content}]\n"));
+                    }
+                }
+                api::ContentBlock::InstructionAttachment { path, .. } => {
+                    transcript.push_str(&format!("[context file {path}]\n"));
+                }
+                api::ContentBlock::Thinking { thinking, .. }
+                | api::ContentBlock::Reasoning(thinking) => {
+                    // The reasoning is part of how the work was decided; keep a
+                    // bounded excerpt so the summary can preserve the decision
+                    // rather than only its visible result.
+                    let excerpt: String = thinking.chars().take(2_000).collect();
+                    transcript.push_str(&format!("[reasoning {excerpt}]\n"));
+                }
+                api::ContentBlock::Image(_) => transcript.push_str("[image]\n"),
+                api::ContentBlock::Document { media_type, .. } => {
+                    transcript.push_str(&format!("[document {media_type}]\n"));
+                }
+                api::ContentBlock::ToolReferences { names, .. } => {
+                    transcript.push_str(&format!("[tool_search results {}]\n", names.join(", ")));
                 }
                 _ => {}
             }
         }
         transcript.push('\n');
     }
-    if transcript.chars().count() > MAX_COMPACT_TRANSCRIPT_CHARS {
-        let truncated: String = transcript
-            .chars()
-            .skip(transcript.chars().count() - MAX_COMPACT_TRANSCRIPT_CHARS)
-            .collect();
-        format!("[earlier transcript truncated]\n\n{truncated}")
-    } else {
-        transcript
-    }
+    cap_compact_transcript(transcript)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20116,15 +20278,24 @@ fn thinking_from_sources(
     cli_budget: Option<f64>,
     enabled: Option<bool>,
 ) -> (String, Option<u64>) {
-    let tokens = match env_budget.filter(|raw| !raw.is_empty()) {
-        Some(raw) => {
-            let parsed = crate::compact::js_parse_int_radix10(raw);
-            if explicit.is_none() && parsed.is_none_or(|value| value <= 0) {
-                return ("disabled".into(), None);
+    // An explicit CLI budget outranks the env budget — the same fallback-only
+    // contract the provider layer already applies to `MAX_THINKING_TOKENS`
+    // (`explicit_budget_outranks_zero_max_thinking_env_on_every_provider`).
+    // The env's ≤0/garbage "disable thinking" shortcut only fires when no
+    // CLI budget was given; previously `MAX_THINKING_TOKENS=0
+    // --max-thinking-tokens 8192` silently disabled thinking outright.
+    let tokens = match cli_budget {
+        Some(value) => Some(value),
+        None => match env_budget.filter(|raw| !raw.is_empty()) {
+            Some(raw) => {
+                let parsed = crate::compact::js_parse_int_radix10(raw);
+                if explicit.is_none() && parsed.is_none_or(|value| value <= 0) {
+                    return ("disabled".into(), None);
+                }
+                parsed.map(|value| value as f64)
             }
-            parsed.map(|value| value as f64)
-        }
-        None => cli_budget,
+            None => None,
+        },
     };
     resolve_session_thinking(explicit, tokens, enabled).unwrap_or_else(|| ("adaptive".into(), None))
 }
@@ -21723,11 +21894,7 @@ fn ask_rich(
                 &compact::TIME_BASED_MC_CONFIG_DEFAULTS,
             );
             let auto_compact_enabled = compact::is_auto_compact_enabled_for_process();
-            let estimated_tokens = registry
-                .last_input_tokens
-                .map(|tokens| tokens as i64)
-                .unwrap_or_else(|| compact::estimate_rich_messages_tokens(&conversation));
-            // `autoCompactIfNeeded`'s decision (`autoCompact.ts:241-285`): the
+            let estimated_tokens = context_tokens_in_use(registry, &conversation); // `autoCompactIfNeeded`'s decision (`autoCompact.ts:241-285`): the
             // recursion guards, the reactive-only / context-collapse
             // suppressions, the threshold compare and the circuit breaker all
             // live in `compact`. This build is the external one, so every
@@ -21892,7 +22059,8 @@ fn ask_rich(
             // is reconciled against this set once the request returns.
             let mut streamed_calls = std::collections::HashSet::new();
             if let Some(live) = &registry.live_controls {
-                live.effort.record_usage(registry.last_usage.as_ref(), registry.prompt_usage);
+                live.effort
+                    .record_usage(registry.last_usage.as_ref(), registry.prompt_usage);
                 live.effort
                     .begin_request(busy_effort_mirror(client, registry), &mut options);
             }
@@ -22056,14 +22224,10 @@ fn ask_rich(
                             && reactive_compact.try_begin()
                         {
                             let _ = ptl.token_gap;
-                            let pre_tokens = ptl
-                                .counts
-                                .actual_tokens
-                                .or(registry.last_input_tokens)
-                                .unwrap_or_else(|| {
-                                    compact::estimate_rich_messages_tokens(&conversation).max(0)
-                                        as u64
-                                });
+                            let pre_tokens = ptl.counts.actual_tokens.map_or_else(
+                                || context_tokens_in_use(registry, &conversation).max(0) as u64,
+                                |tokens| tokens,
+                            );
                             if try_auto_compact_in_turn(
                                 client,
                                 messages,
@@ -22842,14 +23006,18 @@ fn ask_rich(
     // attempts, just as when loading a session interrupted after tool use.
     let outcome = outcome.map_err(|error| {
         if let Some(id) = last_completed_tool.as_deref()
-            && messages.last().is_some_and(|message| message.role == "user")
-            && let Some(index) = conversation[prior_history_len..].iter().rposition(|message| {
-                message.content.iter().any(|block| match block {
-                    api::ContentBlock::ToolResult(result) => result.id == id,
-                    api::ContentBlock::ToolReferences { id: call_id, .. } => call_id == id,
-                    _ => false,
+            && messages
+                .last()
+                .is_some_and(|message| message.role == "user")
+            && let Some(index) = conversation[prior_history_len..]
+                .iter()
+                .rposition(|message| {
+                    message.content.iter().any(|block| match block {
+                        api::ContentBlock::ToolResult(result) => result.id == id,
+                        api::ContentBlock::ToolReferences { id: call_id, .. } => call_id == id,
+                        _ => false,
+                    })
                 })
-            })
         {
             let recovered = session::deserialize_messages_for_resume(
                 messages,
@@ -23078,6 +23246,22 @@ impl SessionState {
             } else {
                 match locator.load(id) {
                     Ok(session) => session,
+                    // An exact-ID file that exists but cannot be read (corrupt
+                    // JSON, an unsupported version, or a body whose id differs
+                    // from its name) is NOT "no such session". Treating every
+                    // load error as a miss sent this branch into `search`,
+                    // which could silently resume a *different* session whose
+                    // title merely matched the id, and hid the real corruption
+                    // behind "found no matching session". Report the read error
+                    // and leave the file untouched for manual repair.
+                    Err(error) if locator.exists(id) => {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "--resume could not read session {id}; the file was left in \
+                                 place for manual repair"
+                            )
+                        });
+                    }
                     Err(_) => {
                         let matches = locator.search(id)?;
                         match matches.as_slice() {
@@ -23384,6 +23568,86 @@ impl SessionState {
         *messages = retained;
         *rich_history = retained_history;
         Ok(())
+    }
+}
+
+/// Resume must never turn a corrupt exact-ID session into a *different*
+/// session. `SessionState::open` used to treat every `locator.load` error as a
+/// cache miss and fall through to `search`, so a file that exists but cannot be
+/// parsed lost to any other session whose title merely matched the id. This
+/// pins the fixed branch: an exact-ID file that is present but unreadable
+/// surfaces its read error and leaves the bytes untouched.
+#[cfg(test)]
+mod session_resume_corruption_tests {
+    use super::*;
+    // `Options::try_parse_from` comes from clap's `Parser` trait; the crate-root
+    // import is private and `use super::*` does not carry it into a submodule.
+    use clap::Parser;
+
+    #[test]
+    fn exact_id_corrupt_session_reports_read_error_instead_of_resuming_another() {
+        let _serial = crate::test_support::process_env_guard();
+        let _env = crate::test_support::EnvGuard::new(&[
+            "HOME",
+            "USERPROFILE",
+            "CLAUDEX_CONFIG_DIR",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDEX_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let claudex = dir.path().join("claudex");
+        let legacy = dir.path().join("legacy");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&claudex).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
+            for name in [
+                "CLAUDEX_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ] {
+                std::env::remove_var(name);
+            }
+        }
+        let mut options = Options::try_parse_from(["claudex"]).unwrap();
+        // Interactive load tolerates the missing credential; only the session
+        // store matters here.
+        let settings = Settings::load_for_interactive(&options).unwrap();
+        let id = "11111111-1111-4111-8111-111111111111";
+
+        let locator = SessionLocator::new(&settings.data_dir).unwrap();
+        // A decoy whose TITLE is the requested id: the pre-fix `search` fallback
+        // would match it and resume the wrong conversation.
+        let _decoy = locator.create(Some(id.to_owned())).unwrap();
+
+        let corrupt = b"{ this is not a session".as_slice();
+        let path = locator.store().path_for(id);
+        std::fs::write(&path, corrupt).unwrap();
+
+        options.resume = Some(id.to_owned());
+        let error = match SessionState::open(&options, &settings, None, true) {
+            Ok(_) => panic!(
+                "a corrupt exact-id session fell through to search and resumed {}",
+                id
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains("could not read session"),
+            "the read error must name the corrupt session, got: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            corrupt,
+            "a failed resume must leave the corrupt file untouched for manual repair"
+        );
     }
 }
 

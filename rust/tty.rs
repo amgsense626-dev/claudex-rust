@@ -19454,8 +19454,7 @@ struct BandFrame {
 fn first_changed_row(previous: &BandFrame, next: &BandFrame) -> usize {
     let common = previous.rows.len().min(next.rows.len());
     for index in 0..common {
-        let crossed_boundary =
-            (index < previous.answer_rows) != (index < next.answer_rows);
+        let crossed_boundary = (index < previous.answer_rows) != (index < next.answer_rows);
         if crossed_boundary || previous.rows[index] != next.rows[index] {
             return index;
         }
@@ -20207,8 +20206,11 @@ impl LiveBand {
         // Decide the incremental seam while `printed` is only borrowed; the
         // result is a pair of plain indices so the mutation below is free to
         // take `&mut self`. `None` means "not provably safe — full repaint".
-        let incremental = self.printed.as_ref().and_then(|(kind, printed_level, previous)| {
-            if *kind != self.kind
+        let incremental = self
+            .printed
+            .as_ref()
+            .and_then(|(kind, printed_level, previous)| {
+                if *kind != self.kind
                 || *printed_level != level
                 // A wrong count means the last paint and the screen disagree;
                 // only the erase path (`erase` walks back over `visible`) can
@@ -20224,15 +20226,15 @@ impl LiveBand {
                 // row, which is harmless on screen but breaks the byte parity
                 // every first-paint test pins; leave it to the plain path.
                 || previous.rows.is_empty()
-            {
-                return None;
-            }
-            // `first` may equal the row count when every shared row and the
-            // answer boundary matched and just the caret moved.
-            let first = first_changed_row(previous, &painted);
-            let current = previous.caret.map_or(self.visible, |(_, row)| row);
-            (first <= current).then_some((first, current))
-        });
+                {
+                    return None;
+                }
+                // `first` may equal the row count when every shared row and the
+                // answer boundary matched and just the caret moved.
+                let first = first_changed_row(previous, &painted);
+                let current = previous.caret.map_or(self.visible, |(_, row)| row);
+                (first <= current).then_some((first, current))
+            });
         if let Some((first, current)) = incremental {
             queue!(out, MoveToColumn(0))?;
             if current > first {
@@ -21007,9 +21009,7 @@ fn apply_pending_turn_usage(state: &mut InteractiveState) {
         return;
     };
     drop(slot);
-    state
-        .identity
-        .commit_turn_usage(&footer, Instant::now());
+    state.identity.commit_turn_usage(&footer, Instant::now());
 }
 
 /// Report one streamed-turn event to the TUI's live band.
@@ -22078,7 +22078,10 @@ fn run_tui(
     // opens (requirement: `claudex` must start without API config) and every
     // local command, `/login`, and `/model` keep working; this only tells the
     // user why a turn would not.
-    if matches!(state.identity.credential_status, CredentialStatus::NotConfigured) {
+    if matches!(
+        state.identity.credential_status,
+        CredentialStatus::NotConfigured
+    ) {
         state.status = Some(
             "No credential configured — run /login (or /model) to start a conversation".into(),
         );
@@ -31974,13 +31977,14 @@ mod interactive_tests {
         .unwrap();
 
         let mut emitted = Vec::new();
-        for character in "abcdefghijklmnopqrstuvwxyz0123456789".chars().cycle().take(100) {
+        for character in "abcdefghijklmnopqrstuvwxyz0123456789"
+            .chars()
+            .cycle()
+            .take(100)
+        {
             let mut bytes = Vec::new();
-            band.apply(
-                &mut bytes,
-                &TurnEvent::AssistantText(character.to_string()),
-            )
-            .unwrap();
+            band.apply(&mut bytes, &TurnEvent::AssistantText(character.to_string()))
+                .unwrap();
             emitted.extend_from_slice(&bytes);
         }
         let text = String::from_utf8(emitted).unwrap();
@@ -32010,7 +32014,11 @@ mod interactive_tests {
         twin.refresh_footer(now);
         let full = format!(
             "prior answer rows\nsecond prior row\n{}",
-            "abcdefghijklmnopqrstuvwxyz0123456789".chars().cycle().take(100).collect::<String>()
+            "abcdefghijklmnopqrstuvwxyz0123456789"
+                .chars()
+                .cycle()
+                .take(100)
+                .collect::<String>()
         );
         twin.apply(&mut Vec::new(), &TurnEvent::AssistantText(full))
             .unwrap();
@@ -32528,6 +32536,44 @@ mod interactive_tests {
             ui::viewport_height(&state, now),
             rendered.buffer.area.height
         );
+    }
+
+    #[test]
+    fn the_welcome_header_names_the_concrete_model_not_only_its_tier() {
+        let now = Instant::now();
+        let mut state = state();
+        state.chrome = true;
+        state.show_welcome = true;
+        state.resize(100, 30);
+        state.project = r"C:\work".to_owned();
+        apply_mode_reply(
+            &mut state,
+            InteractiveReply::ActionApplied {
+                mode: None,
+                client: ClientIdentity::fixture("claude-sonnet-4-6"),
+            },
+        )
+        .unwrap();
+        let rows = ui::plain_rows(&ui::render(&state, 100, now).buffer);
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("claude-sonnet-4-6 · Balance")),
+            "{rows:?}"
+        );
+        for width in [40u16, 60, 100, 120] {
+            state.resize(width, 30);
+            let rows = ui::plain_rows(&ui::render(&state, width, now).buffer);
+            assert!(
+                rows.iter()
+                    .all(|row| ratatui::text::Span::raw(row.as_str()).width()
+                        <= usize::from(width)),
+                "{width}: {rows:?}"
+            );
+            assert!(
+                rows.join("\n").contains("claude-sonnet-4-6"),
+                "{width}: {rows:?}"
+            );
+        }
     }
 
     #[test]
@@ -33319,7 +33365,12 @@ mod interactive_tests {
         let mut wide = LiveBand::with_rows(40, 999);
         wide.apply(&mut Vec::new(), &TurnEvent::AssistantText("x".repeat(400)))
             .unwrap();
-        assert_eq!(wide.rows().len(), STREAM_BAND_ROWS);
+        // At 40 columns, 400 `x`s are exactly ten full rows, so there is no
+        // 11th partial row to paint: the cap shows as "at most the ceiling",
+        // and the ten rows are the tail of the wrapped answer.
+        let wide_rows = wide.rows();
+        assert_eq!(wide_rows.len(), STREAM_BAND_ROWS - 1);
+        assert!(wide_rows.iter().all(|row| row.chars().all(|c| c == 'x')));
     }
 
     #[test]
@@ -34397,11 +34448,11 @@ mod interactive_tests {
         *finished_usage_slot()
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
-        let mut state = InteractiveState::with_history(
-            HistoryStore::in_memory("fixture", None),
-            (80, 24),
-        );
-        state.identity.apply_client(ClientIdentity::fixture("model"));
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
+        state
+            .identity
+            .apply_client(ClientIdentity::fixture("model"));
         {
             let _armed = StreamBandGuard::arm(80, STREAM_BAND_ROWS);
             // Two observations two seconds apart: six output tokens over two
@@ -35542,10 +35593,9 @@ mod interactive_tests {
         use permissions::PermissionMode as Mode;
 
         // `USER_TYPE` is read at call time (legacy `getNextPermissionMode`);
-        // hold the lock so the ant-gate test cannot flip it mid-assertion.
-        let _guard = USER_TYPE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // hold the process-wide env lock so no other module's test can flip it
+        // mid-assertion.
+        let _guard = crate::test_support::process_env_guard();
 
         assert_eq!(
             InteractiveState::next_permission_mode(Mode::Default, false),
@@ -35578,10 +35628,6 @@ mod interactive_tests {
         );
     }
 
-    /// Serialises the two tests that pin `USER_TYPE` (legacy
-    /// `getNextPermissionMode` reads `process.env.USER_TYPE` at call time).
-    static USER_TYPE_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn permission_mode_cycle_honours_the_ant_gate() {
         // Probe `.tmp-vim-probe/tty-parity.ts` (`modeCycle.ant`): with
@@ -35590,13 +35636,12 @@ mod interactive_tests {
         // `default`.
         use permissions::PermissionMode as Mode;
 
-        let _guard = USER_TYPE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = std::env::var("USER_TYPE").ok();
-        // SAFETY: `USER_TYPE_LOCK` serialises every test that reads or writes
-        // this variable, and the previous value is restored below.
-        unsafe { std::env::set_var("USER_TYPE", "ant") };
+        // `USER_TYPE` is process state shared with every other module's tests.
+        // `EnvGuard` takes the one process-wide test-env lock and restores the
+        // previous value on unwind, so a panic cannot leave `ant` set for later
+        // tests. (Modules that still use a private lock remain a known
+        // cross-module race, documented in the audit backlog.)
+        let _user = crate::env_guard::EnvGuard::set("USER_TYPE", "ant");
 
         assert_eq!(
             InteractiveState::next_permission_mode(Mode::Default, true),
@@ -35606,11 +35651,6 @@ mod interactive_tests {
             InteractiveState::next_permission_mode(Mode::Default, false),
             Mode::Default
         );
-
-        match previous {
-            Some(value) => unsafe { std::env::set_var("USER_TYPE", value) },
-            None => unsafe { std::env::remove_var("USER_TYPE") },
-        }
     }
 
     #[test]
@@ -39206,6 +39246,7 @@ mod mouse_selection_wiring_tests {
         let now = Instant::now();
         let url = "https://example.test/docs/abcdefghij";
         let code = "    x  =  1  \n    中文";
+        let labelled_code = format!("┌─ text\n{code}");
         for (entry, expected) in [
             (TranscriptEntry::assistant(url), url),
             (
@@ -39213,8 +39254,10 @@ mod mouse_selection_wiring_tests {
                 "Tool: Read(资料.txt)",
             ),
             (
+                // A named fence opens with its `┌─ text` label row, and a
+                // drag copies every visible row, label included.
                 TranscriptEntry::assistant(format!("```text\n{code}\n```")),
-                code,
+                labelled_code.as_str(),
             ),
             (
                 TranscriptEntry::tool_use("Read", "资料/long/path.txt"),

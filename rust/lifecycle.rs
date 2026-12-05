@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +49,12 @@ impl ShutdownReason {
 }
 
 static SIGNAL_STATE: OnceLock<Arc<AtomicU8>> = OnceLock::new();
+
+/// Serialises [`ShutdownController::install`]. Without it two concurrent
+/// callers can both observe `SIGNAL_STATE` empty, each publish its own Arc to
+/// [`WINDOWS_CTRL_STATE`] and register a second handler; the one whose
+/// `SIGNAL_STATE.set` loses then holds a controller no signal will ever reach.
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(windows)]
 static WINDOWS_CTRL_STATE: OnceLock<Arc<AtomicU8>> = OnceLock::new();
@@ -375,6 +381,12 @@ pub struct ShutdownController {
 impl ShutdownController {
     /// Install the signal bridge once and return a cheap poll handle.
     pub fn install() -> anyhow::Result<Self> {
+        // Re-check under the lock: the first caller publishes SIGNAL_STATE,
+        // every later caller must return that same Arc rather than racing to
+        // install a second, unreachable one.
+        let _install_guard = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(state) = SIGNAL_STATE.get() {
             return Ok(Self {
                 state: Arc::clone(state),
@@ -1331,6 +1343,10 @@ fn registry_lock_is_stale(
 #[derive(Debug)]
 struct RegistryLock {
     path: PathBuf,
+    /// The exact bytes written to the lock file. [`Drop`] compares them before
+    /// unlinking so a lock that was judged stale and replaced by another owner
+    /// is not deleted out from under its new holder.
+    token: String,
 }
 
 impl RegistryLock {
@@ -1344,7 +1360,10 @@ impl RegistryLock {
                         format!("could not write registry lock {}", path.display())
                     })?;
                     file.sync_all().ok();
-                    return Ok(Self { path });
+                    return Ok(Self {
+                        path,
+                        token: bytes.clone(),
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let contents = fs::read_to_string(&path).ok();
@@ -1398,7 +1417,29 @@ impl RegistryLock {
 
 impl Drop for RegistryLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Release atomically. Read-then-unlink leaves a window in which a
+        // successor reclaimed the stale path and created its own lock between
+        // the comparison and the removal, after which the removal frees the
+        // successor's lock. Rename the path out of the way first, then compare
+        // the moved file: the destination is ours or a successor's, never a
+        // third writer's in between.
+        static RELEASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let Some(name) = self.path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let seq = RELEASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let private = self
+            .path
+            .with_file_name(format!(".{name}.release.{}.{seq}", std::process::id()));
+        if fs::rename(&self.path, &private).is_err() {
+            return;
+        }
+        if fs::read_to_string(&private).ok().as_deref() == Some(self.token.as_str()) {
+            let _ = fs::remove_file(&private);
+        } else {
+            // The path now belongs to another owner; put its lock back.
+            let _ = fs::rename(&private, &self.path);
+        }
     }
 }
 
@@ -2561,7 +2602,7 @@ pub fn should_defer_very_slow_ops(
     last_interaction_ms: i64,
     now_ms: i64,
 ) -> bool {
-    is_interactive && last_interaction_ms > now_ms - INTERACTION_QUIET_WINDOW_MS
+    is_interactive && last_interaction_ms > now_ms.saturating_sub(INTERACTION_QUIET_WINDOW_MS)
 }
 
 /// The two slow operations run in order, with the message sweep once per
@@ -2622,7 +2663,13 @@ pub const DEFAULT_CLEANUP_PERIOD_DAYS: u64 = 30;
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cleanup_cutoff_ms(now_ms: i64, cleanup_period_days: Option<u64>) -> i64 {
     let days = cleanup_period_days.unwrap_or(DEFAULT_CLEANUP_PERIOD_DAYS);
-    now_ms - (days as i64) * 24 * 60 * 60 * 1000
+    // The retention comes from a settings file, so it is not trusted to fit
+    // the arithmetic: a huge value saturates to the oldest representable
+    // instant, which (like legacy's Invalid Date) prunes nothing.
+    let period_ms = i64::try_from(days)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(24 * 60 * 60 * 1000);
+    now_ms.saturating_sub(period_ms)
 }
 
 /// `gracefulShutdown.ts:418-429` -- the failsafe scales with the SessionEnd
@@ -5620,6 +5667,31 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_replaced_lock_leaves_the_successor_in_place() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(".successor.lock");
+        let lock = RegistryLock::acquire(path.clone()).unwrap();
+
+        // Simulate the reclaim race: another owner judged this lock stale and
+        // wrote its own payload to the same path before our guard dropped.
+        let successor = RegistryLockPayload {
+            pid: 7,
+            identity: None,
+            taken_at: timestamp() + 5,
+        }
+        .encode();
+        fs::write(&path, &successor).unwrap();
+
+        drop(lock);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            successor,
+            "a replaced lock belongs to its new holder; drop must not unlink it"
+        );
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn registry_lock_holds_a_lock_whose_identity_matches_and_reclaims_an_aged_one() {
         let directory = tempdir().unwrap();
         let path = directory.path().join(".legacy.lock");
@@ -8466,6 +8538,22 @@ mod background_housekeeping {
             NOW_MS - 365 * 86_400_000
         );
         assert_eq!(cleanup_cutoff_ms(NOW_MS, Some(0)), NOW_MS);
+    }
+
+    #[test]
+    fn cleanup_cutoff_saturates_an_unrepresentable_retention() {
+        // `cleanupPeriodDays` is a settings-file number, not a trusted i64.
+        // Both an out-of-range u64 and an in-range day count whose millisecond
+        // multiply overflows must saturate the period, not panic in debug or
+        // wrap in release.
+        let overflowing_days = (i64::MAX / 86_400_000 + 1) as u64;
+        let saturated = NOW_MS.saturating_sub(i64::MAX);
+        assert_eq!(cleanup_cutoff_ms(NOW_MS, Some(u64::MAX)), saturated);
+        assert_eq!(cleanup_cutoff_ms(NOW_MS, Some(overflowing_days)), saturated);
+        assert!(saturated < NOW_MS);
+        // And the interaction-window subtraction cannot overflow on a
+        // clock reading near the i64 floor.
+        assert!(should_defer_very_slow_ops(true, 0, i64::MIN));
     }
 
     #[test]

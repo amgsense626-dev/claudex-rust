@@ -45,8 +45,8 @@ impl ResourceLimits {
             // before its tool calls run. Callers can still set an explicit cap.
             max_output_tokens: None,
             max_duration: Some(Duration::from_secs(3600)), // 1 hour
-            max_memory_mb: Some(8192), // Raised for concurrent agent execution
-            tool_timeout: Duration::from_secs(300), // 5 minutes
+            max_memory_mb: Some(8192),                     // Raised for concurrent agent execution
+            tool_timeout: Duration::from_secs(300),        // 5 minutes
         }
     }
 
@@ -193,6 +193,38 @@ impl ResourceLimitExceeded {
         }
     }
 
+    /// Text for a *warning* on the same axis.
+    ///
+    /// Warnings are emitted when a run is approaching a ceiling (over 80% used
+    /// by [`AgentExecutionContext::check_limits`]), not when it has crossed it.
+    /// Rendering a warning with [`Self::message`] said "exceeded", which made a
+    /// healthy run at 81% look like a hard stop in the health check and the
+    /// diagnostics recommendation list.
+    pub fn warning_message(&self) -> String {
+        match self {
+            Self::MaxTurns { limit, used } => {
+                format!("Approaching agent turn limit (used {used} of {limit} allowed)")
+            }
+            Self::MaxToolCalls { limit, used } => {
+                format!("Approaching agent tool-call limit (used {used} of {limit} allowed)")
+            }
+            Self::MaxInputTokens { limit, used } => {
+                format!("Approaching agent input-token limit (used {used} of {limit} allowed)")
+            }
+            Self::MaxOutputTokens { limit, used } => {
+                format!("Approaching agent output-token limit (used {used} of {limit} allowed)")
+            }
+            Self::MaxDuration { limit, used } => format!(
+                "Approaching agent duration limit (used {:.1}s of {:.1}s allowed)",
+                used.as_secs_f64(),
+                limit.as_secs_f64()
+            ),
+            Self::MaxMemory { limit, used } => {
+                format!("Approaching agent memory limit (used {used}MB of {limit}MB allowed)")
+            }
+        }
+    }
+
     /// Percentage of limit used (0-100)
     pub fn usage_percent(&self) -> u32 {
         match self {
@@ -218,9 +250,9 @@ impl ResourceLimitExceeded {
 /// The limit stops used to surface only as formatted strings
 /// (`bail!("{message}")`), so a caller could not tell "the run's tool-call
 /// budget was reached" from "the tool failed" without sniffing text. The
-/// [`std::fmt::Display`] output is byte-identical to the old messages, so every
-/// string-based assertion still sees the same bytes; [`limit_exceeded`] is the
-/// typed read.
+/// [`std::fmt::Display`] output is the limit's own human-readable message
+/// (limit name plus used/allowed counts), so a string-based consumer still gets
+/// an actionable line; [`limit_exceeded`] is the typed read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentLimitExceeded {
     limit: ResourceLimitExceeded,
@@ -859,6 +891,46 @@ mod tests {
         assert!(msg.contains("10"));
     }
 
+    /// A warning is emitted before the limit is crossed, so it must not use the
+    /// "exceeded" wording the hard stop uses. Both strings still name the limit
+    /// and its counts.
+    #[test]
+    fn warning_message_never_claims_the_limit_was_exceeded() {
+        let warning = ResourceLimitExceeded::MaxToolCalls {
+            limit: 100,
+            used: 81,
+        };
+        let message = warning.warning_message();
+        assert!(message.contains("Approaching"), "{message}");
+        assert!(!message.contains("exceeded"), "{message}");
+        assert!(message.contains("81"), "{message}");
+        assert!(message.contains("100"), "{message}");
+
+        for warning in [
+            ResourceLimitExceeded::MaxTurns { limit: 10, used: 9 },
+            ResourceLimitExceeded::MaxInputTokens {
+                limit: 1000,
+                used: 900,
+            },
+            ResourceLimitExceeded::MaxOutputTokens {
+                limit: 1000,
+                used: 900,
+            },
+            ResourceLimitExceeded::MaxDuration {
+                limit: Duration::from_secs(10),
+                used: Duration::from_secs(9),
+            },
+            ResourceLimitExceeded::MaxMemory {
+                limit: 100,
+                used: 90,
+            },
+        ] {
+            let message = warning.warning_message();
+            assert!(message.starts_with("Approaching"), "{message}");
+            assert!(!message.contains("exceeded"), "{message}");
+        }
+    }
+
     #[test]
     fn test_execution_context_creation() {
         let ctx = AgentExecutionContext::new(
@@ -995,10 +1067,10 @@ mod tests {
                 used: 20_000
             }
         );
-        // The Display text is the pre-existing message bytes.
+        // The Display text names the limit and shows used/allowed counts.
         assert_eq!(
             error.to_string(),
-            "Maximum output tokens exceeded: 20000 > 16000"
+            "Agent resource limit exceeded: output tokens (used 20000 of 16000 allowed)"
         );
 
         // Same rule for the prompt side.
@@ -1079,7 +1151,12 @@ mod tests {
             limit.limit(),
             &ResourceLimitExceeded::MaxToolCalls { limit: 1, used: 1 }
         );
-        assert!(error.to_string().contains("Maximum tool calls exceeded"));
+        assert!(
+            error
+                .to_string()
+                .contains("Agent resource limit exceeded: tool calls"),
+            "{error}"
+        );
     }
 
     /// The cap is inclusive: `begin_turn` refuses the (limit + 1)-th turn and

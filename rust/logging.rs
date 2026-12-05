@@ -93,16 +93,31 @@ pub struct LogEntry {
 }
 
 impl LogEntry {
-    /// Convert to JSON line string.
+    /// Convert to JSON line string, redacting a caller-built entry.
     pub fn to_jsonl(&self) -> Result<String, serde_json::Error> {
-        let mut redacted = self.clone();
-        redacted.message = crate::error_log::redact_for_log(&self.message);
-        redacted.module = self.module.as_deref().map(crate::error_log::redact_for_log);
-        redacted.metadata = self
-            .metadata
-            .as_ref()
-            .map(crate::error_log::redact_json_for_log);
-        let mut line = serde_json::to_string(&redacted)?;
+        self.to_jsonl_inner(true)
+    }
+
+    /// Serialize without re-running the redaction pass.
+    ///
+    /// [`LoggingSystem::log`] redacts on ingress before storing the entry, so
+    /// calling [`Self::to_jsonl`] from there clones the whole entry and runs
+    /// the credential/path regexes a second time on every logged line — the
+    /// hot path this file exists to serve. The wire bytes are identical because
+    /// the ingress pass already produced them.
+    fn to_jsonl_inner(&self, redact: bool) -> Result<String, serde_json::Error> {
+        let mut line = if redact {
+            let mut redacted = self.clone();
+            redacted.message = crate::error_log::redact_for_log(&self.message);
+            redacted.module = self.module.as_deref().map(crate::error_log::redact_for_log);
+            redacted.metadata = self
+                .metadata
+                .as_ref()
+                .map(crate::error_log::redact_json_for_log);
+            serde_json::to_string(&redacted)?
+        } else {
+            serde_json::to_string(self)?
+        };
         line.push('\n');
         Ok(line)
     }
@@ -310,24 +325,29 @@ impl LoggingSystem {
         }
         state.entries.push_back(entry.clone());
 
-        // Write to file if configured
+        // Write to file if configured. The entry was redacted on ingress, so
+        // the serializer must not repeat that pass.
         if let Some(file) = state.log_file.as_mut()
-            && let Ok(jsonl) = entry.to_jsonl()
+            && let Ok(jsonl) = entry.to_jsonl_inner(false)
         {
             let _ = file.write_all(jsonl.as_bytes());
-            state.current_file_size += jsonl.len() as u64;
+            state.current_file_size = state.current_file_size.saturating_add(jsonl.len() as u64);
 
             // Check if rotation is needed
             if state.current_file_size >= MAX_LOG_FILE_SIZE
                 && let Some(log_path) = state.log_file_path.clone()
             {
                 state.log_file = None;
-                let _ = Self::rotate_log_file_internal(&log_path);
-                // Reopen file
+                let rotation = Self::rotate_log_file_internal(&log_path);
+                // Reopen in BOTH outcomes. A failed rotation must not silently
+                // disable file logging, and the reopened handle's real length
+                // keeps a still-unrotated file from being counted from zero.
                 if let Ok(new_file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                    state.current_file_size =
+                        new_file.metadata().map_or(0, |metadata| metadata.len());
                     state.log_file = Some(new_file);
-                    state.current_file_size = 0;
                 }
+                let _ = rotation;
             }
         }
 
@@ -450,21 +470,27 @@ impl LoggingSystem {
     pub fn rotate_log_file(&self) -> io::Result<()> {
         let mut state = self.state.lock();
 
-        if let Some(log_path) = state.log_file_path.clone() {
-            state.log_file = None;
-            Self::rotate_log_file_internal(&log_path)?;
+        let Some(log_path) = state.log_file_path.clone() else {
+            return Ok(());
+        };
+        state.log_file = None;
+        let rotation = Self::rotate_log_file_internal(&log_path);
 
-            // Reopen file
-            let new_file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)?;
-
-            state.log_file = Some(new_file);
-            state.current_file_size = 0;
+        // Reopen unconditionally. The previous `?` returned with
+        // `state.log_file == None`, so one transient rotation failure
+        // (a locked archive, an existing destination) silently dropped every
+        // later log line for the rest of the process.
+        match OpenOptions::new().create(true).append(true).open(&log_path) {
+            Ok(new_file) => {
+                state.current_file_size = new_file.metadata().map_or(0, |metadata| metadata.len());
+                state.log_file = Some(new_file);
+            }
+            Err(reopen_error) => {
+                return Err(rotation.err().unwrap_or(reopen_error));
+            }
         }
 
-        Ok(())
+        rotation
     }
 
     /// Internal log rotation implementation.
@@ -727,5 +753,59 @@ mod tests {
         assert_eq!(metadata["path"], "[REDACTED_PATH]");
         assert_eq!(metadata["safe"], "keep");
         assert!(!entry.to_jsonl().unwrap().contains("private prompt"));
+    }
+
+    fn first_jsonl(dir: &Path) -> PathBuf {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"))
+            .expect("a log file")
+    }
+
+    #[test]
+    fn file_output_stays_redacted_when_the_ingress_pass_is_the_only_pass() {
+        // `log` redacts before storing, so the serializer it uses skips the
+        // second pass. This pins that the on-disk line is still scrubbed.
+        let dir = tempfile::tempdir().unwrap();
+        let logger = LoggingSystem::new(LogLevel::Trace);
+        logger.init_file_logging(dir.path()).unwrap();
+        logger.log_with_metadata(
+            LogLevel::Info,
+            "open C:\\Users\\alice\\repo".to_string(),
+            serde_json::json!({"apiKey": "sk-ant-abcdefghijklmnop"}),
+        );
+
+        let contents = std::fs::read_to_string(first_jsonl(dir.path())).unwrap();
+        assert!(!contents.contains("alice"), "{contents}");
+        assert!(!contents.contains("sk-ant-abcdefghijklmnop"), "{contents}");
+        assert!(contents.contains("[REDACTED]"), "{contents}");
+        assert!(contents.contains("[REDACTED_PATH]"), "{contents}");
+    }
+
+    #[test]
+    fn a_failed_rotation_keeps_file_logging_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file where the archive DIRECTORY belongs makes
+        // `rotate_log_file_internal` fail at `create_dir_all` before any
+        // rename, which is the deterministic way to reach the failure arm.
+        std::fs::write(dir.path().join("archive"), b"block").unwrap();
+        let logger = LoggingSystem::new(LogLevel::Info);
+        logger.init_file_logging(dir.path()).unwrap();
+
+        logger.info("before".to_string());
+        assert!(
+            logger.rotate_log_file().is_err(),
+            "rotation must report failure"
+        );
+        logger.info("after".to_string());
+
+        let contents = std::fs::read_to_string(first_jsonl(dir.path())).unwrap();
+        assert!(contents.contains("before"), "{contents}");
+        assert!(
+            contents.contains("after"),
+            "logging must continue after a failed rotation: {contents}"
+        );
     }
 }

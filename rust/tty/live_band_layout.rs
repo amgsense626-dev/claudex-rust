@@ -4,7 +4,7 @@ use ratatui::{
 };
 
 use super::{
-    BandFrame, BandKind, LiveBand, STREAM_BAND_ROWS, keybindings,
+    BandFrame, BandKind, LiveBand, keybindings,
     live_review::{Direction, Review},
     truncate_to_width,
 };
@@ -33,8 +33,7 @@ impl Slots<'_> {
         let status = free >= 2;
         let prompt = self.prompt.is_some() && free >= 3;
         (
-            free
-                .saturating_sub(usize::from(status))
+            free.saturating_sub(usize::from(status))
                 .saturating_sub(usize::from(prompt)),
             status,
             prompt,

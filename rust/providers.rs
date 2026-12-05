@@ -3489,7 +3489,7 @@ impl ProviderAdapter for Bedrock {
         {
             let betas = body
                 .as_object_mut()
-                .expect("request is an object")
+                .context("Bedrock request body is not an object")?
                 .entry("anthropic_beta")
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
@@ -3669,6 +3669,31 @@ enum ResponsesTextKind {
 enum ResponsesTextUpdate<'a> {
     Delta(&'a str),
     Snapshot(&'a str),
+}
+
+/// Re-emit an error-shaped SSE body as the envelope the retry classifier
+/// expects, preserving the provider's own type/code.
+///
+/// Both stream readers (`RichStream::accept` and `StreamState::accept` in
+/// `api.rs`) share this rule: a bare `"message"` such as `Overloaded` would be
+/// classified as `MalformedSse`, turning a retryable overload or rate limit
+/// into a terminal turn.
+pub(crate) fn provider_error_envelope(value: &Value) -> String {
+    let error = &value["error"];
+    let message = error
+        .as_str()
+        .or_else(|| error.pointer("/message").and_then(Value::as_str))
+        .or_else(|| value.pointer("/message").and_then(Value::as_str))
+        .unwrap_or("provider error");
+    let kind = error
+        .pointer("/type")
+        .and_then(Value::as_str)
+        .or_else(|| error.pointer("/code").and_then(Value::as_str))
+        .unwrap_or("provider_error");
+    format!(
+        "provider SSE error: {}",
+        json!({"error": {"type": kind, "message": message}})
+    )
 }
 
 impl RichStream {
@@ -4043,13 +4068,16 @@ impl RichStream {
             }
         }
         if value.get("error").is_some() || value["type"] == "error" {
-            bail!(
-                "provider SSE error: {}",
-                value
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("provider error")
-            );
+            // The body-shape check runs on the streaming path where the frame
+            // had no `event: error` name (a Bedrock `chunk` payload or a
+            // gateway that never names its events). The transport's retry
+            // classifier reads the provider error TYPE out of the message text
+            // (`classify_stream_error_text` in `api.rs`), so a bare message
+            // such as "Overloaded" would be classified as `MalformedSse` and
+            // a retryable overload/rate limit would end the turn. Keep the
+            // provider's own type/code in the envelope; the words the caller
+            // sees are still the provider's message.
+            bail!("{}", provider_error_envelope(&value));
         }
         match self.kind {
             // Bedrock's event-stream `response` payload is an Anthropic Messages
@@ -5956,6 +5984,10 @@ mod tests {
     /// The beta header is asserted at the request layer in `api::tests`.
     #[test]
     fn task_budget_reaches_only_the_anthropic_serialized_body() {
+        // A host (or CI shell) that exports this gate would make the first
+        // assertion fail for an environmental reason: the gate is exactly the
+        // first-party-only condition under test. Pin it off for this test.
+        let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "");
         let budget = super::super::TaskBudget {
             total: 250_000,
             remaining: Some(100_000),
@@ -9424,6 +9456,68 @@ mod tests {
             error.to_string().contains("Overloaded"),
             "the provider message was lost: {error}"
         );
+    }
+
+    /// An error-shaped body that arrives WITHOUT an `event: error` name must
+    /// keep the provider's type in the message. The transport retry classifier
+    /// (`classify_stream_error_text` in `api.rs`) looks for
+    /// `overloaded_error` / `rate_limit_error` / `api_error` in that text, so
+    /// dropping the type would turn a retryable overload or rate limit into a
+    /// terminal `MalformedSse`.
+    #[test]
+    fn an_unnamed_error_body_keeps_the_provider_type_for_retry_classification() {
+        for (payload, expected_type) in [
+            (
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+                "overloaded_error",
+            ),
+            (
+                r#"{"error":{"type":"rate_limit_error","code":"slow_down","message":"slow down"}}"#,
+                "rate_limit_error",
+            ),
+        ] {
+            let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+            let error = stream
+                .accept(SseFrame::unnamed(payload), &mut |_| {})
+                .unwrap_err();
+            let text = error.to_string();
+            assert!(
+                text.contains(expected_type),
+                "the provider type {expected_type} was lost: {text}"
+            );
+            assert!(
+                text.contains("provider SSE error"),
+                "the error was not reported as a provider SSE failure: {text}"
+            );
+            // The point of keeping the type is that the retry classifier sees
+            // it. Assert the verdict, not just the substring: a regression in
+            // `classify_stream_error_text` would otherwise leave this green.
+            assert!(
+                super::super::is_retryable_stream_error(&error),
+                "the retry classifier no longer treats {expected_type} as retryable: {text}"
+            );
+        }
+        // The provider's own sentence is still what the operator reads.
+        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+        let error = stream
+            .accept(
+                SseFrame::unnamed(
+                    r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+                ),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Overloaded"));
+        // A top-level `message` next to `type: error` is used instead of the
+        // generic fallback.
+        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+        let error = stream
+            .accept(
+                SseFrame::unnamed(r#"{"type":"error","message":"gateway down"}"#),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("gateway down"), "{error}");
     }
 
     /// An error frame with NO body is an error, not a truncation. The SDK

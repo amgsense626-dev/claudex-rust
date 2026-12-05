@@ -496,7 +496,7 @@ fn decorate_markdown_rows(
         // short code lines. `Line::style` is what the transcript painter fills across the
         // whole row (`ui::render_transcript`), so the code surface becomes a real band
         // without padding the text and without touching the copy buffer.
-        if false && let Some(background) = block_style.bg {
+        if let Some(background) = block_style.bg {
             for row in &mut rows.lines[first_row..] {
                 row.line.style = row.line.style.bg(background);
             }
@@ -561,11 +561,16 @@ mod tests {
             let theme = Theme::from_name(name);
             for width in [1, 3, 8, 27, 80] {
                 let rows = ui::assistant_tail_rows(tail, width, &theme, lead);
-                assert_eq!(
-                    rows,
-                    assistant_themed_rows(&complete, width, &theme),
-                    "{name}, {width} columns"
+                // The full render prefixes its named fence opener with a
+                // `┌─ RuSt` label row (`2bfa380`); the mid-fence tail has no
+                // opener to label. Compare everything after that row.
+                let full = assistant_themed_rows(&complete, width, &theme);
+                assert!(
+                    full[0].line.to_string().starts_with("● ┌─"),
+                    "{name}: {}",
+                    full[0].line
                 );
+                assert_eq!(rows, full[1..], "{name}, {width} columns");
                 assert!(rows.iter().all(|r| r.line.width() <= usize::from(width)));
                 if width != 80 {
                     continue;
@@ -600,6 +605,33 @@ mod tests {
     }
 
     #[test]
+    fn code_rows_paint_the_surface_across_the_whole_row() {
+        // The span background only covers the glyphs, leaving a ragged edge on
+        // short code lines. The row-level style is what `render_transcript`
+        // fills across the full frame width, so every code row must carry it
+        // (and prose/label rows must not).
+        let theme = Theme::from_name("dark");
+        let surface = theme
+            .color("bashMessageBackgroundColor")
+            .expect("the dark palette ships a code surface");
+        let rows = assistant_themed_rows("```rust\nok\n```", 40, &theme);
+        let code = rows
+            .iter()
+            .find(|row| row.line.to_string().trim() == "ok")
+            .expect("the code row is painted");
+        assert_eq!(code.line.style.bg, Some(surface));
+        assert!(
+            rows.iter()
+                .filter(|row| row.line.to_string().trim() != "ok")
+                .all(|row| row.line.style.bg != Some(surface)),
+            "only code rows own the code surface: {:?}",
+            rows.iter()
+                .map(|row| row.line.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn stream_tail_losing_the_opener_at_the_byte_limit_keeps_the_live_page() {
         let mut source = format!(
             "````rs\n{}",
@@ -630,6 +662,11 @@ mod tests {
         };
         let rows = ui::assistant_tail_rows(tail, 40, &theme, lead);
         let full = assistant_themed_rows(&format!("````rust\nliteral before {tail}"), 40, &theme);
+        // The full render opens with the fence's `┌─ rust` label row
+        // (`2bfa380`); a tail that starts mid-fence has no opener to label, so
+        // its first row is the literal fence line. Skip each side's own opener
+        // and the rest must agree.
+        assert_eq!(full[0].line.to_string(), "● ┌─ rust");
         assert_eq!(&rows[1..], &full[1..]);
         assert_eq!(rows[0].line.spans[1].content, "````");
         assert_eq!(
@@ -648,10 +685,16 @@ mod tests {
             };
             let tail = "    return \"**中**\" # note\n~~~\n**after**";
             let rows = ui::assistant_tail_rows(tail, 40, &theme, lead);
-            assert_eq!(
-                rows,
-                assistant_themed_rows(&format!("{opening}\n{tail}"), 40, &theme)
-            );
+            let full = assistant_themed_rows(&format!("{opening}\n{tail}"), 40, &theme);
+            // A named fence opening renders its `┌─ {lang}` label row first
+            // (`2bfa380`); the mid-fence tail has no opener to label, so the
+            // label row is the only difference.
+            if lang.is_empty() {
+                assert_eq!(rows, full);
+            } else {
+                assert_eq!(full[0].line.to_string(), format!("● ┌─ {lang}"));
+                assert_eq!(rows, full[1..]);
+            }
             assert!(
                 rows[0]
                     .line
@@ -710,9 +753,14 @@ mod tests {
             "let a\n````\n\n",
             "let a\n````\n\n**ok**",
         ] {
+            // The full render labels its named fence opener (`┌─ rust`,
+            // `2bfa380`); the inherited-fence tail has no opener row to label,
+            // so compare everything after it.
+            let full = assistant_themed_rows(&format!("{opener}{tail}"), 30, &theme);
+            assert_eq!(full[0].line.to_string(), "● ┌─ rust", "{tail:?}");
             assert_eq!(
                 ui::assistant_tail_rows(tail, 30, &theme, inherited),
-                assistant_themed_rows(&format!("{opener}{tail}"), 30, &theme),
+                full[1..],
                 "{tail:?}"
             );
         }
@@ -763,7 +811,10 @@ mod tests {
             assert_eq!(
                 rows.iter().map(Line::to_string).collect::<Vec<_>>(),
                 [
-                    "● let s = \"甲\"; // ✓",
+                    // A fenced block with a language opens with its label row
+                    // (`2bfa380`, the chat path's `┌─ {lang}`) before the code.
+                    "● ┌─ rust",
+                    "  let s = \"甲\"; // ✓",
                     "  ──────────────────",
                     "  Next",
                     "  - one",
@@ -776,7 +827,8 @@ mod tests {
                 ("\"甲\"", "success"),
                 ("// ✓", "subtle"),
             ] {
-                let token = rows[0].spans.iter().find(|s| s.content == text).unwrap();
+                // Row 0 is the fence's language label; the code itself is row 1.
+                let token = rows[1].spans.iter().find(|s| s.content == text).unwrap();
                 assert_eq!(token.style.fg, theme.color(key));
             }
         }
@@ -1231,7 +1283,10 @@ mod tests {
         assert_eq!(
             rows.iter().map(Line::to_string).collect::<Vec<_>>(),
             [
-                "●     甲",
+                // The fenced block's language label takes the marker row
+                // (`2bfa380`); the code body continues without it.
+                "● ┌─ md",
+                "      甲",
                 "  👩‍💻",
                 "  ```",
                 "  **字**",
@@ -1240,13 +1295,13 @@ mod tests {
             ]
         );
         assert!(
-            rows[3]
+            rows[4]
                 .spans
                 .iter()
                 .all(|span| !span.style.add_modifier.contains(Modifier::BOLD))
         );
         assert!(
-            rows[5]
+            rows[6]
                 .spans
                 .last()
                 .unwrap()

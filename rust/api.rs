@@ -2251,10 +2251,10 @@ pub fn classify_status_kind(status: u16, message: &str) -> ProviderErrorKind {
     if message.contains("\"type\":\"overloaded_error\"") {
         return ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded);
     }
-    if status == 400
+    if matches!(status, 400 | 413 | 422)
         && !message.is_empty()
         && crate::retry::parse_max_tokens_context_overflow_error(&crate::retry::ApiFailure::api(
-            400, message,
+            status, message,
         ))
         .is_some()
     {
@@ -4375,9 +4375,16 @@ impl ApiClient {
                 .as_deref()
                 .is_some_and(|s| s.parse::<i64>().is_ok())
         {
-            bail!(
-                "Anthropic output_config.effort requires a named level, not a token count; use --max-thinking-tokens for a budget"
-            );
+            // A numeric effort is a legal legacy `EffortValue`, but no
+            // Anthropic enum declares a number, so the integer must never
+            // reach `output_config.effort`. Degrade it to the top named
+            // level — what `standard_level` already sends on the OpenAI
+            // wires and what `anthropic_numeric_effort_degrades_to_the_top_named_level`
+            // pins — instead of failing every turn for a level the CLI,
+            // settings, and `/effort` all happily accept.
+            let mut normalized = options.clone();
+            normalized.reasoning_effort = Some("high".into());
+            return Ok(Cow::Owned(normalized));
         }
         if self.standard_effort() && options.thinking_budget_tokens.is_some() {
             let mut normalized = options.clone();
@@ -4719,6 +4726,19 @@ impl ApiClient {
     /// A ceiling discovered from a gateway's own model listing, cached next to
     /// the config so a later process can raise a retry without rediscovering it.
     fn cached_output_limit(&self, model: &str) -> Option<u32> {
+        // The deployment-limits cache is written by `warm_deployment_limits` and
+        // by the reasoning-limit retry, and it also carries the window. Reading
+        // it here means a gateway's output ceiling survives a restart without a
+        // probe.
+        if let Some(limits) = crate::deployment_limits::load_cached(
+            &self.settings.config_dir,
+            &self.deployment_origin(),
+            model,
+        ) {
+            if let Some(limit) = limits.max_output.and_then(|n| u32::try_from(n).ok()) {
+                return (limit > 0).then_some(limit);
+            }
+        }
         let path = self.output_limit_cache_path(model);
         let metadata = std::fs::symlink_metadata(&path).ok()?;
         if !metadata.is_file()
@@ -4751,6 +4771,17 @@ impl ApiClient {
     }
 
     fn remember_output_limit(&self, model: &str, limit: u32) -> Result<()> {
+        // The deployment cache is the primary record now; the legacy single-value
+        // file stays as a fallback for a config home that cannot be written.
+        let _ = crate::deployment_limits::store(
+            &self.settings.config_dir,
+            &self.deployment_origin(),
+            model,
+            &crate::deployment_limits::DeploymentLimits {
+                context_window: None,
+                max_output: Some(u64::from(limit)),
+            },
+        );
         let path = self.output_limit_cache_path(model);
         std::fs::create_dir_all(path.parent().expect("cache file has a parent"))?;
         crate::fs_atomic::write_atomic(&path, limit.to_string().as_bytes(), &Default::default())
@@ -4857,6 +4888,81 @@ impl ApiClient {
     }
 
     fn discover_output_limit(&self, model: &str, cancel: &CancellationToken) -> Option<u32> {
+        self.fetch_deployment_limits(model, cancel)?
+            .max_output
+            .and_then(|limit| u32::try_from(limit).ok())
+    }
+
+    /// Read this deployment's `/models` row for `model`: the window AND the
+    /// output ceiling in one request.
+    ///
+    /// The listing is the only source of a gateway deployment's real window.
+    /// The request is bounded (2 s, no redirect) because it may run on the
+    /// startup path, and a failure is cached as a negative so a dead endpoint
+    /// costs one probe rather than one per launch.
+    pub(crate) fn warm_deployment_limits(&self, model: &str) {
+        if model.is_empty() || self.kind == ProviderKind::Gemini {
+            return;
+        }
+        let origin = self.deployment_origin();
+        let config_dir = self.settings.config_dir.clone();
+        let cached = crate::deployment_limits::load_cached(&config_dir, &origin, model);
+        if let Some(limits) = cached {
+            crate::deployment_limits::register(&origin, model, limits);
+            // An output-only entry (written by an output-limit retry before
+            // the first window discovery) must not suppress the window probe;
+            // otherwise the model reads 200k until the positive TTL expires.
+            if limits.context_window.is_some() || !self.is_self_hosted() {
+                return;
+            }
+        }
+        // A fresh NEGATIVE entry is the deliberate "endpoint did not publish
+        // this model" cache. A fresh partial positive is not: probe it.
+        if cached.is_none()
+            && crate::deployment_limits::has_fresh_entry(&config_dir, &origin, model)
+        {
+            return;
+        }
+        if !self.is_self_hosted() {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        if let Some(limits) = self.fetch_deployment_limits(model, &cancel) {
+            crate::deployment_limits::register(&origin, model, limits);
+            let _ = crate::deployment_limits::store(&config_dir, &origin, model, &limits);
+        } else {
+            // Remember the miss briefly so an offline gateway does not make
+            // every launch wait out the probe timeout.
+            let _ = crate::deployment_limits::store(
+                &config_dir,
+                &origin,
+                model,
+                &crate::deployment_limits::DeploymentLimits::default(),
+            );
+        }
+    }
+
+    /// The deployment's own origin, the identity its cached limits are filed
+    /// under.
+    pub(crate) fn deployment_origin(&self) -> String {
+        self.base.as_str().trim_end_matches('/').to_owned()
+    }
+
+    /// Whether this client talks to an operator-run endpoint whose published
+    /// limits the catalogue cannot know (localhost, a LAN box, a custom
+    /// gateway) rather than a first-party API.
+    fn is_self_hosted(&self) -> bool {
+        !matches!(
+            self.base.host_str(),
+            Some("api.anthropic.com" | "api.openai.com" | "generativelanguage.googleapis.com")
+        )
+    }
+
+    fn fetch_deployment_limits(
+        &self,
+        model: &str,
+        cancel: &CancellationToken,
+    ) -> Option<crate::deployment_limits::DeploymentLimits> {
         let mut url = self.base.clone();
         let path = url.path().trim_end_matches('/');
         let path = if path.ends_with("/v1") {
@@ -4886,15 +4992,7 @@ impl ApiClient {
             .as_array()?
             .iter()
             .find(|m| m["id"].as_str() == Some(model))?;
-        [
-            "/max_output_tokens",
-            "/max_completion_tokens",
-            "/top_provider/max_completion_tokens",
-        ]
-        .iter()
-        .filter_map(|field| u32::try_from(row.pointer(field)?.as_u64()?).ok())
-        .filter(|limit| *limit > 0)
-        .min()
+        Some(crate::deployment_limits::parse_model_row(row))
     }
 
     pub fn credential_refresher(&self) -> Option<CredentialRefresher> {
@@ -7827,11 +7925,9 @@ const ADVISOR_TOOL_NAME: &str = "advisor";
 /// Order inside each half is the model list's own order, which is what both
 /// legacy implementations preserve.
 fn split_bedrock_body_betas(betas: Vec<String>) -> (Vec<String>, Vec<String>) {
-    betas.into_iter().partition(|beta| {
-        BEDROCK_BODY_BETA_HEADERS
-            .iter()
-            .any(|known| known == beta)
-    })
+    betas
+        .into_iter()
+        .partition(|beta| BEDROCK_BODY_BETA_HEADERS.iter().any(|known| known == beta))
 }
 
 /// Write Bedrock's body-array betas into the serialized body, duplicate-free,
@@ -10135,13 +10231,10 @@ impl StreamState {
             serde_json::from_str(&frame.data).context("invalid provider SSE JSON")?;
         emit(StreamEvent::Raw(value.clone()));
         if value.get("error").is_some() || value["type"] == "error" {
-            bail!(
-                "provider SSE error: {}",
-                value["error"]
-                    .as_str()
-                    .or_else(|| value.pointer("/error/message").and_then(Value::as_str))
-                    .unwrap_or("provider error")
-            );
+            // Same envelope as `RichStream::accept`; both readers must keep the
+            // provider type so the retry classifier can see overload/rate
+            // limit instead of treating the frame as malformed.
+            bail!("{}", providers::provider_error_envelope(&value));
         }
         let delta = match self.kind {
             // Bedrock's event-stream `response` payload *is* an Anthropic
@@ -14064,14 +14157,14 @@ mod tests {
             "the body-array set is iv1, in model-list order"
         );
         assert!(
-            !header.iter().any(|b| BEDROCK_BODY_BETA_HEADERS.contains(&b.as_str())),
+            !header
+                .iter()
+                .any(|b| BEDROCK_BODY_BETA_HEADERS.contains(&b.as_str())),
             "no body-array beta remains in the header: {header:?}"
         );
         assert_eq!(
             header,
-            vec![
-                "claude-code-20250219".to_owned(),
-            ],
+            vec!["claude-code-20250219".to_owned(),],
             "the header keeps the rest of the computed list: {header:?}"
         );
     }
@@ -14084,7 +14177,8 @@ mod tests {
         // Legacy order `[...fR1(model), ...(effort?[effort]:[])]`: the model's
         // body betas come FIRST, existing entries (the effort beta) follow, and
         // an entry already present is not duplicated.
-        let mut body = json!({"anthropic_beta":["effort-2025-11-24","interleaved-thinking-2025-05-14"]});
+        let mut body =
+            json!({"anthropic_beta":["effort-2025-11-24","interleaved-thinking-2025-05-14"]});
         merge_bedrock_body_betas(
             &mut body,
             vec![
@@ -15900,6 +15994,39 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_numeric_effort_never_bails_the_request_path() {
+        // The full `rich_request_body` path (not just the adapter) must
+        // degrade a numeric effort to the top named level. It used to bail
+        // with "requires a named level" on EVERY Anthropic-family turn for
+        // a level shape the CLI/settings/`/effort` all accept.
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
+            ("MAX_THINKING_TOKENS", ""),
+        ]);
+        let mut settings = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into())
+            .settings_snapshot();
+        settings.model = "claude-opus-4-6".into();
+        settings.max_tokens = Some(32_000);
+        let client = ApiClient::new(settings).unwrap();
+        for level in ["87", "-7", "0"] {
+            let options = RichOptions {
+                reasoning_effort: Some(level.into()),
+                thinking_mode: Some("adaptive".into()),
+                ..Default::default()
+            };
+            let body = client
+                .rich_request_body(&[RichMessage::user("hi")], &options, false)
+                .unwrap_or_else(|error| panic!("numeric effort {level} must not bail: {error}"));
+            assert_eq!(
+                body["output_config"]["effort"],
+                json!("high"),
+                "numeric effort {level} must degrade to the named level: {body}"
+            );
+        }
+    }
+
+    #[test]
     fn cached_output_limit_survives_a_new_client_and_honours_its_scope_and_age() {
         let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "");
         let home = tempfile::tempdir().unwrap();
@@ -16037,9 +16164,11 @@ mod tests {
             ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
         ]);
         let home = tempfile::tempdir().unwrap();
-        let mut settings =
-            local_client(ApiFormat::OpenaiResponses, "https://api.openai.com/v1".into())
-                .settings_snapshot();
+        let mut settings = local_client(
+            ApiFormat::OpenaiResponses,
+            "https://api.openai.com/v1".into(),
+        )
+        .settings_snapshot();
         settings.config_dir = home.path().to_owned();
         settings.max_tokens = None;
 
@@ -19738,8 +19867,7 @@ mod tests {
                     .collect(),
             );
             let settings = local_client(ApiFormat::Anthropic, base_url).settings;
-            let mut client =
-                ApiClient::new_for_provider(settings, ProviderKind::Bedrock).unwrap();
+            let mut client = ApiClient::new_for_provider(settings, ProviderKind::Bedrock).unwrap();
             // Bedrock authorizes with a signer; install one so each attempt dials
             // the loopback server instead of failing before the transport.
             client.set_request_signer(Arc::new(StaticTokenSigner::new("bedrock-token").unwrap()));

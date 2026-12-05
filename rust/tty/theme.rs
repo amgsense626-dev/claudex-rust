@@ -1559,10 +1559,10 @@ mod tests {
     #[test]
     fn test_read_path_resolves_the_persisted_setting() {
         // A file-backed round trip of exactly what `from_settings` reads. The env var is
-        // process-global, hence the lock and the restore-before-assert discipline that
-        // `tty.rs:19092` already uses for USER_TYPE.
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // process-global, so this takes the one process-wide test-env lock: a module-local
+        // mutex would not exclude the other modules' tests that mutate/read
+        // `CLAUDEX_CONFIG_DIR` (commands, bootstrap) and concurrent `set_var` is UB.
+        let _guard = crate::test_support::process_env_guard();
         let dir = std::env::temp_dir().join("r62-theme-config");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp config dir");

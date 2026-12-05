@@ -7,5 +7,13 @@
 
 #![allow(dead_code)]
 
+// With `hot-path-probes` enabled (every `--all-features` lane), `perf/mod.rs`
+// also mounts `hot_paths`, which imports `crate::api`/`crate::compact`/… —
+// modules this standalone test crate does not have, so the target failed to
+// compile and took the whole `--all-features` test build down with it. The
+// probes themselves only compile from the `claudex` bin root
+// (`cargo test --bin claudex --features hot-path-probes perf::hot_paths`);
+// here they are simply absent.
+#[cfg(not(feature = "hot-path-probes"))]
 #[path = "../rust/perf/mod.rs"]
 mod perf;

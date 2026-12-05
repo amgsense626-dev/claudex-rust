@@ -1302,7 +1302,10 @@ fn get_rate_limit_reset_delay_ms(error: &ApiFailure, now_ms: i64) -> Option<i64>
     if !reset_unix_sec.is_finite() {
         return None;
     }
-    let delay_ms = (reset_unix_sec * 1000.0) as i64 - now_ms;
+    // The header is server-controlled: a huge negative value saturates the
+    // float cast to `i64::MIN`, and a plain `- now_ms` then underflows in a
+    // debug build (panic) instead of reading as "no future reset".
+    let delay_ms = ((reset_unix_sec * 1000.0) as i64).saturating_sub(now_ms);
     if delay_ms <= 0 {
         return None;
     }
@@ -1323,6 +1326,97 @@ pub struct ContextOverflow {
 
 const CONTEXT_OVERFLOW_PREFIX: &str = "input length and `max_tokens` exceed context limit: ";
 
+/// Recognise the OpenAI-compatible spellings of a context overflow and recover
+/// the two numbers that matter.
+///
+/// Anthropic answers a 400 with one exact sentence, which the legacy parser
+/// below matches. Every OpenAI-compatible gateway instead reports the generic
+/// error, and the shapes vary:
+///
+/// * `This model's maximum context length is 1000000 tokens. However, your
+///   messages resulted in 1069037 tokens. Please reduce the length of the
+///   messages.` (OpenAI, vLLM, LiteLLM)
+/// * `{"error":{"code":"context_length_exceeded","message":"..."}}`
+/// * `request too large` / `prompt is too long` with only the limit published
+///
+/// Before this branch existed, none of them classified as an overflow: the
+/// request stayed non-retryable, the turn died, and the user had to start a new
+/// session by hand. The recovery is the same one the Anthropic sentence gets —
+/// re-send with a smaller `max_tokens` — so the parse feeds the same
+/// [`ContextOverflow`] shape.
+///
+/// When the message publishes the limit but not the input size, `input_tokens`
+/// is left at 0 and the caller's adjustment therefore offers the whole window;
+/// the provider's own next error then narrows it, which is still better than a
+/// dead turn.
+pub fn parse_openai_context_overflow(error: &ApiFailure) -> Option<ContextOverflow> {
+    if !matches!(error.status, Some(400 | 413 | 422)) || error.message.is_empty() {
+        return None;
+    }
+    let lower = error.message.to_ascii_lowercase();
+    let named = lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the context window")
+        || lower.contains("context window exceeded")
+        || lower.contains("request too large")
+        || lower.contains("reduce the length of the messages")
+        || lower.contains("too many tokens")
+        || (lower.contains("prompt is too long") && lower.contains("maximum"));
+    if !named {
+        return None;
+    }
+    let number_before = |haystack: &str, marker: &str| -> Option<i64> {
+        let index = haystack.find(marker)?;
+        let before = &haystack[..index];
+        let digits: String = before
+            .chars()
+            .rev()
+            .skip_while(|ch| ch.is_whitespace())
+            .take_while(char::is_ascii_digit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        digits.parse::<i64>().ok()
+    };
+    let number_after = |haystack: &str, marker: &str| -> Option<i64> {
+        let rest = haystack.split_once(marker)?.1;
+        let digits: String = rest
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<i64>().ok()
+    };
+    let context_limit = number_after(&lower, "maximum context length is")
+        .or_else(|| number_after(&lower, "context limit of"))
+        .or_else(|| number_after(&lower, "maximum of"))
+        .or_else(|| {
+            // `limit: 1000000` / `limit 1000000` spellings.
+            number_after(&lower, "limit:").or_else(|| number_after(&lower, "limit "))
+        })
+        // "… is 1000000 tokens": the first occurrence of ` tokens` is the
+        // published ceiling in every OpenAI-shaped message seen so far.
+        .or_else(|| number_before(&lower, " tokens"))
+        .filter(|limit| *limit > 0)?;
+    let input_tokens = number_after(&lower, "messages resulted in")
+        .or_else(|| number_after(&lower, "requested"))
+        .or_else(|| number_after(&lower, "you sent"))
+        .or_else(|| number_after(&lower, "input length"))
+        .filter(|tokens| *tokens > 0)
+        .unwrap_or(0);
+    let max_tokens = number_after(&lower, "completion tokens")
+        .or_else(|| number_after(&lower, "max_tokens"))
+        .or_else(|| number_after(&lower, "max output tokens"))
+        .filter(|tokens| *tokens > 0)
+        .unwrap_or(0);
+    Some(ContextOverflow {
+        input_tokens,
+        max_tokens,
+        context_limit,
+    })
+}
+
 pub fn parse_max_tokens_context_overflow_error(error: &ApiFailure) -> Option<ContextOverflow> {
     if error.status != Some(400) || error.message.is_empty() {
         return None;
@@ -1331,7 +1425,7 @@ pub fn parse_max_tokens_context_overflow_error(error: &ApiFailure) -> Option<Con
         .message
         .contains("input length and `max_tokens` exceed context limit")
     {
-        return None;
+        return parse_openai_context_overflow(error);
     }
     let rest = error.message.split_once(CONTEXT_OVERFLOW_PREFIX)?.1;
     let (input_tokens, rest) = take_digits(rest)?;
@@ -2788,6 +2882,18 @@ mod tests {
     #[test]
     fn rate_limit_reset_delay_is_capped_and_ignores_past_resets() {
         let now = 1_000_000;
+        // A hostile reset timestamp must not panic the subtraction: the float
+        // cast saturates to `i64::MIN`, which an unchecked `- now_ms` would
+        // underflow in a debug build.
+        for hostile in ["-1e300", "-9223372036854775808", "-1e18"] {
+            let failure =
+                ApiFailure::api(429, "x").with_header("anthropic-ratelimit-unified-reset", hostile);
+            assert_eq!(
+                get_rate_limit_reset_delay_ms(&failure, now),
+                None,
+                "{hostile} must read as no future reset"
+            );
+        }
         let future =
             ApiFailure::api(429, "x").with_header("anthropic-ratelimit-unified-reset", "1100");
         assert_eq!(get_rate_limit_reset_delay_ms(&future, now), Some(100_000));

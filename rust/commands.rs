@@ -5529,6 +5529,12 @@ pub fn context_panel_for_session(session: &crate::session::Session, options: &Op
     let client = settings
         .filter(|settings| !settings.api_key.trim().is_empty())
         .and_then(|settings| crate::api::ApiClient::new(settings).ok());
+    // A standalone `context` invocation builds its own client, so the cached
+    // deployment window has to be registered here too; otherwise a gateway
+    // model reads the 200k fallback even though a 1M row is cached on disk.
+    if let Some(client) = client.as_ref() {
+        client.warm_deployment_limits(&model);
+    }
     let counter = |request: &crate::context_breakdown::ApiCountRequest| -> Option<i64> {
         client
             .as_ref()
@@ -8526,16 +8532,18 @@ mod completion_tests {
     /// `command_registry::tests` records at its own `USER_TYPE` note. Each test
     /// takes the lock and pins the external-build value, which is what the
     /// emitted script is expected to reflect.
-    static COMPLETION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn completion_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        // One binary-wide env lock: a module-local mutex cannot exclude the
+        // other tests that mutate `USER_TYPE` under the shared lock.
+        crate::test_support::process_env_guard()
+    }
 
     /// Pin `USER_TYPE` for one test and hand back the table it produces together
     /// with the advertised name list. Every assertion then renders and compares
     /// against one snapshot, so no second read can observe a different gating
     /// state than the one the script was built from.
     fn snapshot() -> (Vec<CompletionEntry>, Vec<&'static str>) {
-        let guard = COMPLETION_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = completion_env_lock();
         let previous = std::env::var("USER_TYPE").ok();
         // SAFETY: `COMPLETION_ENV_LOCK` serialises every test that reads or
         // writes `USER_TYPE` through here.
@@ -22086,12 +22094,18 @@ pub fn parse_user_specified_model(state: &SlashState, input: &str) -> String {
                 .unwrap_or_else(|| tier_default(tier));
             crate::model_tiers::with_context(&model, suffix)
         }
-        Some(crate::model_tiers::ModelAliasTarget::Best) => state
-            .tier_value(crate::model_tiers::ModelTier::Quality.as_str())
-            .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Quality)),
-        Some(crate::model_tiers::ModelAliasTarget::Plan) => state
-            .tier_value(crate::model_tiers::ModelTier::Balance.as_str())
-            .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Balance)),
+        Some(crate::model_tiers::ModelAliasTarget::Best) => crate::model_tiers::with_context(
+            &state
+                .tier_value(crate::model_tiers::ModelTier::Quality.as_str())
+                .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Quality)),
+            suffix,
+        ),
+        Some(crate::model_tiers::ModelAliasTarget::Plan) => crate::model_tiers::with_context(
+            &state
+                .tier_value(crate::model_tiers::ModelTier::Balance.as_str())
+                .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Balance)),
+            suffix,
+        ),
         Some(crate::model_tiers::ModelAliasTarget::Model { model, .. }) => {
             crate::model_tiers::with_context(&model, suffix)
         }

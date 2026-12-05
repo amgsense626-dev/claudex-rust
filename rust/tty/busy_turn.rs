@@ -321,11 +321,8 @@ impl BusyKeyboard {
         // `Event::Mouse` arm mounts. A scroll action the user restated keeps
         // its direction; any other action or an explicit unbind means the
         // tick is not a review gesture, so the pump leaves it alone.
-        match keybindings::resolve_key(
-            &stroke,
-            &["Scroll", "Global", "Chat"],
-            &self.user_bindings,
-        ) {
+        match keybindings::resolve_key(&stroke, &["Scroll", "Global", "Chat"], &self.user_bindings)
+        {
             keybindings::ResolveResult::None => default,
             keybindings::ResolveResult::Match(action) => match action.as_str() {
                 "scroll:lineUp" | "scroll:pageUp" | "scroll:top" => InputEvent::ScrollUp,
@@ -376,8 +373,7 @@ impl BusyKeyboard {
                     | InputEvent::PageDown
                     | InputEvent::ScrollUp
                     | InputEvent::ScrollDown
-            )
-        {
+            ) {
             // The multiline draft is the focused editor: paging keys belong to
             // it (PgUp/PgDn are reserved for review only in ordinary mode), and
             // it must not page the stream out from under the text being typed.
@@ -1445,26 +1441,17 @@ mod tests {
             })
         };
         assert_eq!(
-            kb.pump_event(
-                wheel(crossterm::event::MouseEventKind::ScrollUp),
-                true
-            ),
+            kb.pump_event(wheel(crossterm::event::MouseEventKind::ScrollUp), true),
             Some(BusyKeyAction::PageStreamPreview(Direction::Older))
         );
         assert_eq!(
-            kb.pump_event(
-                wheel(crossterm::event::MouseEventKind::ScrollDown),
-                true
-            ),
+            kb.pump_event(wheel(crossterm::event::MouseEventKind::ScrollDown), true),
             Some(BusyKeyAction::PageStreamPreview(Direction::Newer))
         );
 
         // A non-wheel mouse event is not an input the pump should answer.
         assert_eq!(
-            kb.pump_event(
-                wheel(crossterm::event::MouseEventKind::Moved),
-                true
-            ),
+            kb.pump_event(wheel(crossterm::event::MouseEventKind::Moved), true),
             None
         );
 

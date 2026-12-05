@@ -626,8 +626,11 @@ pub mod state {
 
         /// `addToTotalLinesChanged()` (`state.ts:691-694`).
         pub fn add_to_total_lines_changed(&mut self, added: u64, removed: u64) {
-            self.total_lines_added += added;
-            self.total_lines_removed += removed;
+            // Diff counts come from tool output, not a trusted small range; a
+            // pathological value must not panic a debug build (or wrap in a
+            // release one). Saturating keeps the counter monotonic.
+            self.total_lines_added = self.total_lines_added.saturating_add(added);
+            self.total_lines_removed = self.total_lines_removed.saturating_add(removed);
         }
 
         /// `getTotalLinesAdded()` / `getTotalLinesRemoved()`
@@ -760,6 +763,18 @@ pub mod state {
 
             state.set_has_unknown_model_cost();
             assert!(state.has_unknown_model_cost());
+        }
+
+        #[test]
+        fn line_counters_saturate_instead_of_overflowing() {
+            let mut state = BootstrapState::new(0);
+            state.add_to_total_lines_changed(u64::MAX, u64::MAX);
+            assert_eq!(state.total_lines_added(), u64::MAX);
+            assert_eq!(state.total_lines_removed(), u64::MAX);
+            // A further addition stays at the ceiling rather than wrapping.
+            state.add_to_total_lines_changed(1, 1);
+            assert_eq!(state.total_lines_added(), u64::MAX);
+            assert_eq!(state.total_lines_removed(), u64::MAX);
         }
 
         #[test]

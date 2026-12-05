@@ -1,4 +1,4 @@
-﻿//! Permission policy primitives for tool calls.
+//! Permission policy primitives for tool calls.
 //!
 //! CLI parsing and interactive prompting stay outside this module.  Callers get
 //! a structured outcome and can decide whether an Ask outcome is interactive,
@@ -1033,6 +1033,58 @@ pub struct PermissionRule {
     pub rule: String,
 }
 
+/// The `rootPathForSource` provenance of one rule TEXT inside one bucket.
+///
+/// WHY this exists: legacy keeps rules as OBJECTS, so `Read(/secrets/**)`
+/// written in both `~/.claude/settings.json` (`userSettings`) and the project's
+/// `.claude/settings.json` is TWO rule objects with different roots
+/// (`rootPathForSource`, `filesystem.ts:746-759`): `~/.doge` for
+/// `userSettings`, the project cwd for every other source. This port's three
+/// buckets are de-duplicated by rule TEXT (`denied_tools` is even a plain
+/// `HashSet<String>`), so the text alone cannot say which roots it must be
+/// evaluated against.
+///
+/// The distinction is security-relevant, not cosmetic. Before this type, a
+/// single global `user_settings_rules: HashSet<String>` meant "this text was
+/// seen from userSettings", and `rule_matches` re-rooted the whole text to the
+/// user config dir whenever it was set. With the same text in a project `deny`
+/// and a user `allow`, the project deny was therefore evaluated at `~/.doge`
+/// instead of the project cwd and silently stopped matching project paths —
+/// the audit-backlog finding at `permissions.rs:4218-4220,4434`. Recording the
+/// provenance per bucket and OR-ing the roots reproduces legacy's two objects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RuleRoots {
+    /// At least one instance came from `userSettings`, whose root is
+    /// `getClaudeConfigHomeDir()` (`~/.doge`).
+    user: bool,
+    /// At least one instance came from any project-shaped source, whose root is
+    /// the caller's `settings_root` (cwd).
+    project: bool,
+}
+
+impl RuleRoots {
+    /// The root a rule with no recorded settings provenance gets: CLI flags,
+    /// `--allowed-tools` / skill grants and the pre-tracking behaviour are all
+    /// project-rooted (`rootPathForSource` returns the cwd for them).
+    const fn project() -> Self {
+        Self {
+            user: false,
+            project: true,
+        }
+    }
+
+    /// Fold one settings source into the recorded provenance. Every source but
+    /// `userSettings` shares the project root (`rootPathForSource`,
+    /// `filesystem.ts:746-759`), so "project" is a single bit.
+    fn merge(&mut self, source: PermissionRuleSource) {
+        if source == PermissionRuleSource::UserSettings {
+            self.user = true;
+        } else {
+            self.project = true;
+        }
+    }
+}
+
 /// `shouldAllowManagedPermissionRulesOnly` (`permissionsLoader.ts:31-36`) for a
 /// managed/policy settings document: when true, only that document's rules count.
 pub fn allow_managed_permission_rules_only(policy_settings: &serde_json::Value) -> bool {
@@ -1668,12 +1720,22 @@ pub struct Permissions {
     /// over the raw input — instead of silently changing an outcome just
     /// because this module learned about gitignore.
     file_roots: Option<FilePathRoots>,
-    /// Rule strings installed by the `userSettings` source, whose leading-`/`
-    /// path patterns legacy roots at `getClaudeConfigHomeDir()`
-    /// (`rootPathForSource`, `filesystem.ts:746-759`). Every other source uses
-    /// the caller's single `settings_root` (cwd). Keep the rule text, not an
-    /// index, because the three buckets are de-duplicated independently.
-    user_settings_rules: HashSet<String>,
+    /// `rootPathForSource` provenance of each rule TEXT, tracked PER BUCKET
+    /// because each bucket is de-duplicated independently and a path is only
+    /// matched against the roots of the bucket being consulted.
+    ///
+    /// A single global `userSettings` text set was the bug the audit backlog
+    /// records (`permissions.rs:4218-4220,4434`): the same text in a project
+    /// `deny` and a user `allow` re-rooted the project deny at `~/.doge`, so it
+    /// no longer matched the project paths it was written to block. Per-bucket
+    /// `RuleRoots` keeps legacy's two objects (`filesystem.ts:746-759`) apart.
+    /// A text absent from its bucket's map is project-rooted
+    /// ([`RuleRoots::project`]), which preserves the pre-tracking behaviour for
+    /// CLI flags, `--allowed-tools` grants and direct
+    /// [`Permissions::with_permission_rules`] callers.
+    denied_rule_roots: HashMap<String, RuleRoots>,
+    ask_rule_roots: HashMap<String, RuleRoots>,
+    grant_rule_roots: HashMap<String, RuleRoots>,
     /// The mode this policy currently implements, kept because the `Bash`
     /// branch of [`Permissions::decide_rule`] has to hand the mode down to the
     /// path validator, which reads it (`isPathAllowed` only auto-allows a
@@ -1734,7 +1796,9 @@ impl Default for Permissions {
             dont_ask: false,
             overrides: default_overrides(),
             file_roots: None,
-            user_settings_rules: HashSet::new(),
+            denied_rule_roots: HashMap::new(),
+            ask_rule_roots: HashMap::new(),
+            grant_rule_roots: HashMap::new(),
             mode: PermissionMode::Default,
             auto_mode_verdict: None,
             known_tools: BUILTIN_TOOL_NAMES
@@ -4168,6 +4232,15 @@ impl Permissions {
         let mut copy = self.clone();
         for rule in grants {
             let rule = rule.into();
+            // A CLI/skill grant has no settings source, so it is project-rooted
+            // like `rootPathForSource`'s `cliArg`/`command` branch
+            // (`filesystem.ts:746-759`). Record it explicitly so a user-settings
+            // rule with the same text cannot flip the whole text to the user
+            // root; the two then behave as legacy's two rule objects.
+            copy.grant_rule_roots
+                .entry(rule.clone())
+                .or_insert_with(RuleRoots::default)
+                .project = true;
             if !copy.grant_rules.contains(&rule) {
                 copy.grant_rules.push(rule);
             }
@@ -4218,21 +4291,34 @@ impl Permissions {
     {
         let mut copy = self.clone();
         for rule in rules {
-            if rule.source == PermissionRuleSource::UserSettings {
-                copy.user_settings_rules.insert(rule.rule.clone());
-            }
+            // Record the source in the bucket the rule LIVES in. Doing it in the
+            // behaviour match (rather than a global text set) is what keeps a
+            // project deny and a user allow with identical text from sharing one
+            // root: each bucket consults only its own map in `rule_matches`.
             match rule.behavior {
                 PermissionRuleBehavior::Allow => {
+                    copy.grant_rule_roots
+                        .entry(rule.rule.clone())
+                        .or_insert_with(RuleRoots::default)
+                        .merge(rule.source);
                     if !copy.grant_rules.contains(&rule.rule) {
                         copy.grant_rules.push(rule.rule);
                     }
                 }
                 PermissionRuleBehavior::Ask => {
+                    copy.ask_rule_roots
+                        .entry(rule.rule.clone())
+                        .or_insert_with(RuleRoots::default)
+                        .merge(rule.source);
                     if !copy.ask_rules.contains(&rule.rule) {
                         copy.ask_rules.push(rule.rule);
                     }
                 }
                 PermissionRuleBehavior::Deny => {
+                    copy.denied_rule_roots
+                        .entry(rule.rule.clone())
+                        .or_insert_with(RuleRoots::default)
+                        .merge(rule.source);
                     copy.denied_tools.insert(rule.rule);
                 }
             }
@@ -4408,7 +4494,8 @@ impl Permissions {
         let _paths = PathResolutionScope::enter();
         let effective_roots = roots.or(self.file_roots.as_ref());
         self.denied_tools.iter().any(|rule| {
-            self.rule_matches(
+            self.rule_matches_in(
+                &self.denied_rule_roots,
                 rule,
                 name,
                 input,
@@ -4418,13 +4505,21 @@ impl Permissions {
         })
     }
 
-    /// [`matches_rule`] with legacy's per-source root. A leading-single-`/`
-    /// path pattern installed by `userSettings` resolves ONLY against
-    /// `getClaudeConfigHomeDir()`, exactly like `rootPathForSource`
-    /// (`filesystem.ts:746-759`); every other rule keeps the caller's single
-    /// `settings_root` (cwd), and the un-wired case is unchanged.
-    fn rule_matches(
+    /// [`matches_rule`] with legacy's per-source root, keyed by the bucket the
+    /// rule text belongs to. A leading-single-`/` path pattern installed by
+    /// `userSettings` resolves against `getClaudeConfigHomeDir()`, exactly like
+    /// `rootPathForSource` (`filesystem.ts:746-759`); a project-shaped rule
+    /// keeps the caller's `settings_root` (cwd), and the un-wired case is
+    /// unchanged.
+    ///
+    /// `roots_by_rule` is the bucket's own provenance map. Each bucket passes
+    /// its own map so the same text can be project-rooted in `deny` and
+    /// user-rooted in `allow` at once — legacy has two rule objects there and
+    /// this reproduces them. A text missing from the map is project-rooted
+    /// (CLI flags, `--allowed-tools` grants).
+    fn rule_matches_in(
         &self,
+        roots_by_rule: &HashMap<String, RuleRoots>,
         rule: &str,
         name: &str,
         input: Option<&serde_json::Value>,
@@ -4434,16 +4529,40 @@ impl Permissions {
         let Some(roots) = roots else {
             return matches_rule(rule, name, input, None, intent);
         };
-        let user_rooted = self.user_settings_rules.contains(rule)
-            && crate::config::split_permission_rule(rule)
-                .1
-                .is_some_and(|content| content.starts_with('/') && !content.starts_with("//"));
-        if !user_rooted {
+        // Only a leading-single-`/` pattern is rooted by source at all; a
+        // relative pattern uses `cwd` and `**/`/`~/` use their own roots, so the
+        // provenance bit can only matter for this shape.
+        let leading_slash = crate::config::split_permission_rule(rule)
+            .1
+            .is_some_and(|content| content.starts_with('/') && !content.starts_with("//"));
+        if !leading_slash {
             return matches_rule(rule, name, input, Some(roots), intent);
         }
-        let mut adjusted = roots.clone();
-        adjusted.settings_root = roots.user_settings_root();
-        matches_rule(rule, name, input, Some(&adjusted), intent)
+        let provenance = roots_by_rule
+            .get(rule)
+            .copied()
+            .unwrap_or(RuleRoots::project());
+        // The project root MUST be tried whenever any instance came from a
+        // project-shaped source (or this is a CLI rule): dropping it is exactly
+        // the weakened project-deny bug. The user root is tried only for an
+        // instance that actually came from `userSettings`. OR-ing the matches is
+        // legacy's set-of-rule-objects semantics; it can only ever ADD a match,
+        // so it never weakens a deny (and for an allow/ask it merely makes the
+        // rule behave as each of its source objects does in legacy).
+        if provenance.project && matches_rule(rule, name, input, Some(roots), intent) {
+            return true;
+        }
+        if provenance.user {
+            let mut adjusted = roots.clone();
+            adjusted.settings_root = roots.user_settings_root();
+            if matches_rule(rule, name, input, Some(&adjusted), intent) {
+                return true;
+            }
+        }
+        // `merge` always sets one bit and a missing entry defaults to
+        // `RuleRoots::project()`, so both-false is unreachable; returning false
+        // here cannot silently drop a rule that reached the two checks above.
+        false
     }
 
     pub fn decide(&self, name: &str, context: &PermissionContext) -> PermissionDecision {
@@ -4545,6 +4664,7 @@ impl Permissions {
     fn any_rule_matches<'i, I>(
         &self,
         rules: I,
+        roots_by_rule: &HashMap<String, RuleRoots>,
         name: &str,
         input: Option<&serde_json::Value>,
         roots: Option<&FilePathRoots>,
@@ -4556,7 +4676,7 @@ impl Permissions {
     {
         rules.into_iter().any(|rule| {
             crate::config::split_permission_rule(rule).1.is_some() == wants_content
-                && self.rule_matches(rule, name, input, roots, intent)
+                && self.rule_matches_in(roots_by_rule, rule, name, input, roots, intent)
         })
     }
 
@@ -4582,6 +4702,7 @@ impl Permissions {
         // Legacy step 1a: a WHOLE-TOOL deny rule, before any per-tool check.
         if self.any_rule_matches(
             self.denied_tools.iter().map(String::as_str),
+            &self.denied_rule_roots,
             name,
             input,
             self.file_roots.as_ref(),
@@ -4615,6 +4736,7 @@ impl Permissions {
         // grant. settings.json `permissions.ask` is the only producer today.
         if self.any_rule_matches(
             self.ask_rules.iter().map(String::as_str),
+            &self.ask_rule_roots,
             name,
             input,
             self.file_roots.as_ref(),
@@ -4647,6 +4769,7 @@ impl Permissions {
         if read_block.is_none()
             && self.any_rule_matches(
                 self.denied_tools.iter().map(String::as_str),
+                &self.denied_rule_roots,
                 name,
                 input,
                 self.file_roots.as_ref(),
@@ -4671,6 +4794,7 @@ impl Permissions {
         if read_block.is_none()
             && self.any_rule_matches(
                 self.ask_rules.iter().map(String::as_str),
+                &self.ask_rule_roots,
                 name,
                 input,
                 self.file_roots.as_ref(),
@@ -4713,6 +4837,7 @@ impl Permissions {
         if read_block.is_none()
             && self.any_rule_matches(
                 self.grant_rules.iter().map(String::as_str),
+                &self.grant_rule_roots,
                 name,
                 input,
                 self.file_roots.as_ref(),
@@ -4727,7 +4852,8 @@ impl Permissions {
             .iter()
             .filter(|rule| crate::config::split_permission_rule(rule).1.is_none())
             .any(|rule| {
-                self.rule_matches(
+                self.rule_matches_in(
+                    &self.grant_rule_roots,
                     rule,
                     name,
                     input,
@@ -5582,19 +5708,32 @@ impl Permissions {
         path: &str,
     ) -> Option<String> {
         let input = serde_json::json!({ "file_path": path });
-        let (rules, intent): (Box<dyn Iterator<Item = &String> + '_>, RuleMatchIntent) =
-            match behavior {
-                "deny" => (
-                    Box::new(self.denied_tools.iter()),
-                    RuleMatchIntent::Restrict,
-                ),
-                "allow" => (Box::new(self.grant_rules.iter()), RuleMatchIntent::Grant),
-                _ => (Box::new(self.ask_rules.iter()), RuleMatchIntent::Restrict),
-            };
+        let (rules, roots_by_rule, intent): (
+            Box<dyn Iterator<Item = &String> + '_>,
+            &HashMap<String, RuleRoots>,
+            RuleMatchIntent,
+        ) = match behavior {
+            "deny" => (
+                Box::new(self.denied_tools.iter()),
+                &self.denied_rule_roots,
+                RuleMatchIntent::Restrict,
+            ),
+            "allow" => (
+                Box::new(self.grant_rules.iter()),
+                &self.grant_rule_roots,
+                RuleMatchIntent::Grant,
+            ),
+            _ => (
+                Box::new(self.ask_rules.iter()),
+                &self.ask_rule_roots,
+                RuleMatchIntent::Restrict,
+            ),
+        };
         rules
             .filter(|rule| crate::config::split_permission_rule(rule).1.is_some())
             .find(|rule| {
-                self.rule_matches(
+                self.rule_matches_in(
+                    roots_by_rule,
                     rule,
                     tool_name,
                     Some(&input),
@@ -7333,6 +7472,134 @@ mod tests {
         assert_eq!(
             policy.decide_call(&edit("/home/dev/proj/notes/a.md"), &context),
             PermissionDecision::NeedsApproval
+        );
+    }
+
+    /// Regression for the audit-backlog finding (`permissions.rs:4218-4220,4434`):
+    /// the SAME rule text written as a project `deny` and a user `allow` used to
+    /// collapse to one user-rooted rule, so the project deny stopped covering
+    /// project paths.
+    ///
+    /// Legacy keeps them as two rule OBJECTS with different roots
+    /// (`rootPathForSource`, `filesystem.ts:746-759`): a `userSettings`
+    /// leading-`/` pattern resolves at `~/.doge`, a `projectSettings` one at the
+    /// project cwd. The deny must therefore still cover the project path even
+    /// though an identical user-sourced allow exists. The deny-beats-allow
+    /// funnel (`decide_rule` step 1a/1c before the grant) is unchanged; what this
+    /// pins is that the project instance is evaluated against the project root at
+    /// all, i.e. provenance is preserved per bucket instead of merged globally.
+    #[test]
+    fn project_deny_keeps_its_root_when_a_user_allow_shares_the_text() {
+        let _env = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&["CLAUDE_CONFIG_DIR"]);
+        let context = PermissionContext::default();
+        let read = |path: &str| ToolCall {
+            id: "id".into(),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": path}),
+        };
+        // `/secrets/**` is leading-slash, so `rootPathForSource` applies and the
+        // two sources really do produce different absolute patterns.
+        let text = "Read(/secrets/**)";
+        let roots = FilePathRoots {
+            cwd: "/home/dev/proj".into(),
+            home: "/home/dev".into(),
+            settings_root: "/home/dev/proj".into(),
+        };
+        let policy = Permissions::default()
+            .with_file_roots(roots)
+            .with_permission_rules([
+                PermissionRule {
+                    source: PermissionRuleSource::ProjectSettings,
+                    behavior: PermissionRuleBehavior::Deny,
+                    rule: text.to_owned(),
+                },
+                PermissionRule {
+                    source: PermissionRuleSource::UserSettings,
+                    behavior: PermissionRuleBehavior::Allow,
+                    rule: text.to_owned(),
+                },
+            ]);
+
+        // Before the fix the project deny was re-rooted to `~/.doge` and this
+        // project path fell through to the read baseline (Allow), silently
+        // undoing the deny.
+        assert_eq!(
+            policy.decide_call(&read("/home/dev/proj/secrets/aws.key"), &context),
+            PermissionDecision::Deny,
+            "the project deny must keep the project root: provenance is per bucket"
+        );
+        assert!(
+            policy.denied_rule_matches(
+                "Read",
+                Some(&serde_json::json!({"file_path": "/home/dev/proj/secrets/aws.key"})),
+                None,
+            ),
+            "the read-path deny reader must see the project-rooted deny too"
+        );
+
+        // The user instance still grants AT ITS OWN ROOT: an allow only ever
+        // adds reach, so the user-sourced copy resolves (and permits) under
+        // `~/.doge` while the deny keeps covering the project.
+        assert_eq!(
+            policy.decide_call(&read("/home/dev/.doge/secrets/aws.key"), &context),
+            PermissionDecision::Allow,
+            "the user-sourced allow still applies under ~/.doge"
+        );
+        // A path under neither root is untouched by the paired pattern.
+        assert_eq!(
+            policy.decide_call(&read("/home/dev/proj/config/app.rs"), &context),
+            PermissionDecision::Allow
+        );
+    }
+
+    /// The mirror image: a PROJECT allow and a USER deny with identical text.
+    /// Provenance must not collapse the deny to the project root where it would
+    /// stop covering `~/.doge`; OR-ing the roots keeps both instances effective
+    /// (legacy has both rule objects), and the deny still wins.
+    #[test]
+    fn user_deny_keeps_its_root_when_a_project_allow_shares_the_text() {
+        let _env = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&["CLAUDE_CONFIG_DIR"]);
+        let context = PermissionContext::default();
+        let read = |path: &str| ToolCall {
+            id: "id".into(),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": path}),
+        };
+        let text = "Read(/secrets/**)";
+        let roots = FilePathRoots {
+            cwd: "/home/dev/proj".into(),
+            home: "/home/dev".into(),
+            settings_root: "/home/dev/proj".into(),
+        };
+        let policy = Permissions::default()
+            .with_file_roots(roots)
+            .with_permission_rules([
+                PermissionRule {
+                    source: PermissionRuleSource::UserSettings,
+                    behavior: PermissionRuleBehavior::Deny,
+                    rule: text.to_owned(),
+                },
+                PermissionRule {
+                    source: PermissionRuleSource::ProjectSettings,
+                    behavior: PermissionRuleBehavior::Allow,
+                    rule: text.to_owned(),
+                },
+            ]);
+        assert_eq!(
+            policy.decide_call(&read("/home/dev/.doge/secrets/aws.key"), &context),
+            PermissionDecision::Deny,
+            "the user deny must keep ~/.doge as its root"
+        );
+        assert_eq!(
+            policy.decide_call(&read("/home/dev/proj/secrets/aws.key"), &context),
+            PermissionDecision::Allow,
+            "the project allow still applies under the project root"
+        );
+        assert_eq!(
+            policy.decide_call(&read("/home/dev/proj/config/app.rs"), &context),
+            PermissionDecision::Allow
         );
     }
 

@@ -4698,6 +4698,10 @@ pub fn get_max_budget_usd_attachment(
 /// `getTokenUsageAttachment` (attachments.ts:3805-3824), gated on
 /// `CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT` being truthy.
 ///
+/// The 1M-window auto-compact hint gate is `context_window >= 1_000_000`, so
+/// it reads the model's real window: a 1M deployment (suffix or catalog entry)
+/// no longer falls under the 200k default.
+///
 /// `context_window` is legacy's `total`, and legacy computes it with
 /// `getEffectiveContextWindowSize(model)` (`:3813`) — the window MINUS the
 /// compaction reserve, not `getContextWindowForModel`'s raw figure. The pipeline
@@ -4827,6 +4831,10 @@ pub fn get_verify_plan_reminder_attachment(
 /// `getCompactionReminderAttachment` (attachments.ts:3929-3953). Four gates in
 /// order: GrowthBook `tengu_marble_fox`, auto-compact enabled, a context window of
 /// at least 1M tokens, and at least 25% of the effective window used.
+///
+/// The 1M gate reads the caller's real window, so it fires for every 1M
+/// deployment (a `[1m]` suffix or a catalog entry with a 1M window), not just
+/// suffixed ones.
 pub fn get_compaction_reminder_attachment(
     gate_enabled: bool,
     auto_compact_enabled: bool,

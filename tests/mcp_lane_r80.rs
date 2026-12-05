@@ -863,8 +863,7 @@ fn auto_mode_keeps_both_colliding_tools_and_warns() {
         run.stdout
     );
     assert!(
-        run.stderr
-            .contains("mcp__my_srv_2__shared")
+        run.stderr.contains("mcp__my_srv_2__shared")
             && run.stderr.to_ascii_lowercase().contains("server-qualified"),
         "the collision notice must name the qualified tool: {}",
         run.stderr

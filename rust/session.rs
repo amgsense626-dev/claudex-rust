@@ -3250,12 +3250,12 @@ fn merge_user_content(previous: &mut RichMessage, next: &mut RichMessage) {
         }
     }
     previous.content.append(&mut next.content);
-    // `hoistToolResults` (`src/utils/messages.ts:2470-2483`).
-    let (mut tool_results, other): (Vec<_>, Vec<_>) = std::mem::take(&mut previous.content)
-        .into_iter()
-        .partition(|block| matches!(block, ContentBlock::ToolResult(_)));
-    tool_results.extend(other);
-    previous.content = tool_results;
+    // `hoistToolResults` (`src/utils/messages.ts:2470-2483`). Use the shared
+    // helper: it hoists `ToolReferences` together with `ToolResult`, because a
+    // reference encodes AS a `tool_result` on every wire (`providers.rs`), so
+    // it must not be left behind the merged text the way this inline partition
+    // used to leave it.
+    previous.content = hoist_tool_results_local(std::mem::take(&mut previous.content));
 }
 
 fn merge_adjacent_user_messages(history: Vec<RichMessage>) -> Vec<RichMessage> {
@@ -4038,6 +4038,36 @@ fn history_alignment_inner(
     None
 }
 
+/// The rich-history slice that corresponds to `messages[start..end]`, when the
+/// two tracks align.
+///
+/// The text track (`Session::messages`) holds one `role` + `content` string per
+/// visible turn; the rich track holds the blocks the provider actually saw —
+/// tool_use inputs, tool_result output, images, thinking. A compaction prompt
+/// built from the text track therefore cannot tell the summarizer which files
+/// were read, what a failing command printed, or which edits were applied, and
+/// the summary loses exactly the facts the next turn needs.
+///
+/// `None` means the tracks do not align (a legacy text-only session, or a
+/// mid-turn interruption) and the caller must fall back to the text projection.
+/// The offsets come from the same [`history_alignment_allow_trailing_internal`]
+/// the resume path uses, so the two cannot disagree about which rich entry owns
+/// which visible message.
+pub fn rich_slice_for_messages<'a>(
+    messages: &[Message],
+    rich: &'a [RichMessage],
+    start: usize,
+    end: usize,
+) -> Option<&'a [RichMessage]> {
+    if rich.is_empty() || start > end || end > messages.len() {
+        return None;
+    }
+    let offsets = history_alignment_allow_trailing_internal(messages, rich)?;
+    let begin = *offsets.get(start)?;
+    let stop = offsets.get(end).copied().unwrap_or(rich.len());
+    (begin <= stop && stop <= rich.len()).then(|| &rich[begin..stop])
+}
+
 // ---------------------------------------------------------------------------
 // Restore-state half — `sessionRestore.ts` + `conversationRecovery.ts:382-403`
 // ---------------------------------------------------------------------------
@@ -4189,6 +4219,18 @@ pub struct RestoredSessionState {
     pub todos: Vec<crate::tools::TodoItem>,
 }
 
+/// Whether a transcript entry belongs to a subagent sidechain instead of the
+/// main conversation.
+///
+/// Legacy routes an `agentId`-bearing record to the agent's own map
+/// (`sessionStorage.ts:3728-3739`) and resume always asks for the main-thread
+/// (`agentId: null`) state. `isSidechain` marks the same split for message and
+/// attachment rows (`conversationRecovery.ts:172-175`). Reading either here
+/// keeps a subagent's skill list or `TodoWrite` out of the resumed main thread.
+fn is_sidechain_record(entry: &TranscriptEntry) -> bool {
+    entry.is_sidechain || entry.agent_id.as_deref().is_some_and(|id| !id.is_empty())
+}
+
 /// Legacy `restoreSkillStateFromMessages` (`conversationRecovery.ts:382-403`).
 ///
 /// Attachment entries are read in transcript order. A member is restored only
@@ -4199,7 +4241,7 @@ pub fn restore_skill_state_from_entries(entries: &[TranscriptEntry]) -> Restored
     let mut state = RestoredSkillState::default();
     let mut index: HashMap<String, usize> = HashMap::new();
     for entry in entries {
-        if entry.kind != EntryKind::Attachment {
+        if entry.kind != EntryKind::Attachment || is_sidechain_record(entry) {
             continue;
         }
         let Some(attachment) = entry.raw.get("attachment").and_then(Value::as_object) else {
@@ -4305,7 +4347,10 @@ pub fn standalone_agent_context(
 /// looking in older turns), matching the early `return []` in the loop.
 pub fn extract_todos_from_entries(entries: &[TranscriptEntry]) -> Vec<crate::tools::TodoItem> {
     for entry in entries.iter().rev() {
-        if entry.kind != EntryKind::Assistant {
+        // A subagent's `TodoWrite` is not the main thread's todo list: its
+        // entry carries an `agentId` (and usually `isSidechain`), and resume
+        // restores only the main conversation's state.
+        if entry.kind != EntryKind::Assistant || is_sidechain_record(entry) {
             continue;
         }
         let Some(input) = entry.blocks.iter().find_map(|block| match block {
@@ -9484,8 +9529,7 @@ mod tests {
             "the entry left with no surviving records is dropped"
         );
         assert_eq!(
-            replacement_entries[0].raw["replacements"][0]["toolUseId"],
-            "kept",
+            replacement_entries[0].raw["replacements"][0]["toolUseId"], "kept",
             "the wire key is camelCase `toolUseId`, not a snake_case spelling"
         );
     }
@@ -12477,7 +12521,10 @@ mod restore_state_tests {
             "thinking_mode",
             "thinking_budget_tokens",
         ] {
-            assert!(!metadata.contains_key(key), "{key} must be omitted when None");
+            assert!(
+                !metadata.contains_key(key),
+                "{key} must be omitted when None"
+            );
         }
     }
 
@@ -12554,6 +12601,93 @@ mod restore_state_tests {
         assert!(
             extract_todos_from_entries(&entries(&format!("{valid}\n{non_object}\n"))).is_empty()
         );
+    }
+
+    #[test]
+    fn sidechain_skill_and_todo_records_do_not_restore_into_the_main_thread() {
+        // The main thread's skill and a subagent's skill: resume asks only for
+        // the main-thread (`agentId: null`) state, so the sidechain record must
+        // neither overwrite the skill nor latch the listing suppression.
+        let main_skill = json!({
+            "type": "attachment",
+            "uuid": "att-main",
+            "parentUuid": "u1",
+            "sessionId": "restore",
+            "attachment": {"type": "invoked_skills", "skills": [
+                {"name": "main", "path": "skills/main/SKILL.md", "content": "main"}
+            ]},
+        })
+        .to_string();
+        let side_skill = json!({
+            "type": "attachment",
+            "uuid": "att-side",
+            "parentUuid": "att-main",
+            "sessionId": "restore",
+            "agentId": "agent-1",
+            "isSidechain": true,
+            "attachment": {"type": "invoked_skills", "skills": [
+                {"name": "secret", "path": "skills/secret/SKILL.md", "content": "side"}
+            ]},
+        })
+        .to_string();
+        let side_listing = json!({
+            "type": "attachment",
+            "uuid": "att-side-listing",
+            "parentUuid": "att-side",
+            "sessionId": "restore",
+            "agentId": "agent-1",
+            "isSidechain": true,
+            "attachment": {"type": "skill_listing", "content": "- secret"},
+        })
+        .to_string();
+        let state = restore_skill_state_from_entries(&entries(&format!(
+            "{main_skill}\n{side_skill}\n{side_listing}\n"
+        )));
+        assert_eq!(
+            state
+                .skills
+                .iter()
+                .map(|skill| skill.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["main"],
+            "a sidechain skill attachment must not be restored"
+        );
+        assert!(
+            !state.suppress_skill_listing,
+            "a sidechain skill_listing must not suppress the main listing"
+        );
+
+        // A subagent's later TodoWrite must not replace the main thread's list.
+        let main_todo = json!({
+            "type": "assistant",
+            "uuid": "a-main",
+            "sessionId": "restore",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_main", "name": "TodoWrite",
+                 "input": {"todos": [
+                    {"content": "main task", "status": "pending", "activeForm": "main"}
+                 ]}}
+            ]},
+        })
+        .to_string();
+        let side_todo = json!({
+            "type": "assistant",
+            "uuid": "a-side",
+            "sessionId": "restore",
+            "agentId": "agent-1",
+            "isSidechain": true,
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_side", "name": "TodoWrite",
+                 "input": {"todos": [
+                    {"content": "side task", "status": "completed", "activeForm": "side"}
+                 ]}}
+            ]},
+        })
+        .to_string();
+        let todos = extract_todos_from_entries(&entries(&format!("{main_todo}\n{side_todo}\n")));
+        assert_eq!(todos.len(), 1);
+        assert_eq!(todos[0].content, "main task");
+        assert_eq!(todos[0].status, TodoStatus::Pending);
     }
 
     #[test]
@@ -13662,6 +13796,45 @@ mod p4c_resume_tests {
         );
         assert_queue_operation(&lines[0], "enqueue", &session.id, None);
         assert_queue_operation(&lines[1], "dequeue", &session.id, None);
+    }
+
+    /// `mergeUserMessages` hoists every result-shaped block, and a
+    /// `ToolReferences` block encodes AS a `tool_result` on the wire
+    /// (`providers.rs`; see `messages.rs::hoist_tool_results`). The resume-path
+    /// merge used to partition only `ToolResult`, leaving a reference behind
+    /// the merged text where the API requires it next to its `tool_use`.
+    #[test]
+    fn adjacent_user_merge_hoists_tool_references_with_tool_results() {
+        let mut first = RichMessage::user("first");
+        let mut second = RichMessage {
+            role: "user".into(),
+            content: vec![
+                ContentBlock::Text("second".into()),
+                ContentBlock::ToolReferences {
+                    id: "tu_search".into(),
+                    names: vec!["Read".into()],
+                },
+                ContentBlock::ToolResult(ToolResult::success("tu_read", "bytes")),
+            ],
+            is_meta: None,
+        };
+        merge_user_content(&mut first, &mut second);
+        // Result-shaped blocks come first in their original relative order,
+        // followed by the text blocks; the text-text seam keeps its newline.
+        assert!(
+            matches!(first.content[0], ContentBlock::ToolReferences { ref id, .. } if id == "tu_search"),
+            "ToolReferences must be hoisted like ToolResult: {:?}",
+            first.content
+        );
+        assert!(
+            matches!(first.content[1], ContentBlock::ToolResult(ref result) if result.id == "tu_read"),
+            "{:?}",
+            first.content
+        );
+        assert_eq!(first.content[2], ContentBlock::Text("first\n".into()));
+        assert_eq!(first.content[3], ContentBlock::Text("second".into()));
+        assert_eq!(first.content.len(), 4);
+        assert_eq!(first.role, "user");
     }
 
     fn assert_queue_operation(

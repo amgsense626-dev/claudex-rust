@@ -1,4 +1,4 @@
-﻿//! Typed instruction attachments remain distinct in saved history. Only the
+//! Typed instruction attachments remain distinct in saved history. Only the
 //! provider-bound copy uses the legacy user-message merge/smoosh rules.
 use anyhow::{Result, bail};
 
@@ -68,11 +68,27 @@ impl LazySettings {
         bare: bool,
     ) -> Result<Option<Self>> {
         use crate::config;
-        // Same suppression rule the eager load applies: a bare run has no
-        // instructions at all unless `--add-dir` opted specific roots in, and
-        // the killswitch removes them outright. The fixture's `--bare` case —
-        // a Read that must NOT trigger a rule injection — lands here.
-        if config::env_truthy("CLAUDE_CODE_DISABLE_CLAUDE_MDS") || (bare && add_dir.is_empty()) {
+        // Same suppression rule the eager load applies. `ConversationContext::load`
+        // treats `CLAUDE_CODE_SIMPLE` exactly like `--bare`, so the lazy path
+        // must too; without that a simple run keeps injecting cwd/user rules
+        // after the first Read even though the eager load sent none.
+        let bare = bare || config::env_truthy("CLAUDE_CODE_SIMPLE");
+        // A bare run has no instructions at all unless the additional-directories
+        // env opted specific roots in. `--add-dir` alone is not enough: the eager
+        // loader leaves `additional_directories` empty in that case and loads
+        // nothing, so gating on the raw `add_dir` length here resurrected rules
+        // the eager load had already suppressed.
+        let additional_directories =
+            if config::env_truthy("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD") {
+                add_dir.to_vec()
+            } else {
+                Vec::new()
+            };
+        if suppress_instruction_load(
+            config::env_truthy("CLAUDE_CODE_DISABLE_CLAUDE_MDS"),
+            bare,
+            &additional_directories,
+        ) {
             return Ok(None);
         }
         let enabled = config::enabled_setting_sources();
@@ -88,12 +104,6 @@ impl LazySettings {
         // `load_lazy_instructions` validates these itself and fails loudly on a
         // pattern the glob dependency cannot represent, so no second
         // validator is introduced here.
-        let additional_directories =
-            if config::env_truthy("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD") {
-                add_dir.to_vec()
-            } else {
-                Vec::new()
-            };
         Ok(Some(Self {
             paths: paths.clone(),
             enabled,
@@ -130,6 +140,18 @@ impl LazySettings {
         paths.cwd = workspace_root.to_path_buf();
         Self::resolve(&paths, add_dir, bare)
     }
+}
+
+/// The eager load's suppression predicate, shared with the lazy path so a
+/// `Read` can never resurrect instructions the session already turned off.
+/// `--bare`/`CLAUDE_CODE_SIMPLE` suppresses everything except roots the
+/// `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` opt-in accepted.
+fn suppress_instruction_load(
+    disable_claude_mds: bool,
+    bare: bool,
+    additional_directories: &[PathBuf],
+) -> bool {
+    disable_claude_mds || (bare && additional_directories.is_empty())
 }
 
 /// What one post-tool batch of lazy instruction loads produced.
@@ -902,5 +924,80 @@ mod tests {
         let rendered = reminder("/p/CLAUDE.md", &content);
         assert!(rendered.len() < MAX_INSTRUCTION_ATTACHMENT_BYTES + 512);
         assert!(rendered.contains("[instruction truncated: file exceeds 1 MiB]"));
+    }
+
+    fn lazy_paths(root: &Path) -> crate::config::SettingsPaths {
+        crate::config::SettingsPaths::from_parts(
+            root.join("home"),
+            root.join("legacy"),
+            root.join("project"),
+            root.join("managed"),
+        )
+    }
+
+    /// The eager loader suppresses instructions for `--bare`/`CLAUDE_CODE_SIMPLE`
+    /// unless `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` accepted explicit
+    /// roots. The lazy driver must apply the same rule; otherwise the first
+    /// `Read` injects cwd/user rules into a session the eager load kept clean.
+    #[test]
+    fn lazy_settings_suppress_bare_and_simple_sessions_like_the_eager_load() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = lazy_paths(root.path());
+        let add_dir = vec![root.path().join("extra")];
+
+        // `--bare` with `--add-dir` but without the opt-in env: the eager load
+        // passes no additional roots and loads nothing, so lazy must be off.
+        {
+            let _env = crate::env_guard::EnvGuard::set_multiple(&[
+                ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", ""),
+                ("CLAUDE_CODE_SIMPLE", ""),
+                ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", ""),
+            ]);
+            assert!(LazySettings::resolve(&paths, &[], true).unwrap().is_none());
+            assert!(
+                LazySettings::resolve(&paths, &add_dir, true)
+                    .unwrap()
+                    .is_none(),
+                "an --add-dir the opt-in env did not accept must not re-enable"
+            );
+            assert!(
+                LazySettings::resolve(&paths, &add_dir, false)
+                    .unwrap()
+                    .is_some(),
+                "a non-bare session still resolves lazy settings"
+            );
+        }
+
+        // `CLAUDE_CODE_SIMPLE` is the environment spelling of `--bare` and the
+        // eager loader already treats it as bare.
+        {
+            let _env = crate::env_guard::EnvGuard::set_multiple(&[
+                ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", ""),
+                ("CLAUDE_CODE_SIMPLE", "1"),
+                ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", ""),
+            ]);
+            assert!(
+                LazySettings::resolve(&paths, &[], false).unwrap().is_none(),
+                "CLAUDE_CODE_SIMPLE must suppress like --bare"
+            );
+            assert!(suppress_instruction_load(false, true, &[]));
+            assert!(!suppress_instruction_load(false, false, &[]));
+            assert!(!suppress_instruction_load(false, true, &add_dir));
+            assert!(suppress_instruction_load(true, false, &add_dir));
+        }
+
+        // An accepted explicit root keeps working in a simple session, exactly
+        // as the eager loader still reads that root's CLAUDE.md.
+        {
+            let _env = crate::env_guard::EnvGuard::set_multiple(&[
+                ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", ""),
+                ("CLAUDE_CODE_SIMPLE", "1"),
+                ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1"),
+            ]);
+            let settings = LazySettings::resolve(&paths, &add_dir, false)
+                .unwrap()
+                .expect("an opted-in --add-dir root re-enables instructions");
+            assert_eq!(settings.options.additional_directories, add_dir);
+        }
     }
 }

@@ -347,9 +347,14 @@ fn legacy_capability_for_vendor_id(reference: &str) -> Option<ModelAliasTarget> 
         return None;
     }
     // A versioned vendor ID is a concrete deployment, not an alias for the
-    // tier default. Keep its text and attach the inferred capability.
+    // tier default. Keep its text and attach the inferred capability. The
+    // text is kept WHOLE, marker included: an alias that declares
+    // `claude-opus-4-6[1m]` must not lose its 1M declaration here, or every
+    // downstream window/beta decision reads the 200k default. Callers that
+    // resolve against a caller-supplied marker re-apply it through
+    // `with_context`, which no-ops when one is already present.
     family_from_tokens(&base).map(|tier| ModelAliasTarget::Model {
-        model: split_context_suffix(reference).0.trim().to_owned(),
+        model: reference.trim().to_owned(),
         tier: Some(tier),
     })
 }
@@ -413,6 +418,36 @@ pub(crate) fn split_context_suffix(reference: &str) -> (&str, &str) {
     (&reference[..index], &reference[index..])
 }
 
+/// The token count a `[<n>]`/`[<n>k]`/`[<n>m]` marker names, or `None` for a
+/// model without one (or with a non-numeric marker such as `[bogus]`).
+///
+/// This is the one parser for the marker's NUMBER; callers still decide
+/// whether to honour it (auto-compact keeps legacy's
+/// `CLAUDE_CODE_DISABLE_1M_CONTEXT` gate, the footer's capacity line does
+/// not), so the two cannot disagree about what `[1.5m]` means.
+pub(crate) fn context_suffix_tokens(model: &str) -> Option<u64> {
+    let (base, suffix) = split_context_suffix(model);
+    if base.trim().is_empty() || suffix.is_empty() {
+        return None;
+    }
+    let content = &suffix[1..suffix.len() - 1];
+    let (digits, multiplier) = if let Some(digits) = content.strip_suffix(['m', 'M']) {
+        (digits, 1_000_000u64)
+    } else if let Some(digits) = content.strip_suffix(['k', 'K']) {
+        (digits, 1_000u64)
+    } else {
+        (content, 1u64)
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .filter(|n| *n > 0)
+}
+
 /// Append an Agent-requested context marker to a configured default unless the
 /// mapping already selected a context. Provider adapters decide what the marker
 /// means on their wire.
@@ -428,6 +463,30 @@ pub(crate) fn with_context(model: &str, suffix: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The one marker parser both the capacity line and the auto-compact
+    /// window read, so `[1m]`, `[1.5m]`, `[64k]`, `[128000]`, `[bogus]` and a
+    /// suffix on a whitespace-only base cannot mean different things in the
+    /// two places.
+    #[test]
+    fn context_suffix_tokens_parses_every_marker_shape() {
+        for (model, expected) in [
+            ("claude-opus-4-6", None),
+            ("claude-opus-4-6[1m]", Some(1_000_000)),
+            ("claude-opus-4-6[1M]", Some(1_000_000)),
+            ("部署[1.5m]", None),
+            ("部署[1500k]", Some(1_500_000)),
+            ("deployment[64k]", Some(64_000)),
+            ("deployment[128000]", Some(128_000)),
+            ("deployment[0m]", None),
+            ("deployment[bogus]", None),
+            ("deployment[]", None),
+            ("[1m]", None),
+            ("  deployment[2m]  ", Some(2_000_000)),
+        ] {
+            assert_eq!(context_suffix_tokens(model), expected, "{model:?}");
+        }
+    }
 
     #[test]
     fn configured_aliases_precede_legacy_compatibility() {
@@ -498,6 +557,19 @@ mod tests {
         );
         assert_eq!(legacy_capability("fable[1m]"), Some(ModelTier::Quality));
         assert_eq!(legacy_capability("Org/custom-sonnet"), None);
+    }
+
+    #[test]
+    fn vendor_id_alias_keeps_its_declared_context_marker() {
+        // `claude-opus-4-6[1m]` as an alias value declares a 1M deployment;
+        // resolving it must not strip the marker back to the 200k default.
+        assert_eq!(
+            legacy_capability_for_vendor_id("claude-opus-4-6[1m]"),
+            Some(ModelAliasTarget::Model {
+                model: "claude-opus-4-6[1m]".into(),
+                tier: Some(ModelTier::Quality)
+            })
+        );
     }
 
     #[test]

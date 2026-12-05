@@ -940,11 +940,13 @@ impl SubagentRunnerImpl {
             headers_helper: crate::mcp::HeadersHelperContext::untrusted(),
             data_dir,
             default_max_turns: None,
-            // Standalone maintenance runners have no issuing parent turn.
-            parent_turn: Mutex::new(ParentTurn {
-                thinking_mode: Some("disabled".into()),
-                ..Default::default()
-            }),
+            // Standalone maintenance runners have no issuing parent turn. Leave
+            // every field unset: `Some("disabled")` here made background,
+            // resume and maintenance children run with thinking hard-off even
+            // when the parent session had it on — the "same model, same prompt,
+            // worse work" symptom. The normal Agent path calls
+            // `set_parent_turn`, which still overrides this default.
+            parent_turn: Mutex::new(ParentTurn::default()),
             model_routes: AgentModelRoutes::default(),
             cancel: None,
             output_mirror: None,
@@ -1363,9 +1365,8 @@ fn parallel_batch(
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunk.len());
             for (offset, call) in chunk.iter().enumerate() {
-                let cancelled = || {
-                    cancellation_flag.load(Ordering::Acquire) || cancel.is_cancelled()
-                };
+                let cancelled =
+                    || cancellation_flag.load(Ordering::Acquire) || cancel.is_cancelled();
                 handles.push((
                     offset,
                     scope.spawn(move || host.execute_parallel(call, &cancelled)),
@@ -1790,8 +1791,7 @@ impl SubagentRunnerImpl {
                 &auto_compact_tracking,
                 &cancel,
             )? {
-                auto_compact_tracking
-                    .record_auto_compact_success(crate::api::new_uuid());
+                auto_compact_tracking.record_auto_compact_success(crate::api::new_uuid());
                 // The compaction rewrote the history, so the provider's last
                 // input count no longer describes the prompt.
                 last_input_tokens = None;
@@ -2276,10 +2276,8 @@ impl SubagentRunnerImpl {
                     let starts: Vec<Instant> = calls.iter().map(|_| Instant::now()).collect();
                     let completed =
                         parallel_batch(host.as_ref(), &calls, &cancel, &cancellation.flag);
-                    for ((call, (result, notes)), started) in calls
-                        .iter()
-                        .zip(completed)
-                        .zip(starts.into_iter())
+                    for ((call, (result, notes)), started) in
+                        calls.iter().zip(completed).zip(starts.into_iter())
                     {
                         monitor.complete_tool_call(
                             &call.name,
