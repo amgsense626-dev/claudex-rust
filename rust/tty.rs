@@ -33319,7 +33319,12 @@ mod interactive_tests {
         let mut wide = LiveBand::with_rows(40, 999);
         wide.apply(&mut Vec::new(), &TurnEvent::AssistantText("x".repeat(400)))
             .unwrap();
-        assert_eq!(wide.rows().len(), STREAM_BAND_ROWS);
+        // At 40 columns, 400 `x`s are exactly ten full rows, so there is no
+        // 11th partial row to paint: the cap shows as "at most the ceiling",
+        // and the ten rows are the tail of the wrapped answer.
+        let wide_rows = wide.rows();
+        assert_eq!(wide_rows.len(), STREAM_BAND_ROWS - 1);
+        assert!(wide_rows.iter().all(|row| row.chars().all(|c| c == 'x')));
     }
 
     #[test]
@@ -39206,6 +39211,7 @@ mod mouse_selection_wiring_tests {
         let now = Instant::now();
         let url = "https://example.test/docs/abcdefghij";
         let code = "    x  =  1  \n    中文";
+        let labelled_code = format!("┌─ text\n{code}");
         for (entry, expected) in [
             (TranscriptEntry::assistant(url), url),
             (
@@ -39213,8 +39219,10 @@ mod mouse_selection_wiring_tests {
                 "Tool: Read(资料.txt)",
             ),
             (
+                // A named fence opens with its `┌─ text` label row, and a
+                // drag copies every visible row, label included.
                 TranscriptEntry::assistant(format!("```text\n{code}\n```")),
-                code,
+                labelled_code.as_str(),
             ),
             (
                 TranscriptEntry::tool_use("Read", "资料/long/path.txt"),

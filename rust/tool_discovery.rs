@@ -180,7 +180,9 @@ fn legacy_model_supports_tool_search(model: &str) -> bool {
 }
 
 fn context_window(model: &str) -> u64 {
-    if std::env::var("USER_TYPE").ok().as_deref() == Some("ant") {
+    // Explicit user declaration of the real window; honoured for every user,
+    // not only `USER_TYPE=ant` (see `compact::model_context_window`).
+    {
         if let Some(tokens) = std::env::var("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
             .ok()
             .and_then(|value| {
@@ -207,33 +209,14 @@ fn context_window(model: &str) -> u64 {
             )
         });
     if !disabled {
-        if let Some((base, suffix)) = model
-            .trim()
-            .strip_suffix(']')
-            .and_then(|s| s.rsplit_once('['))
-        {
-            if !base.trim().is_empty() {
-                let suffix = suffix.to_ascii_lowercase();
-                let (digits, multiplier) = if let Some(s) = suffix.strip_suffix('m') {
-                    (s, 1_000_000)
-                } else if let Some(s) = suffix.strip_suffix('k') {
-                    (s, 1_000)
-                } else {
-                    (suffix.as_str(), 1)
-                };
-                if let Some(tokens) = digits
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|n| n.checked_mul(multiplier))
-                    .filter(|n| *n > 0)
-                {
-                    return tokens;
-                }
-            }
+        if let Some(tokens) = crate::model_tiers::context_suffix_tokens(model) {
+            return tokens;
         }
     }
-    // Dynamic model-capability and experiment overrides remain unported.
-    200_000
+    // Dynamic model-capability and experiment overrides remain unported; the
+    // catalog's window is the best static answer we have. Provider-agnostic,
+    // so an OpenAI id reads its own entry rather than the Anthropic default.
+    crate::model_catalog::catalog().lookup_any(model).context_window
 }
 
 /// The effective `isDeferredTool` verdict: the caller's runtime set (MCP, LSP,
@@ -296,6 +279,27 @@ pub fn request_history(history: &[RichMessage], enabled: bool) -> Vec<RichMessag
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The auto-mode threshold divides by the model's window, so it must see
+    /// the real one: a suffix wins, a known id reads its catalog entry, and an
+    /// unknown id keeps the conservative default.
+    #[test]
+    fn context_window_reads_the_suffix_then_the_catalog() {
+        // `EnvGuard` takes the process-wide test-env lock itself; a second
+        // `process_env_guard()` here would deadlock on the non-reentrant mutex.
+        let enabled = crate::env_guard::EnvGuard::set_multiple(&[
+            ("USER_TYPE", "not-ant"),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "0"),
+        ]);
+        assert_eq!(context_window("claude-opus-4-6[1m]"), 1_000_000);
+        assert_eq!(context_window("deployment[1500k]"), 1_500_000);
+        assert_eq!(context_window("claude-opus-4-6"), 200_000);
+        assert_eq!(context_window("totally-unknown"), 200_000);
+        drop(enabled);
+        let _disabled = crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
+        assert_eq!(context_window("claude-opus-4-6[1m]"), 200_000);
+    }
+
     #[test]
     fn catalog_tool_search_gate_matches_the_legacy_haiku_rule() {
         let catalog = crate::model_catalog::ModelCatalog::builtin();

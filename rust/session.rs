@@ -4038,6 +4038,36 @@ fn history_alignment_inner(
     None
 }
 
+/// The rich-history slice that corresponds to `messages[start..end]`, when the
+/// two tracks align.
+///
+/// The text track (`Session::messages`) holds one `role` + `content` string per
+/// visible turn; the rich track holds the blocks the provider actually saw —
+/// tool_use inputs, tool_result output, images, thinking. A compaction prompt
+/// built from the text track therefore cannot tell the summarizer which files
+/// were read, what a failing command printed, or which edits were applied, and
+/// the summary loses exactly the facts the next turn needs.
+///
+/// `None` means the tracks do not align (a legacy text-only session, or a
+/// mid-turn interruption) and the caller must fall back to the text projection.
+/// The offsets come from the same [`history_alignment_allow_trailing_internal`]
+/// the resume path uses, so the two cannot disagree about which rich entry owns
+/// which visible message.
+pub fn rich_slice_for_messages<'a>(
+    messages: &[Message],
+    rich: &'a [RichMessage],
+    start: usize,
+    end: usize,
+) -> Option<&'a [RichMessage]> {
+    if rich.is_empty() || start > end || end > messages.len() {
+        return None;
+    }
+    let offsets = history_alignment_allow_trailing_internal(messages, rich)?;
+    let begin = *offsets.get(start)?;
+    let stop = offsets.get(end).copied().unwrap_or(rich.len());
+    (begin <= stop && stop <= rich.len()).then(|| &rich[begin..stop])
+}
+
 // ---------------------------------------------------------------------------
 // Restore-state half — `sessionRestore.ts` + `conversationRecovery.ts:382-403`
 // ---------------------------------------------------------------------------

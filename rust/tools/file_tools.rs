@@ -1295,6 +1295,117 @@ fn read_lines(content: &str, offset: Option<usize>, limit: Option<usize>) -> Str
     render_read_output(content, offset, limit)
 }
 
+/// Byte budget for one streamed range of a file too large to decode whole.
+///
+/// The window the model asked for is bounded by its own `limit`; this is the
+/// safety net for a caller that asks for a huge `limit` from the top of a
+/// multi-gigabyte file. Eight MiB of text is far more than any single tool
+/// result is allowed to be, so the cap cannot truncate a legitimate window.
+const MAX_RANGED_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Serve `offset`/`limit` from a file larger than [`FILE_LIMIT_BYTES`] by
+/// streaming only the requested window.
+///
+/// The previous implementation lifted the byte ceiling by decoding the ENTIRE
+/// file (`read_utf8(&path, u64::MAX, ..)`) and then sliced the window out of the
+/// resulting `String`. That made a one-line peek at the head of a 3 GB log
+/// allocate 3 GB and, on a long agent session, OOM the process. This reads
+/// forward from the start, keeps the requested lines, and stops — so peak memory
+/// is one line plus the window.
+///
+/// The snapshot is recorded as a PARTIAL VIEW: the stored text is not the whole
+/// file, so `Edit`/`Write` must not treat it as authorization to rewrite. That is
+/// the same fail-closed rule an instruction attachment already gets, and it is
+/// what legacy does too (a file above its read ceiling cannot be edited through
+/// this tool).
+fn read_oversized_range(
+    path: &Path,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    extension: &str,
+    cancelled: &(impl Fn() -> bool + ?Sized),
+) -> Result<String> {
+    use std::io::{BufRead, BufReader, Read};
+
+    let start_line = offset.unwrap_or(1);
+    let line_offset = start_line.saturating_sub(1);
+    let want = limit.unwrap_or(usize::MAX);
+    let file = fs::File::open(path)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    // A UTF-16 file cannot be streamed line-by-line as UTF-8, so detect from the
+    // head and fall back to the whole-file decoder for those (they are rare and
+    // usually source files, not logs).
+    let mut head = [0u8; 2];
+    let read = reader.read(&mut head)?;
+    let utf16 = matches!(&head[..read], [0xFF, 0xFE] | [0xFE, 0xFF]);
+    if utf16 {
+        let bytes = fs::read(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        let encoding = WorkspaceTextEncoding::detect(&bytes);
+        let content = encoding
+            .decode(&bytes)
+            .with_context(|| format!("Read requires {} text", encoding.label()))?;
+        return Ok(render_read_output(&content, offset, limit));
+    }
+
+    let mut collected: Vec<String> = Vec::new();
+    let mut budget = MAX_RANGED_READ_BYTES;
+    let mut line_no = 0usize;
+    let mut saw_any = false;
+    let mut truncated_by_budget = false;
+    let mut line = String::new();
+    loop {
+        if cancelled() {
+            bail!("tool execution cancelled");
+        }
+        line.clear();
+        let bytes = reader.read_line(&mut line)?;
+        if bytes == 0 {
+            break;
+        }
+        saw_any = true;
+        line_no += 1;
+        if line_no <= line_offset {
+            continue;
+        }
+        if collected.len() >= want {
+            break;
+        }
+        budget = budget.saturating_sub(bytes as u64);
+        if budget == 0 {
+            truncated_by_budget = true;
+            break;
+        }
+        // `read_line` keeps the terminator; the numbered form legacy emits does
+        // not.
+        let text = line.trim_end_matches(['\n', '\r']).to_owned();
+        collected.push(text);
+    }
+
+    if !saw_any {
+        return Ok(empty_read_warning(start_line, 0));
+    }
+    if collected.is_empty() {
+        // offset is past EOF. The exact total is unknown without reading the
+        // whole file; say so rather than inventing a number.
+        return Ok(format!(
+            "<system-reminder>Warning: the file has fewer than {start_line} lines (it is too large to count them all).</system-reminder>"
+        ));
+    }
+    let mut output = collected
+        .iter()
+        .enumerate()
+        .map(|(index, text)| format!("{}\t{text}", start_line + index))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if truncated_by_budget {
+        output.push_str("\n\n[read stopped: the requested window exceeded the streamed-read byte budget; pass a smaller limit]");
+    }
+    validate_content_tokens(&output, extension)?;
+    Ok(output)
+}
+
 /// The `<system-reminder>` stub legacy's Read mapper substitutes when the
 /// selected content is falsy (`FileReadTool.ts:700-711`).
 ///
@@ -2084,11 +2195,32 @@ pub(crate) fn execute_capturing_blocks(
                     };
                     bail!("{error}");
                 }
-                // A ranged read of an oversized file: lift the ceiling so the
-                // caller's window is served. The window itself is bounded by
-                // `limit` (`read_lines` slices the decoded text), so this can
-                // not stream an unbounded file into the transcript.
-                (Some(_), Some(_)) => Workspace::read_utf8(&path, u64::MAX, "Read")?,
+                // A ranged read of an oversized file: serve the caller's
+                // window WITHOUT materializing the file.
+                //
+                // This arm used to call `Workspace::read_utf8(&path, u64::MAX, ..)`,
+                // which lifts the ceiling by reading and decoding the ENTIRE file
+                // into memory before `read_lines` slices twenty lines out of it.
+                // `Read(offset: 1, limit: 20)` on a 3 GB log therefore allocated
+                // 3 GB (and OOM'd the session). The window is bounded by
+                // `MAX_RANGED_READ_BYTES` below, and `limit` still bounds the
+                // returned lines, so memory stays proportional to what the model
+                // asked for plus one line.
+                (Some(_), Some(_)) => {
+                    let output = read_oversized_range(&path, offset, limit, &extension, cancelled)?;
+                    // The served text is a window, not the file. Record it as a
+                    // PARTIAL VIEW so a later `Edit`/`Write` is refused with
+                    // "Read it first" instead of being authorized against a
+                    // snapshot that omits 99% of the file.
+                    if extension != "pdf" {
+                        workspace.record_instruction_attachment(
+                            path.clone(),
+                            output.clone(),
+                            true,
+                        );
+                    }
+                    return Ok(output);
+                }
                 _ => Workspace::read_utf8(&path, FILE_LIMIT_BYTES, "Read")?,
             };
             let mut output = read_lines(&content, offset, limit);

@@ -22,7 +22,6 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use crate::auth::dpapi;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{self, BufRead, BufReader, Read, Write},

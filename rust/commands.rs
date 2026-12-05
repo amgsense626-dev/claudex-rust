@@ -22086,12 +22086,18 @@ pub fn parse_user_specified_model(state: &SlashState, input: &str) -> String {
                 .unwrap_or_else(|| tier_default(tier));
             crate::model_tiers::with_context(&model, suffix)
         }
-        Some(crate::model_tiers::ModelAliasTarget::Best) => state
-            .tier_value(crate::model_tiers::ModelTier::Quality.as_str())
-            .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Quality)),
-        Some(crate::model_tiers::ModelAliasTarget::Plan) => state
-            .tier_value(crate::model_tiers::ModelTier::Balance.as_str())
-            .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Balance)),
+        Some(crate::model_tiers::ModelAliasTarget::Best) => crate::model_tiers::with_context(
+            &state
+                .tier_value(crate::model_tiers::ModelTier::Quality.as_str())
+                .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Quality)),
+            suffix,
+        ),
+        Some(crate::model_tiers::ModelAliasTarget::Plan) => crate::model_tiers::with_context(
+            &state
+                .tier_value(crate::model_tiers::ModelTier::Balance.as_str())
+                .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Balance)),
+            suffix,
+        ),
         Some(crate::model_tiers::ModelAliasTarget::Model { model, .. }) => {
             crate::model_tiers::with_context(&model, suffix)
         }

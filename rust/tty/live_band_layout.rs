@@ -4,7 +4,7 @@ use ratatui::{
 };
 
 use super::{
-    BandFrame, BandKind, LiveBand, STREAM_BAND_ROWS, keybindings,
+    BandFrame, BandKind, LiveBand, keybindings,
     live_review::{Direction, Review},
     truncate_to_width,
 };

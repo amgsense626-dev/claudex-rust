@@ -230,6 +230,51 @@ mod tests {
         assert!(after.contains("Context 13/"), "{after}");
     }
 
+    /// The capacity line reports the deployment's real window: the catalog's
+    /// per-model value for a known id, the marker for a suffixed one (even with
+    /// the 1M beta disabled, which only strips beta HEADERS from the wire), and
+    /// the conservative default for an unknown id.
+    #[test]
+    fn capacity_reports_the_real_window_not_a_shared_default() {
+        // `EnvGuard` already takes the process-wide test-env lock internally;
+        // holding `process_env_guard()` as well would deadlock (the mutex is
+        // not reentrant).
+        let enabled = crate::env_guard::EnvGuard::remove("CLAUDE_CODE_DISABLE_1M_CONTEXT");
+        for (model, wire, expected) in [
+            ("gpt-4.1", ProviderKind::OpenAiChat, "1000000"),
+            ("o3", ProviderKind::OpenAiChat, "1000000"),
+            ("gpt-5", ProviderKind::OpenAiChat, "400000"),
+            ("gpt-4o", ProviderKind::OpenAiChat, "128000"),
+            ("claude-opus-4-6", ProviderKind::Anthropic, "200000"),
+            ("claude-opus-4-6[1m]", ProviderKind::Anthropic, "1000000"),
+            ("totally-unknown", ProviderKind::Anthropic, "~200000"),
+        ] {
+            assert_eq!(
+                RequestFooter::new(model, wire).capacity,
+                expected,
+                "{model} {wire:?}"
+            );
+        }
+        drop(enabled);
+        let _disabled = crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
+        assert_eq!(
+            RequestFooter::new("claude-opus-4-6[1m]", ProviderKind::Anthropic).capacity,
+            "1000000",
+            "the beta switch must not hide a 1M deployment's capacity"
+        );
+    }
+
+    #[test]
+    fn capacity_honours_max_context_tokens_without_ant_gate() {
+        let _max =
+            crate::env_guard::EnvGuard::set("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "1000000");
+        let _user = crate::env_guard::EnvGuard::remove("USER_TYPE");
+        assert_eq!(
+            RequestFooter::new("totally-unknown", ProviderKind::Anthropic).capacity,
+            "1000000"
+        );
+    }
+
     #[test]
     fn all_reported_fields_fit_a_wide_row_and_wrap_on_a_narrow_screen() {
         let now = Instant::now();
@@ -274,15 +319,29 @@ impl RequestFooter {
     pub(super) fn new(model: &str, wire: ProviderKind) -> Self {
         let local = crate::compact::model_context_window(model).max(0) as u64;
         let descriptor = crate::model_catalog::catalog().lookup_known(model, wire);
-        let has_suffix = !crate::model_tiers::split_context_suffix(model).1.is_empty()
-            && !crate::config::env_truthy("CLAUDE_CODE_DISABLE_1M_CONTEXT");
-        let has_override = std::env::var("USER_TYPE").as_deref() == Ok("ant")
-            && std::env::var("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
-                .ok()
-                .and_then(|s| crate::compact::js_parse_int_radix10(&s))
-                .is_some_and(|n| n > 0);
-        let capacity = if has_suffix || has_override {
+        // An explicit `[<n>k]`/`[<n>m]` suffix is the user's own number and wins
+        // over the table. It is read from the marker itself, NOT from
+        // `model_context_window`: that helper keeps legacy's
+        // `CLAUDE_CODE_DISABLE_1M_CONTEXT` gate for the auto-compact decision,
+        // but the switch only removes the 1M BETA from the wire (the request
+        // still carries the whole window), and the capacity line reports what
+        // the deployment can hold, not which beta headers are sent. Reading the
+        // gated helper here showed a 1M deployment as 200k whenever the beta was
+        // off.
+        // `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is the user's explicit declaration
+        // of the real window and is honoured for every user (legacy's
+        // `USER_TYPE=ant` gate left 1M gateway/custom models reading as the
+        // 200k default here while the panel already showed more).
+        // `model_context_window` puts it ahead of the suffix and the catalog,
+        // so the capacity line agrees with the panel and the compact budget.
+        let has_override = std::env::var("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+            .ok()
+            .and_then(|s| crate::compact::js_parse_int_radix10(&s))
+            .is_some_and(|n| n > 0);
+        let capacity = if has_override {
             local.to_string()
+        } else if let Some(tokens) = crate::model_tiers::context_suffix_tokens(model) {
+            tokens.to_string()
         } else if let Some(descriptor) = descriptor {
             descriptor.context_window.to_string()
         } else {

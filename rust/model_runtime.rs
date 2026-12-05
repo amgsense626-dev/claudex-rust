@@ -121,7 +121,14 @@ impl ModelRuntime {
         let app_effort = match options.effort.as_deref() {
             // Explicit auto requests the provider default; only an absent flag inherits settings.
             Some(level) => parse_effort(level),
-            None => configured_effort(&paths, &sources, &merged),
+            None => configured_effort(&paths, &sources, &merged).or_else(|| {
+                // `--thinking enabled` is the deprecated explicit opt-in and
+                // has meant high effort. It ranks BELOW a configured
+                // `effortLevel`: seeded into `options.effort` earlier it took
+                // the branch above and silently replaced the user's settings
+                // level (`max`/`low`) with `high` on every such session.
+                (options.thinking.as_deref() == Some("enabled")).then(|| json!("high"))
+            }),
         };
         // `getUserSpecifiedModelSetting()` (`model.ts:78-95`) applies the
         // allowlist to the OVERRIDE too — `:81-83` reads it into `specifiedModel`
@@ -1899,7 +1906,7 @@ impl ModelDefaults {
                 (Some(tier), Some(self.default_for_tier(tier)))
             }
             Some(crate::model_tiers::ModelAliasTarget::Best) => {
-                return self.quality.clone();
+                return crate::model_tiers::with_context(&self.quality, suffix);
             }
             Some(crate::model_tiers::ModelAliasTarget::Plan) => {
                 (Some(ModelTier::Balance), Some(&self.balance))
@@ -3057,6 +3064,33 @@ mod tests {
     }
 
     #[test]
+    fn thinking_enabled_implies_high_only_below_configured_effort_level() {
+        let root = tempfile::tempdir().unwrap();
+        let initial = settings(root.path(), "http://127.0.0.1:1", "shared");
+        let paths = paths(root.path());
+        write_document(&paths.user_settings_file(), &json!({"effortLevel": "max"})).unwrap();
+        // A configured `effortLevel` outranks the level `--thinking enabled`
+        // implies; seeding the implied `high` into `options.effort` used to
+        // replace the settings level on every such session.
+        let runtime = ModelRuntime::with_paths(
+            &effort_options(&["--thinking", "enabled"]),
+            &initial,
+            paths.clone(),
+        )
+        .unwrap();
+        assert_eq!(runtime.app_effort_level().as_deref(), Some("max"));
+        // Without a configured level the implied high still applies.
+        write_document(&paths.user_settings_file(), &json!({})).unwrap();
+        let runtime = ModelRuntime::with_paths(
+            &effort_options(&["--thinking", "enabled"]),
+            &initial,
+            paths,
+        )
+        .unwrap();
+        assert_eq!(runtime.app_effort_level().as_deref(), Some("high"));
+    }
+
+    #[test]
     fn effort_levels_persist_including_max() {
         let root = tempfile::tempdir().unwrap();
         let mut options = effort_options(&[]);
@@ -3946,6 +3980,7 @@ mod tests {
             &ModelEnvironment::default(),
         );
         assert_eq!(defaults.resolve("sonnet[1m]"), "claude-sonnet-4-6[1m]");
+        assert_eq!(defaults.resolve("best[1m]"), "claude-opus-4-6[1m]");
         assert_eq!(
             defaults.resolve("PrivateCaseSensitive"),
             "PrivateCaseSensitive"

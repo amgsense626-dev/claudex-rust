@@ -1889,6 +1889,25 @@ fn receive_capture(
     }
 }
 
+/// Collect whatever a reader thread has already produced, waiting at most
+/// `grace`.
+///
+/// Used on the timeout and cancellation paths: the child is dead, but the bytes
+/// it wrote before dying are exactly what explains WHY it hung or failed. They
+/// used to be dropped (the loop `bail!`ed straight out of
+/// `run_bounded_inner`), so a command that printed forty lines of compiler
+/// errors and then hung surfaced as the single sentence "tool process timed
+/// out" and the model had nothing to act on.
+fn drain_partial_capture(
+    receiver: Receiver<Result<(Vec<u8>, bool)>>,
+    grace: Duration,
+) -> Option<(Vec<u8>, bool)> {
+    match receiver.recv_timeout(grace) {
+        Ok(Ok(output)) => Some(output),
+        _ => None,
+    }
+}
+
 fn terminate_child(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
@@ -2041,7 +2060,9 @@ fn run_bounded_inner(
                 }))
             })
     });
-    let mut child = command.spawn().context("could not start tool process")?;
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("could not start tool process: {command:?}"))?;
     // Both reader threads feed one live counter so a tick sees the output the
     // child has actually produced so far, not just its liveness
     // (`TaskOutput.ts:177`, `:238-251`).
@@ -2072,10 +2093,31 @@ fn run_bounded_inner(
                 "tool process timed out"
             };
             terminate_child(&mut child);
-            // Descendant processes can retain pipe handles. The bounded reader
-            // threads are intentionally detached after termination, but the
-            // direct child is always killed and waited before returning.
-            bail!("{reason}");
+            // Bounded reader threads can outlive the child: descendants may
+            // still hold the pipe handles. Take what each already produced
+            // within a short grace window and report it with the failure, so
+            // the model sees the compiler errors / partial output that explain
+            // the timeout instead of one bare sentence.
+            let grace = Duration::from_millis(150);
+            let partial_out = drain_partial_capture(out, grace);
+            let partial_err = drain_partial_capture(err, grace);
+            let mut detail = String::new();
+            for (bytes, _truncated) in [partial_out, partial_err].into_iter().flatten() {
+                let text = decode_shell_output(&bytes);
+                let trimmed = text.trim_end();
+                if !trimmed.is_empty() {
+                    detail.push_str(trimmed);
+                    detail.push('\n');
+                }
+            }
+            if detail.trim().is_empty() {
+                bail!("{reason}");
+            }
+            bail!(
+                "{reason} (after {}s). Output captured before termination:\n{}",
+                started.elapsed().as_secs_f64().floor(),
+                detail.trim_end()
+            );
         }
         if let Some(status) = child.try_wait()? {
             break status;
@@ -2175,13 +2217,31 @@ fn build_child_with_environment(
         // leading `\n;` is legacy's, not a typo.
         let status =
             "$_ec = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } elseif ($?) { 0 } else { 1 }";
+        // Force UTF-8 for everything this child writes.
+        //
+        // `powershell.exe` writes redirected stdout/stderr in the console's
+        // active code page (CP936 on a Chinese Windows, CP437/CP850 elsewhere),
+        // so `git`, `ipconfig` and every native tool that prints a non-ASCII
+        // path or error hands us bytes that are not UTF-8. The capture side can
+        // only decode UTF-16 (BOM or NUL distribution) and otherwise falls back
+        // to lossy UTF-8, which turns every such character into U+FFFD — the
+        // model then reads a file path it cannot open or an error it cannot
+        // act on. Setting both encodings inside the child makes its output
+        // UTF-8 by construction, so the decoder's lossy fallback is correct.
+        //
+        // `[Console]::OutputEncoding` governs the redirected streams;
+        // `$OutputEncoding` governs what PowerShell hands to a native child's
+        // stdin. Guarded with try/catch because a constrained-language or
+        // hosted PowerShell can refuse to set the console encoding, and a
+        // read-only console must not fail an otherwise valid command.
+        let encoding = "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}; try { $OutputEncoding = [Text.Encoding]::UTF8 } catch {}";
         let trailer = if let Some(path) = cwd_tracking_path {
             let output = path.to_string_lossy().replace('\'', "''");
             format!(
-                "\n; {status}\n; (Get-Location).Path | Out-File -FilePath '{output}' -Encoding utf8 -NoNewline\n; exit $_ec"
+                "\n; {encoding}\n; {status}\n; (Get-Location).Path | Out-File -FilePath '{output}' -Encoding utf8 -NoNewline\n; exit $_ec"
             )
         } else {
-            format!("\n; {status}\n; exit $_ec")
+            format!("\n; {encoding}\n; {status}\n; exit $_ec")
         };
         let prepared = format!("{command}{trailer}");
         return build_child(name, &prepared, sandboxed, wrapper);
@@ -3563,7 +3623,12 @@ fn powershell_tool_result(
     // `ShellCommand`'s null exit code becomes 1 (`ShellCommand.ts:195-203`);
     // this runner has no `interrupted` flag because cancellation is an error.
     let code = exit_code.unwrap_or(1);
-    let merged = format!("{stdout}{stderr}");
+    // A single merged descriptor never invents a separator between the streams.
+    // The old `format!("{stdout}{stderr}")` fused the last stdout line with the
+    // first stderr line whenever stdout had no trailing newline (`Build` +
+    // `failed` -> `Buildfailed`), which then reached the model as a token the
+    // shell never wrote. `merge_streams` is the rule the Bash arm already uses.
+    let merged = merge_streams(stdout, stderr);
     let output = strip_empty_lines(&format!("{}\n", merged.trim_end()));
     let (is_error, message) = interpret_powershell_result(command, i64::from(code));
     if is_error {

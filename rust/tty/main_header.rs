@@ -159,6 +159,14 @@ pub(super) fn project_line(
                 let branch = badge.split(" ±").next().unwrap_or(badge);
                 if Span::raw(branch).width() <= available {
                     format!("{SEP}{branch}")
+                } else if available > SEP_W {
+                    // Tighter still: clip the branch to what fits instead of
+                    // dropping the badge whole, so a narrow row still says
+                    // which branch, and the count is always the first to go.
+                    format!(
+                        "{SEP}{}",
+                        super::truncate_to_width(branch, available - SEP_W)
+                    )
                 } else {
                     String::new()
                 }
@@ -255,12 +263,18 @@ mod tests {
         let badge = "feature/branch-xyz ±3";
         let full = rows_with("1", "m", "alpha/beta", None, Some(badge), 60)[2].clone();
         assert!(full.contains("feature/branch-xyz ±3"), "{full}");
+        // The row shows only the cwd's LAST component (`alpha/beta` -> `beta`,
+        // `project_line`), so the path takes 7 columns here and the branch
+        // (17) still fits at 24. Truncate at the path+separator boundary
+        // instead (`project_line`'s `truncate_path`), so the squeezed row
+        // keeps what fits rather than dropping the badge whole.
         let squeezed = rows_with("1", "m", "alpha/beta", None, Some(badge), 24)[2].clone();
         assert!(
             squeezed.contains("feature/branch-xyz") && !squeezed.contains("±3"),
             "{squeezed}"
         );
-        // Truly narrow: nothing fits, the row keeps only the path.
+        // Truly narrow: the 7-column path plus the separator leaves 2 columns,
+        // not enough for even one branch glyph, so the row keeps only the path.
         let tiny = rows_with("1", "m", "alpha/beta", None, Some(badge), 12)[2].clone();
         assert!(!tiny.contains("feature"), "{tiny}");
     }

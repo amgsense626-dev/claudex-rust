@@ -15,6 +15,11 @@ coverage/
 
 .doge/
 .claudex/
+# Runtime homes (transcripts, history, config backups — credential-shaped).
+# These are per-machine state, never source; they were tracked historically
+# and are untracked with `git rm -r --cached`.
+/.claude-home/
+/.claudex-home/
 # Runtime agent worktrees created by the worktree isolation tests and the
 # `EnterWorktree` tool; never source.
 .claude/worktrees/

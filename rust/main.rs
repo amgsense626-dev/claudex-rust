@@ -75,6 +75,7 @@ mod context_analysis;
 mod context_breakdown;
 mod custom_api_storage;
 mod deep_link;
+mod deployment_limits;
 mod diagnostics;
 mod direct_connect;
 mod embedded_search;
@@ -2476,6 +2477,13 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         None => ApiClient::new(settings.clone())?,
     }
     .with_fast_mode(Some(persisted_fast_mode));
+    // Learn the deployment's published window before anything reads it. The
+    // footer, the context panel and the auto-compact threshold all resolve the
+    // window from the catalogue when they are built, so a gateway model that
+    // published 1M would otherwise spend the whole session believing it has
+    // 200k. Cheap: one cached file, or one 2-second `/models` probe on a custom
+    // endpoint only.
+    client.warm_deployment_limits(&client.model());
     // Refresh PERSISTS `oauth.json`, so it targets the writable home, not the
     // `--settings` document root (`settings.config_dir`). See
     // `config::Settings::state_dir`.
@@ -2770,17 +2778,12 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     if options.effort.is_none() {
         options.effort = agent_selection.effort.clone();
     }
-    // `--thinking enabled` is the deprecated explicit opt-in and has always
-    // meant high effort in this port. Seed it here — after the agent's own
-    // preference but before `ModelRuntime` reads `options.effort` — so the
-    // single `request_effort()` resolution carries it to the wire instead of
-    // the later registry refresh overwriting the startup value. An explicit
-    // `--effort` (including `none`/`auto`) or `CLAUDE_CODE_EFFORT_LEVEL` still
-    // outranks this default.
-    if options.effort.is_none() {
-        let implied = thinking_implied_effort(&options).map(str::to_owned);
-        options.effort = implied;
-    }
+    // `--thinking enabled` implies high effort, but it is NOT seeded into
+    // `options.effort` here: `ModelRuntime::with_catalog` resolves the
+    // implied level below a configured `effortLevel`, and an explicit
+    // `--effort` (including `none`/`auto`) or `CLAUDE_CODE_EFFORT_LEVEL`
+    // outranks both. Seeding it here used to take the explicit-flag branch
+    // in that resolution and silently override the settings level.
     let agent_initial_prompt = agent_selection.initial_prompt.clone();
     if agent_selection.agent_type.is_some() {
         session_state.save()?;
@@ -7770,7 +7773,13 @@ fn handle_action(
 }
 
 const MAX_COMPACT_INSTRUCTIONS: usize = 4 * 1024;
-const MAX_COMPACT_TRANSCRIPT_CHARS: usize = 120_000;
+/// Input budget for the compaction transcript, in estimated tokens.
+///
+/// A character cap is the wrong unit: 120k chars of Chinese source is roughly
+/// 120k tokens, while 120k chars of English prose is ~30k, so the same constant
+/// meant two very different fractions of the summarizer's window. Tokens are
+/// what the provider bills and what the model can hold.
+const MAX_COMPACT_TRANSCRIPT_TOKENS: usize = 60_000;
 
 /// Input-side token count of one provider turn. Each provider names the field
 /// differently, so all three spellings are accepted and `None` is honest about
@@ -7782,6 +7791,32 @@ fn input_tokens_from_usage(usage: Option<&serde_json::Value>) -> Option<u64> {
         .or_else(|| usage.get("prompt_tokens"))
         .or_else(|| usage.get("promptTokenCount"))
         .and_then(serde_json::Value::as_u64)
+}
+
+/// Tokens the model is actually holding in context right now.
+///
+/// This is the figure the auto-compact threshold and the context panel must
+/// compare against, and it is NOT the input half alone: Anthropic reports the
+/// prompt as three separate fields (`input_tokens`, `cache_creation_input_tokens`,
+/// `cache_read_input_tokens`) and on a long cached session the cache reads are
+/// the overwhelming majority of the context. A threshold fed by `input_tokens`
+/// therefore fires hundreds of thousands of tokens late — the turn is already
+/// over the limit before compaction is considered. OpenAI-compatible wires fold
+/// the cached part into `prompt_tokens` and report it again as
+/// `cached_tokens`/`prompt_tokens_details.cached_tokens`, which
+/// [`attachments::token_count_from_usage`] already knows how to read.
+///
+/// When the provider reported no usage at all (a resumed session before its
+/// first turn, or a wire that omits it), fall back to the local estimator rather
+/// than reporting zero, which would suppress compaction entirely.
+fn context_tokens_in_use(registry: &ToolRegistry, conversation: &[RichMessage]) -> i64 {
+    registry
+        .last_usage
+        .as_ref()
+        .map(crate::attachments::token_count_from_usage)
+        .filter(|tokens| *tokens > 0)
+        .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX))
+        .unwrap_or_else(|| compact::estimate_rich_messages_tokens(conversation))
 }
 
 /// Transcript path for a session, used for the `read the full transcript at:`
@@ -7849,9 +7884,26 @@ fn compact_transcript(session: &Session, prefix_count: usize) -> String {
 /// Serialize a message slice for a compaction prompt. `end` is clamped to
 /// the message count; callers pass `index..len` for `/rewind`'s
 /// "Summarize from here" arm.
+///
+/// The RICH track is preferred whenever it aligns with the text track. The text
+/// track is one string per visible turn, so a summary built from it never sees
+/// a single `tool_use` argument, `tool_result` body, read file, or applied edit —
+/// the model is asked to "preserve file paths and decisions" about a
+/// conversation in which every file path lived inside a tool result it was not
+/// shown. Falling back to the text projection is still correct for a legacy
+/// session that never had a rich track, and for a mid-turn interruption whose
+/// two tracks disagree (the alignment check refuses those).
 fn compact_transcript_range(session: &Session, start: usize, end: usize) -> String {
     let start = start.min(session.messages.len());
     let end = end.min(session.messages.len()).max(start);
+    if let Some(rich) = session::rich_slice_for_messages(
+        &session.messages,
+        &session.rich_history,
+        start,
+        end,
+    ) {
+        return rich_conversation_transcript(rich);
+    }
     let mut transcript = String::new();
     for message in &session.messages[start..end] {
         transcript.push_str(match message.role.as_str() {
@@ -7863,15 +7915,32 @@ fn compact_transcript_range(session: &Session, start: usize, end: usize) -> Stri
         transcript.push_str(message.content.trim());
         transcript.push_str("\n\n");
     }
-    if transcript.chars().count() > MAX_COMPACT_TRANSCRIPT_CHARS {
-        let truncated: String = transcript
-            .chars()
-            .skip(transcript.chars().count() - MAX_COMPACT_TRANSCRIPT_CHARS)
-            .collect();
-        format!("[earlier transcript truncated]\n\n{truncated}")
-    } else {
-        transcript
+    cap_compact_transcript(transcript)
+}
+
+/// Hold a compaction transcript to [`MAX_COMPACT_TRANSCRIPT_TOKENS`], keeping the
+/// START and the END of the conversation.
+///
+/// Keeping only the tail (what this used to do) threw away the goals, the
+/// constraints and the first file paths — precisely the facts a handoff summary
+/// is supposed to preserve — while keeping the most recent tool chatter. The
+/// head/tail split keeps the opening instructions and the current work item and
+/// drops the middle, which is where repeated file dumps live.
+fn cap_compact_transcript(transcript: String) -> String {
+    if crate::compact::rough_token_count(&transcript) <= MAX_COMPACT_TRANSCRIPT_TOKENS as i64 {
+        return transcript;
     }
+    let chars: Vec<char> = transcript.chars().collect();
+    // Roughly 4 chars per token for prose and code; use the same rule the
+    // estimator uses so the two agree about when the cap is hit.
+    let keep_chars = (MAX_COMPACT_TRANSCRIPT_TOKENS * 4).min(chars.len());
+    let head_chars = keep_chars / 4;
+    let tail_chars = keep_chars - head_chars;
+    let head: String = chars[..head_chars].iter().collect();
+    let tail: String = chars[chars.len() - tail_chars..].iter().collect();
+    format!(
+        "{head}\n\n[middle of the conversation truncated to fit the summarizer's input budget]\n\n{tail}"
+    )
 }
 
 fn request_compact_summary(
@@ -18395,7 +18464,9 @@ fn check_max_budget_usd(registry: &ToolRegistry) -> Result<()> {
 
 #[cfg(test)]
 mod session_thinking_tests {
-    use super::{resolve_session_thinking, resolve_session_thinking_mode};
+    use super::{
+        resolve_session_thinking, resolve_session_thinking_mode, thinking_from_sources,
+    };
 
     /// Legacy's resolution order (`main.tsx:2462-2494`): explicit CLI mode wins;
     /// otherwise a positive `MAX_THINKING_TOKENS` selects a budget, an explicit
@@ -18457,6 +18528,35 @@ mod session_thinking_tests {
         assert_eq!(
             resolve_session_thinking(None, Some(-1.0), None),
             Some(("adaptive".into(), None))
+        );
+    }
+
+    /// The merges upstream of `resolve_session_thinking`: an explicit CLI
+    /// budget outranks `MAX_THINKING_TOKENS` (the fallback-only contract the
+    /// provider layer pins), and the env ≤0/garbage disable shortcut only
+    /// fires when no CLI budget was given.
+    #[test]
+    fn cli_thinking_budget_outranks_env_budget() {
+        assert_eq!(
+            thinking_from_sources(None, Some("1024"), Some(32_000.0), None),
+            ("enabled".into(), Some(32_000))
+        );
+        assert_eq!(
+            thinking_from_sources(None, Some("0"), Some(8192.0), None),
+            ("enabled".into(), Some(8192))
+        );
+        // Env fallback is unchanged when no CLI budget is present.
+        assert_eq!(
+            thinking_from_sources(None, Some("1024"), None, None),
+            ("enabled".into(), Some(1024))
+        );
+        assert_eq!(
+            thinking_from_sources(None, Some("0"), None, None),
+            ("disabled".into(), None)
+        );
+        assert_eq!(
+            thinking_from_sources(None, Some("garbage"), None, None),
+            ("disabled".into(), None)
         );
     }
 }
@@ -19868,7 +19968,15 @@ mod max_budget_usd_tests {
     }
 }
 
+/// Serialize a rich conversation for the compaction prompt.
+///
+/// Every block kind that carries information the next turn may need is
+/// represented, and long tool results are individually capped rather than
+/// dropped: one `Read` of a 2 MB log must not consume the whole summarizer
+/// budget and hide the forty file paths that came before it.
 fn rich_conversation_transcript(messages: &[RichMessage]) -> String {
+    /// Largest slice of one tool result the summarizer sees.
+    const TOOL_RESULT_CHARS: usize = 4_000;
     let mut transcript = String::new();
     for message in messages {
         transcript.push_str(match message.role.as_str() {
@@ -19891,22 +19999,41 @@ fn rich_conversation_transcript(messages: &[RichMessage]) -> String {
                     ));
                 }
                 api::ContentBlock::ToolResult(result) => {
-                    transcript.push_str(&format!("[tool_result {}]\n", result.content.trim()));
+                    let content = result.content.trim();
+                    if content.chars().count() > TOOL_RESULT_CHARS {
+                        let head: String = content.chars().take(TOOL_RESULT_CHARS).collect();
+                        transcript.push_str(&format!(
+                            "[tool_result ({chars} chars, truncated) {head}]\n",
+                            chars = content.chars().count()
+                        ));
+                    } else {
+                        transcript.push_str(&format!("[tool_result {content}]\n"));
+                    }
+                }
+                api::ContentBlock::InstructionAttachment { path, .. } => {
+                    transcript.push_str(&format!("[context file {path}]\n"));
+                }
+                api::ContentBlock::Thinking { thinking, .. }
+                | api::ContentBlock::Reasoning(thinking) => {
+                    // The reasoning is part of how the work was decided; keep a
+                    // bounded excerpt so the summary can preserve the decision
+                    // rather than only its visible result.
+                    let excerpt: String = thinking.chars().take(2_000).collect();
+                    transcript.push_str(&format!("[reasoning {excerpt}]\n"));
+                }
+                api::ContentBlock::Image(_) => transcript.push_str("[image]\n"),
+                api::ContentBlock::Document { media_type, .. } => {
+                    transcript.push_str(&format!("[document {media_type}]\n"));
+                }
+                api::ContentBlock::ToolReferences { names, .. } => {
+                    transcript.push_str(&format!("[tool_search results {}]\n", names.join(", ")));
                 }
                 _ => {}
             }
         }
         transcript.push('\n');
     }
-    if transcript.chars().count() > MAX_COMPACT_TRANSCRIPT_CHARS {
-        let truncated: String = transcript
-            .chars()
-            .skip(transcript.chars().count() - MAX_COMPACT_TRANSCRIPT_CHARS)
-            .collect();
-        format!("[earlier transcript truncated]\n\n{truncated}")
-    } else {
-        transcript
-    }
+    cap_compact_transcript(transcript)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20116,15 +20243,24 @@ fn thinking_from_sources(
     cli_budget: Option<f64>,
     enabled: Option<bool>,
 ) -> (String, Option<u64>) {
-    let tokens = match env_budget.filter(|raw| !raw.is_empty()) {
-        Some(raw) => {
-            let parsed = crate::compact::js_parse_int_radix10(raw);
-            if explicit.is_none() && parsed.is_none_or(|value| value <= 0) {
-                return ("disabled".into(), None);
+    // An explicit CLI budget outranks the env budget — the same fallback-only
+    // contract the provider layer already applies to `MAX_THINKING_TOKENS`
+    // (`explicit_budget_outranks_zero_max_thinking_env_on_every_provider`).
+    // The env's ≤0/garbage "disable thinking" shortcut only fires when no
+    // CLI budget was given; previously `MAX_THINKING_TOKENS=0
+    // --max-thinking-tokens 8192` silently disabled thinking outright.
+    let tokens = match cli_budget {
+        Some(value) => Some(value),
+        None => match env_budget.filter(|raw| !raw.is_empty()) {
+            Some(raw) => {
+                let parsed = crate::compact::js_parse_int_radix10(raw);
+                if explicit.is_none() && parsed.is_none_or(|value| value <= 0) {
+                    return ("disabled".into(), None);
+                }
+                parsed.map(|value| value as f64)
             }
-            parsed.map(|value| value as f64)
-        }
-        None => cli_budget,
+            None => None,
+        },
     };
     resolve_session_thinking(explicit, tokens, enabled).unwrap_or_else(|| ("adaptive".into(), None))
 }
@@ -21723,11 +21859,7 @@ fn ask_rich(
                 &compact::TIME_BASED_MC_CONFIG_DEFAULTS,
             );
             let auto_compact_enabled = compact::is_auto_compact_enabled_for_process();
-            let estimated_tokens = registry
-                .last_input_tokens
-                .map(|tokens| tokens as i64)
-                .unwrap_or_else(|| compact::estimate_rich_messages_tokens(&conversation));
-            // `autoCompactIfNeeded`'s decision (`autoCompact.ts:241-285`): the
+            let estimated_tokens = context_tokens_in_use(registry, &conversation);            // `autoCompactIfNeeded`'s decision (`autoCompact.ts:241-285`): the
             // recursion guards, the reactive-only / context-collapse
             // suppressions, the threshold compare and the circuit breaker all
             // live in `compact`. This build is the external one, so every
@@ -22059,11 +22191,10 @@ fn ask_rich(
                             let pre_tokens = ptl
                                 .counts
                                 .actual_tokens
-                                .or(registry.last_input_tokens)
-                                .unwrap_or_else(|| {
-                                    compact::estimate_rich_messages_tokens(&conversation).max(0)
-                                        as u64
-                                });
+                                .map_or_else(
+                                    || context_tokens_in_use(registry, &conversation).max(0) as u64,
+                                    |tokens| tokens,
+                                );
                             if try_auto_compact_in_turn(
                                 client,
                                 messages,

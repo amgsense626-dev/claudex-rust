@@ -3889,10 +3889,13 @@ mod composer_frame_tests {
                     assert_eq!(header.len(), 4);
                 }
                 7 => {
-                    assert_eq!(header.len(), 3, "rows={rows:?} header={header:?}");
-                    assert_eq!(header[1], "Sonnet 4.6 · Team API");
-                    assert_eq!(header[2], state.project);
-                    assert!(!header.iter().any(|row| row.contains("Start ·")));
+                    // Seven rows leave the welcome header no budget: the
+                    // composer, its status and the request metrics take them
+                    // all (`prompt_layout`'s section priority), so the header
+                    // is empty and the identity moves into the footer rows.
+                    assert!(header.is_empty(), "rows={rows:?} header={header:?}");
+                    assert!(rows.iter().any(|row| row.contains("Model Sonnet 4.6")));
+                    assert!(!rows.iter().any(|row| row.contains("Start ·")));
                 }
                 5 => assert_eq!(header, ["Sonnet 4.6 · Team API", state.project.as_str()]),
                 4 => assert_eq!(header, ["Sonnet 4.6 · 小站"]),
