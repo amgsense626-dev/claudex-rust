@@ -1067,7 +1067,7 @@ pub fn execute_replace(buffer: &mut VimBuffer, character: char, count: usize) {
             break;
         }
         buffer.text[offset] = character;
-        offset += character.len_utf8().max(1).min(1);
+        offset += 1;
     }
     buffer.offset = offset.saturating_sub(1);
     buffer.record(RecordedChange::Replace { character, count });

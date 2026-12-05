@@ -18,7 +18,7 @@
 //! `persistCustomApiProviders`'s FILE side. The decision it encodes - public
 //! metadata with `apiKey` omitted to `.claude.json`, full values to the secure
 //! store, and the approved/rejected fingerprint fold - IS ported as
-//! [`persist_custom_api_providers`], a pure function returning both documents.
+//! [`persist_custom_api_providers`](crate::custom_api_storage::persist_custom_api_providers), a pure function returning both documents.
 //! What is absent is the write itself: `saveGlobalConfig` (`config.ts`) and
 //! `plainTextStorage.update` (`plainTextStorage.ts:42-66`) are file I/O, which
 //! this module stays out of. Wiring the returned pair into those two writers is

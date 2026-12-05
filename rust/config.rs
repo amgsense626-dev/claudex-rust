@@ -609,8 +609,10 @@ impl<'a> SettingsResolver<'a> {
             route.api_format
         } else {
             env::var("CLAUDEX_API_FORMAT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
                 .map(|value| parse_format(&value))
-                .unwrap_or_else(|_| {
+                .unwrap_or_else(|| {
                     Ok(doge
                         .as_ref()
                         .map_or(ApiFormat::default(), |entry| entry.api_format()))

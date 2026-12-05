@@ -6,25 +6,18 @@
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 
-# Deny security vulnerabilities
-vulnerability = "deny"
-
 # Warn on unmaintained crates
-unmaintained = "warn"
+unmaintained = "all"
 
 # Deny yanked crates
 yanked = "deny"
 
-# Warn on notices
-notice = "warn"
-
-# Ignore specific advisories (use sparingly)
-ignore = []
+# Ignore specific advisories (use sparingly).
+# chrono 0.4 is unmaintained with no fixed release; replacing it is a larger
+# migration tracked separately.
+ignore = ["RUSTSEC-2026-0543"]
 
 [licenses]
-# Deny usage of unlicensed crates
-unlicensed = "deny"
-
 # Allow list of licenses
 allow = [
     "MIT",
@@ -32,32 +25,26 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
     "ISC",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
     "Unicode-DFS-2016",
     "Zlib",
 ]
-
-# Deny list of licenses
-deny = [
-    "GPL-3.0",
-    "AGPL-3.0",
-]
-
-# Warn on copyleft licenses
-copyleft = "warn"
 
 # Allow 1 or more licenses on a per-crate basis
 exceptions = []
 
 [licenses.private]
 # Allow private/proprietary licenses for internal crates
-ignore = false
+ignore = true
 registries = []
 
 [bans]
 # Deny multiple versions of the same crate
 multiple-versions = "warn"
-multiple-versions-include-dev = false
 
 # Warn about wildcard dependencies (e.g., "*")
 wildcards = "warn"

@@ -10,7 +10,7 @@
 //! Every function is pure. Legacy reads process-global state directly
 //! (`process.env`, `getClientType()`, `getInitialSettings()`, the memoized
 //! repo-class cache); here each of those is an explicit field on
-//! [`AttributionInputs`] so the branches are testable without env mutation.
+//! [`AttributionInputs`](crate::attribution::AttributionInputs) so the branches are testable without env mutation.
 //! `src/utils/commitAttribution.ts` — which supplies `isInternalModelRepoCached`
 //! and `sanitizeModelName` — and `src/utils/attributionTrailer.ts` are NOT
 //! ported; whatever they return enters this module as an input.

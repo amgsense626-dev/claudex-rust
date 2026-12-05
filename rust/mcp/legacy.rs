@@ -30645,7 +30645,7 @@ for line in sys.stdin:
 
         // numbers: JS Number() coercion
         assert_eq!(ok("42", json!({"type":"integer"})), json!(42));
-        assert_eq!(ok("3.14", json!({"type":"number"})), json!(3.14));
+        assert_eq!(ok("3.5", json!({"type":"number"})), json!(3.5));
         assert_eq!(ok("0x10", json!({"type":"number"})), json!(16));
         assert_eq!(ok("", json!({"type":"number"})), json!(0));
         assert_eq!(ok(" 5 ", json!({"type":"number"})), json!(5));

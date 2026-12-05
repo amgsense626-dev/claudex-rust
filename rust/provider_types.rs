@@ -25,7 +25,7 @@ pub enum ApiFormat {
 
 /// Wire family the transport dispatches on. [`ApiFormat`] only exposes the three
 /// formats the CLI currently accepts, so `Gemini`, `Bedrock` and `Vertex` are
-/// reachable through [`adapter_for`] until the config layer exposes them.
+/// reachable through `adapter_for` until the config layer exposes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderKind {
     Anthropic,

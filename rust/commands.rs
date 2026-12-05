@@ -12121,10 +12121,9 @@ pub fn sandbox_doctor_section(
 /// Resolve the Rust configuration home (`CLAUDEX_CONFIG_DIR` or `~/.claudex`).
 pub fn config_home_dir() -> Result<std::path::PathBuf> {
     if let Some(value) = std::env::var_os("CLAUDEX_CONFIG_DIR") {
-        if value.is_empty() {
-            bail!("CLAUDEX_CONFIG_DIR cannot be empty");
+        if !value.is_empty() {
+            return Ok(std::path::PathBuf::from(value));
         }
-        return Ok(std::path::PathBuf::from(value));
     }
     Ok(crate::config::home_dir()
         .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?

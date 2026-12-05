@@ -22,15 +22,15 @@
 //!
 //! # Locale and timezone
 //!
-//! The legacy reset-time formatter hard-codes `en-US`, so [`format_reset_time`]
-//! reproduces that string without ICU. [`format_brief_timestamp`] is different:
+//! The legacy reset-time formatter hard-codes `en-US`, so [`format_reset_time`](crate::format::format_reset_time)
+//! reproduces that string without ICU. [`format_brief_timestamp`](crate::format::format_brief_timestamp) is different:
 //! legacy derives a BCP 47 tag from `LC_ALL`/`LC_TIME`/`LANG` and formats with
 //! ICU. This build has no ICU date formatter, so a measured profile table
 //! covers the locales probed from the legacy module (en-US, en-GB, de-DE,
 //! fr-FR, es-ES, ja-JP, zh-CN, ru-RU); another tag, and the unset/`C`/`POSIX`
 //! case, keep the en-US shape rather than inventing a pattern. Timezone
-//! selection remains the process-local zone for [`format_brief_timestamp`]
-//! ([`format_brief_timestamp_at`] takes an explicit zone); `TZ` is not parsed
+//! selection remains the process-local zone for [`format_brief_timestamp`](crate::format::format_brief_timestamp)
+//! ([`format_brief_timestamp_at`](crate::format::format_brief_timestamp_at) takes an explicit zone); `TZ` is not parsed
 //! because the crate carries no tzdata.
 //!
 //! Every written expectation in the test module below was produced by a bun run

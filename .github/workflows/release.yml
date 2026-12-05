@@ -88,6 +88,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          choco install ripgrep --no-progress -y
+          "CLAUDEX_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Clear host-injected Claude environment
         shell: pwsh
@@ -124,8 +126,10 @@ jobs:
             'MAX_THINKING_TOKENS'
           )
           foreach ($name in $names) {
-            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
-            "$name=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            if (Test-Path "Env:$name") {
+              Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+              "$name=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
           }
 
       - name: Build debug

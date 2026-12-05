@@ -2936,10 +2936,9 @@ pub(crate) fn config_dir() -> Result<PathBuf> {
     }
     if let Some(value) = env::var_os("CLAUDEX_CONFIG_DIR") {
         let path = PathBuf::from(value);
-        if path.as_os_str().is_empty() {
-            bail!("CLAUDEX_CONFIG_DIR cannot be empty");
+        if !path.as_os_str().is_empty() {
+            return Ok(path);
         }
-        return Ok(path);
     }
     crate::config::home_dir()
         .map(|path| path.join(".claudex"))

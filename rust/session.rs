@@ -9823,7 +9823,7 @@ mod tests {
             session
                 .permission_modes
                 .iter()
-                .all(|checkpoint| checkpoint.message_count <= 0),
+                .all(|checkpoint| checkpoint.message_count == 0),
             "prefix compaction invalidates every old permission boundary"
         );
         assert!(

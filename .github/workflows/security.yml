@@ -47,7 +47,10 @@ jobs:
         run: cargo install cargo-audit --locked
 
       - name: Run cargo-audit
-        run: cargo audit --deny warnings
+        # chrono 0.4 is unmaintained (RUSTSEC-2026-0543) with no fixed release.
+        # Keep the advisory visible but do not let it block dependency updates
+        # until the chrono migration lands.
+        run: cargo audit --deny warnings --ignore RUSTSEC-2026-0543
         continue-on-error: false
 
       - name: Comment on PR with audit results

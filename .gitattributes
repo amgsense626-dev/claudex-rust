@@ -2,6 +2,9 @@
 # trailing newline, so it must never be checked out with CRLF line endings.
 tests/golden/keybindings_template_oracle.json text eol=lf
 
+# Memory prompt fixtures are compared byte-for-byte with generated LF text.
+rust/prompts/*.txt text eol=lf
+
 # `bin/claudex.cjs` is shipped as an executable and its first line is a shebang.
 # With `core.autocrlf=true` a checkout rewrote it to CRLF, so `npm pack` published
 # `#!/usr/bin/env node\r` and every package consumer inherited that. Pin the
