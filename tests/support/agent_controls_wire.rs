@@ -239,7 +239,12 @@ fn a_custom_agent_shadowing_a_builtin_keeps_its_identity_on_chat() {
     let agents =
         json!({"general-purpose": {"description": "Team reviewer", "prompt": prompt}}).to_string();
     let requests = chat_exchange(&["--agents", &agents], &[], args("general-purpose"));
-    assert_eq!(requests[1]["messages"][0]["content"], prompt);
+    let system = requests[1]["messages"][0]["content"]
+        .as_str()
+        .expect("agent system prompt is text");
+    assert!(system.starts_with(prompt), "{system}");
+    assert!(system.contains("Agent threads always have their cwd reset"));
+    assert!(system.contains("Working directory:"));
 }
 
 #[test]
