@@ -186,15 +186,20 @@ fn truncate_start_to_width(text: &str, max_width: usize) -> String {
     if max_width <= 1 {
         return "\u{2026}".to_owned();
     }
-    let mut kept = Vec::new();
+    // Per grapheme cluster: scalars would split a ZWJ/VS emoji in the kept
+    // tail, leaving a dangling joiner and a run measured wider than the
+    // budget (the row then clips at the pane edge instead of ending on `…`).
+    let span = Span::raw(text);
+    let glyphs: Vec<_> = span.styled_graphemes(Style::default()).collect();
+    let mut kept: Vec<&str> = Vec::new();
     let mut width = 0;
-    for character in text.chars().rev() {
-        let character_width = Span::raw(character.to_string()).width();
-        if width + character_width > max_width - 1 {
+    for glyph in glyphs.iter().rev() {
+        let glyph_width = Span::raw(glyph.symbol).width();
+        if width + glyph_width > max_width - 1 {
             break;
         }
-        kept.push(character);
-        width += character_width;
+        kept.push(glyph.symbol);
+        width += glyph_width;
     }
     let tail: String = kept.into_iter().rev().collect();
     format!("\u{2026}{tail}")
@@ -675,6 +680,20 @@ mod tests {
         let row = lines.iter().find(|line| line.contains('❯')).unwrap();
         assert!(without_sgr(row).starts_with("  ❯ …"), "{row:?}");
         assert!(!row.contains("start/"), "{row:?}");
+    }
+
+    #[test]
+    fn truncate_start_keeps_a_zwj_cluster_whole_and_within_budget() {
+        // `a👩‍💻b` is four painted columns; keeping the tail for a three-column
+        // budget must start on the `b`, never on a joiner or half a family.
+        let text = "a\u{1f469}\u{200d}\u{1f4bb}b";
+        let shown = truncate_start_to_width(text, 3);
+        assert_eq!(shown, "\u{2026}b");
+        assert!(
+            ratatui::text::Span::raw(shown.as_str()).width() <= 3,
+            "{shown:?}"
+        );
+        assert!(!shown.contains('\u{200d}'), "{shown:?}");
     }
 
     #[test]

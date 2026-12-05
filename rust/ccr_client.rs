@@ -846,7 +846,10 @@ pub fn retry_delay(
 ) -> u64 {
     let jitter = (random.max(0.0) * jitter_ms as f64) as u64;
     if let Some(retry_after) = retry_after_ms {
-        return retry_after.clamp(base_delay_ms, max_delay_ms) + jitter;
+        // `u64::clamp` asserts `min <= max`; an inverted pair is caller-owned
+        // configuration and must not panic the retry path. `max` then `min`
+        // matches JavaScript's `Math.min(Math.max(value, base), max)`.
+        return retry_after.max(base_delay_ms).min(max_delay_ms) + jitter;
     }
     let exponent = failures.saturating_sub(1).min(30);
     let exponential = (base_delay_ms as f64 * 2f64.powi(exponent as i32)).min(max_delay_ms as f64);
@@ -3752,6 +3755,13 @@ mod tests {
         assert_eq!(retry_delay(500, 30_000, 500, 1, Some(100), 0.0), 500);
         assert_eq!(retry_delay(500, 30_000, 500, 1, Some(999_999), 0.0), 30_000);
         assert_eq!(retry_delay(500, 30_000, 500, 1, None, 0.5), 750);
+    }
+
+    #[test]
+    fn retry_delay_survives_inverted_bounds() {
+        // Both bounds are caller-supplied here; `clamp` would assert.
+        assert_eq!(retry_delay(9_000, 8_000, 0, 1, Some(8_500), 0.0), 8_000);
+        assert_eq!(retry_delay(9_000, 8_000, 0, 1, None, 0.0), 8_000);
     }
 
     #[test]

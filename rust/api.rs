@@ -2441,7 +2441,13 @@ impl ContextOverflow {
     /// one visible output token.
     pub fn max_tokens_override_for(&self, thinking_budget: Option<u64>) -> Option<u32> {
         let safety_buffer = 1000;
-        let available_context = (self.context_limit - self.input_tokens - safety_buffer).max(0);
+        // Provider-controlled numbers: a hostile/overflowing `input length` sentence
+        // must not panic (debug) or wrap (release) on the live retry path.
+        let available_context = self
+            .context_limit
+            .saturating_sub(self.input_tokens)
+            .saturating_sub(safety_buffer)
+            .max(0);
         if available_context < FLOOR_OUTPUT_TOKENS {
             return None;
         }
@@ -3863,6 +3869,23 @@ impl std::fmt::Display for StreamOverload {
 
 impl std::error::Error for StreamOverload {}
 
+/// A retryable stream failure that is not an overload (an upstream reset, a
+/// server `api_error`, a rate limit). The adapters hand this back only while no
+/// assistant TEXT has reached the caller, so replaying the request cannot
+/// duplicate a visible answer.
+#[derive(Debug)]
+struct StreamRetryable {
+    reason: String,
+}
+
+impl std::fmt::Display for StreamRetryable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for StreamRetryable {}
+
 #[derive(Debug)]
 struct StreamReasoningLimit {
     limit: u32,
@@ -3881,7 +3904,10 @@ impl std::error::Error for StreamReasoningLimit {}
 // The request retry loop has already decided whether this failure can be
 // recovered. Starting a fresh non-streaming request would reset that decision.
 fn skip_stream_fallback(error: &anyhow::Error) -> bool {
-    if error.is::<StreamOverload>() || error.is::<StreamReasoningLimit>() {
+    if error.is::<StreamOverload>()
+        || error.is::<StreamReasoningLimit>()
+        || error.is::<StreamRetryable>()
+    {
         return true;
     }
     if find_typed::<ProviderError>(error).is_some_and(|error| error.kind().is_overload()) {
@@ -6268,6 +6294,10 @@ impl ApiClient {
         let mut overloads = self
             .initial_overloads
             .swap(0, std::sync::atomic::Ordering::Relaxed);
+        // One replay for a retryable stream reset: an upstream that drops a
+        // long generation can often serve the retry, and a reset loop should
+        // surface the provider error instead of hammering it.
+        let mut stream_resets = 0usize;
         // Legacy `retryContext.maxTokensOverride` (`withRetry.ts:124`, set at
         // `:416`): the lowered ceiling a `max_tokens` context-overflow 400 asks
         // the next attempt to use. Cleared only by a success.
@@ -6616,6 +6646,21 @@ impl ApiClient {
                         cancellable_wait(delay, cancel)?;
                         continue;
                     }
+                    if error.is::<StreamRetryable>() {
+                        cancel.check()?;
+                        if stream_resets >= 1 || attempt >= self.retry.max_retries {
+                            return Err(error);
+                        }
+                        stream_resets += 1;
+                        let delay = stream_headers
+                            .as_ref()
+                            .and_then(|headers| {
+                                self.plan_status_retry(StatusCode::BAD_GATEWAY, headers, attempt)
+                            })
+                            .unwrap_or(Duration::from_millis(500));
+                        cancellable_wait(delay, cancel)?;
+                        continue;
+                    }
                     let Some(overload) = error.downcast_ref::<StreamOverload>() else {
                         return Err(error);
                     };
@@ -6810,6 +6855,15 @@ impl ApiClient {
                     before_output: !emitted,
                     previously_retryable: legacy_stream_retry && is_retryable_stream_error(&error),
                     kind: stream_error_kind(&error),
+                }
+                .into()
+            } else if legacy_stream_retry && !emitted && is_retryable_stream_error(&error) {
+                // An upstream reset / server api_error before any visible text
+                // is safe to replay. The connection is not an overload, but the
+                // same constraint applies: retrying after text would duplicate
+                // the answer.
+                StreamRetryable {
+                    reason: error.to_string(),
                 }
                 .into()
             } else {
@@ -19351,6 +19405,17 @@ mod tests {
             overflow.max_tokens_override_for(Some(120_000)),
             Some(120_001)
         );
+    }
+
+    /// The live path (not the unwired `retry.rs` loop) must survive hostile
+    /// provider text: `i64::MAX` input with a zero limit previously underflowed.
+    #[test]
+    fn hostile_overflow_text_cannot_underflow_the_live_override() {
+        let hostile =
+            "input length and `max_tokens` exceed context limit: 9223372036854775807 + 20000 > 0";
+        let overflow =
+            parse_max_tokens_context_overflow(400, hostile).expect("hostile sentence parses");
+        assert_eq!(overflow.max_tokens_override_for(None), None);
     }
 
     /// Legacy `initialConsecutive529Errors` (`withRetry.ts:135-141`, seeded by

@@ -2311,14 +2311,29 @@ pub fn turn_messages_from_rich_history(history: &[crate::api::RichMessage]) -> V
     history.iter().map(rich_message_turn).collect()
 }
 
-/// The provider-history analogue of `isHumanTurn`: a user turn that is not a
-/// tool-result reply and not a bare persisted instruction attachment. The
-/// second exclusion mirrors `session::history_alignment`, which already refuses
-/// to treat an [`crate::api::ContentBlock::InstructionAttachment`]-only user
-/// message as a visible turn.
+/// The provider-history analogue of `isHumanTurn`
+/// (`type === 'user' && !isMeta && toolUseResult === undefined`,
+/// `src/utils/messagePredicates.ts:6-8`): a user turn that is not a meta
+/// (system-injected) turn, not a tool-result reply, and not a bare persisted
+/// instruction attachment.
+///
+/// The `isMeta` exclusion is load-bearing. A `FileRead` of a PDF appends a
+/// SEPARATE `is_meta` user turn carrying the document block
+/// (`FileReadTool.ts:999-1016`), and instruction/lazy-memory turns are meta as
+/// well. Counting any of them as a human turn makes
+/// [`PromptTurnHistory::messages`] splice the recorded attachment batches onto
+/// the wrong turns — the old session's reminder tags then land on a meta turn
+/// and the counters read the wrong cadence. [`TurnMessage::is_human_turn`]
+/// already applies the same `!is_meta` test to transcript-shaped rows; this is
+/// its provider-history twin.
+///
+/// The second exclusion mirrors `session::history_alignment`, which already
+/// refuses to treat an [`crate::api::ContentBlock::InstructionAttachment`]-only
+/// user message as a visible turn.
 fn rich_message_is_human_turn(message: &crate::api::RichMessage) -> bool {
     use crate::api::ContentBlock;
     message.role == "user"
+        && message.is_meta != Some(true)
         && !message
             .content
             .iter()
@@ -11759,6 +11774,44 @@ mod turn_history_tests {
                 "attachment:todo_reminder",
                 "assistant",
             ]
+        );
+    }
+
+    /// `isHumanTurn` requires `!isMeta` (`messagePredicates.ts:6-8`). A meta
+    /// user turn is the shape a `FileRead` of a PDF appends
+    /// (`FileReadTool.ts:999-1016`), and the tool loop can be sitting on one
+    /// when the next request's attachments are assembled. Counting it as a
+    /// human turn moved the splice past it, so the recorded batch became its
+    /// own user turn instead of merging into the prompt it belonged to.
+    #[test]
+    fn meta_user_turns_are_not_human_turn_anchors() {
+        let meta_pdf = RichMessage {
+            role: "user".into(),
+            content: vec![ContentBlock::Document {
+                media_type: "application/pdf".into(),
+                data: "AA".into(),
+            }],
+            is_meta: Some(true),
+        };
+        let history = vec![
+            user("prompt"),
+            assistant_tool("t1", "Read"),
+            tool_result("t1", false),
+            meta_pdf,
+        ];
+
+        assert!(
+            !rich_message_is_human_turn(&history[3]),
+            "a meta user turn is not a human turn"
+        );
+        assert!(rich_message_is_human_turn(&history[0]));
+
+        let mut recorded = PromptTurnHistory::new();
+        recorded.record(&[TurnMessage::attachment("plan_mode")]);
+        assert_eq!(
+            tags(&recorded.messages(&history)),
+            vec!["user", "attachment:plan_mode", "assistant", "user", "user",],
+            "the batch belongs after the prompting user turn, not after a meta turn"
         );
     }
 

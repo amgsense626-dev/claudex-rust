@@ -509,9 +509,25 @@ pub fn messages_from_rich(history: &[crate::api::RichMessage]) -> Vec<BreakdownM
                         input: call.input.clone(),
                     }),
                     crate::api::ContentBlock::ToolResult(result) => {
+                        // Mirror `ToolResult::anthropic_block`: when the result
+                        // carries a structured `content_blocks` array (a
+                        // `FileRead` image, an MCP array reply), that array IS
+                        // the wire `content`; the `content` string is only a
+                        // human-readable summary and may be empty. Feeding the
+                        // summary to the count endpoint made a block-array tool
+                        // result cost a handful of tokens instead of its real
+                        // payload, which understated the Messages category and
+                        // the panel total whenever no `last_usage` was
+                        // available. The array is passed through verbatim so
+                        // the local `jsonStringify` estimate and the API count
+                        // both see what the model sees.
+                        let content = match &result.content_blocks {
+                            Some(blocks) => Some(Value::Array(blocks.clone())),
+                            None => Some(Value::String(result.content.clone())),
+                        };
                         Some(BreakdownBlock::ToolResult {
                             tool_use_id: Some(result.id.clone()),
-                            content: Some(serde_json::Value::String(result.content.clone())),
+                            content,
                         })
                     }
                     // The remaining blocks must reach the counter in ANTHROPIC
@@ -3409,6 +3425,50 @@ mod tests {
         assert_eq!(
             loaded_tool_names_from_rich(&history),
             vec!["Bash".to_owned()]
+        );
+    }
+
+    /// A `tool_result` whose real payload lives in `content_blocks` must reach
+    /// the analyzer as the ARRAY `content` the provider sends, not as the short
+    /// `content` summary. Regression: the mapping always used the summary, so a
+    /// block-array result (a `FileRead` image, an MCP array reply) counted as a
+    /// dozen tokens in the API-backed Messages category.
+    #[test]
+    fn rich_history_preserves_tool_result_content_blocks() {
+        use crate::api::{ContentBlock, RichMessage};
+        use crate::tools::ToolResult;
+
+        let blocks = vec![serde_json::json!({"type": "text", "text": "x".repeat(4_000)})];
+        let array_result = ToolResult::blocks("call-array", "[file body follows]", blocks.clone());
+        let text_result = ToolResult::success("call-text", "plain body");
+        let history = vec![RichMessage::tool_results([array_result, text_result])];
+
+        let messages = messages_from_rich(&history);
+        assert_eq!(messages.len(), 1);
+        match &messages[0].blocks[0] {
+            BreakdownBlock::ToolResult { content, .. } => {
+                assert_eq!(
+                    content,
+                    &Some(Value::Array(blocks)),
+                    "the wire array, not the summary string"
+                );
+            }
+            other => panic!("expected a tool_result block, got {other:?}"),
+        }
+        match &messages[0].blocks[1] {
+            BreakdownBlock::ToolResult { content, .. } => {
+                assert_eq!(content, &Some(Value::String("plain body".to_owned())));
+            }
+            other => panic!("expected a string-content tool_result, got {other:?}"),
+        }
+
+        // The local estimate now sees the 4k-character body instead of the
+        // summary, so the regression cannot silently return.
+        let explanation = approximate_message_breakdown(&messages);
+        assert!(
+            explanation.tool_result_tokens >= rough_tokens(&"x".repeat(4_000)),
+            "the block body must be counted: {:?}",
+            explanation.tool_result_tokens
         );
     }
 

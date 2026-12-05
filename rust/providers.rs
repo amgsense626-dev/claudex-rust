@@ -570,7 +570,16 @@ fn chat_messages(message: &RichMessage) -> Result<Vec<Value>> {
         let value = if message.role == "user" {
             json!(content)
         } else if simple {
-            content[0]["text"].clone()
+            // Legacy's assistant shape is `text || null`
+            // (`openaiCompat.ts:218-239`): a lone empty text block is sent as
+            // `null`, which is what `finish`'s synthesized empty turn produces
+            // on the next request. Returning `""` diverged on the wire.
+            let text = content[0]["text"].clone();
+            if message.role == "assistant" && text.as_str().is_some_and(str::is_empty) {
+                Value::Null
+            } else {
+                text
+            }
         } else if content.is_empty() {
             Value::Null
         } else {
@@ -4854,6 +4863,33 @@ mod tests {
         assert_eq!(
             wire[3]["content"][1]["image_url"]["url"],
             "data:image/png;base64,aGVsbG8="
+        );
+    }
+
+    /// Legacy's assistant content is `text || null` (`openaiCompat.ts:218-239`),
+    /// and `RichStream::finish` synthesizes exactly one empty text block for an
+    /// empty completed turn. Replaying that turn used to send `content: ""`, which
+    /// is falsy-different on the wire; it must be `null` like legacy's.
+    #[test]
+    fn chat_assistant_empty_text_replays_as_null_content() {
+        let assistant = RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::Text(String::new())],
+            is_meta: None,
+        };
+        assert_eq!(
+            chat_messages(&assistant).unwrap(),
+            vec![json!({"role": "assistant", "content": null})]
+        );
+        // Non-empty single text still collapses to a bare string.
+        let assistant = RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::Text("hi".into())],
+            is_meta: None,
+        };
+        assert_eq!(
+            chat_messages(&assistant).unwrap(),
+            vec![json!({"role": "assistant", "content": "hi"})]
         );
     }
 

@@ -870,8 +870,22 @@ impl ParentTurn {
     }
 }
 
-fn resolve_max_turns(requested: Option<u32>, fallback: Option<u32>) -> Result<Option<u32>> {
-    let max_turns = requested.or(fallback);
+fn resolve_max_turns(
+    requested: Option<u32>,
+    fallback: Option<u32>,
+    resource_cap: Option<u32>,
+) -> Result<Option<u32>> {
+    // The tighter bound wins. A request (an agent definition's `maxTurns`) must
+    // not widen a cap the runner already installed: `AgentRunMonitor::begin_turn`
+    // enforces the `ResourceLimits` cap as a hard error, so letting the request
+    // win would replace the loop's truncation marker with a run failure on the
+    // turn after the installed cap. The installed cap is kept separately from
+    // `fallback` because `with_default_max_turns` can be called after
+    // `with_agent_resource_limits`.
+    let max_turns = [requested, fallback, resource_cap]
+        .into_iter()
+        .flatten()
+        .min();
     if max_turns == Some(0) {
         bail!("subagent max_turns must be greater than zero");
     }
@@ -897,6 +911,11 @@ pub struct SubagentRunnerImpl {
     /// `None` means unbounded, matching `query.ts:1705`'s
     /// `if (maxTurns && ...)`.
     default_max_turns: Option<u32>,
+    /// The `ResourceLimits::max_turns` the installed runtime monitor enforces.
+    /// Kept apart from [`Self::default_max_turns`] so calling
+    /// [`Self::with_default_max_turns`] afterwards cannot widen the monitor's
+    /// hard cap (see [`resolve_max_turns`]).
+    resource_max_turns: Option<u32>,
     parent_turn: Mutex<ParentTurn>,
     model_routes: AgentModelRoutes,
     cancel: Option<CancelProbe>,
@@ -940,6 +959,7 @@ impl SubagentRunnerImpl {
             headers_helper: crate::mcp::HeadersHelperContext::untrusted(),
             data_dir,
             default_max_turns: None,
+            resource_max_turns: None,
             // Standalone maintenance runners have no issuing parent turn. Leave
             // every field unset: `Some("disabled")` here made background,
             // resume and maintenance children run with thinking hard-off even
@@ -1035,12 +1055,27 @@ impl SubagentRunnerImpl {
     }
 
     /// Configure the limits enforced by the production runtime monitor. The
-    /// runner enforces the request's own `max_turns` separately because output
-    /// token recovery does not consume a requested turn.
+    /// monitor's `max_turns` also becomes the runner's turn fallback: without
+    /// that, `begin_turn` enforces the cap as a hard error on the turn after it
+    /// while the loop, which only knows `default_max_turns`, keeps going. When a
+    /// fallback is already installed the tighter of the two is kept, so this
+    /// call can never widen one. The request's own `max_turns` is still resolved
+    /// separately because output-token recovery does not consume a requested
+    /// turn; [`resolve_max_turns`] takes the tighter of the two as well.
     pub fn with_agent_resource_limits(
         mut self,
         limits: crate::agent_execution::ResourceLimits,
     ) -> Self {
+        if let Some(cap) = limits.max_turns {
+            self.resource_max_turns = Some(
+                self.resource_max_turns
+                    .map_or(cap, |current| current.min(cap)),
+            );
+            self.default_max_turns = Some(
+                self.default_max_turns
+                    .map_or(cap, |current| current.min(cap)),
+            );
+        }
         self.runtime_monitor = Arc::new(Mutex::new(
             crate::agent_diagnostics::AgentRuntimeMonitor::new().with_resource_limits(limits),
         ));
@@ -1076,6 +1111,7 @@ impl SubagentRunnerImpl {
             headers_helper: self.headers_helper,
             data_dir: self.data_dir.clone(),
             default_max_turns: self.default_max_turns,
+            resource_max_turns: self.resource_max_turns,
             parent_turn: Mutex::new(self.parent_turn()),
             model_routes: self.model_routes.clone(),
             cancel: self.cancel.clone(),
@@ -1455,7 +1491,11 @@ impl SubagentRunnerImpl {
         if cancelled() {
             return Err(cancelled_run());
         }
-        let max_turns = resolve_max_turns(request.max_turns, self.default_max_turns)?;
+        let max_turns = resolve_max_turns(
+            request.max_turns,
+            self.default_max_turns,
+            self.resource_max_turns,
+        )?;
         let monitor =
             crate::agent_diagnostics::AgentRuntimeMonitor::start(&self.runtime_monitor, request)?;
         let result = self.run_with_seed_inner(
@@ -3282,13 +3322,24 @@ fn partial_result_from_transcript(path: &Path, start: u64) -> Option<String> {
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut latest: Option<String> = None;
     for line in BufReader::new(file).lines() {
-        let entry: Value = serde_json::from_str(&line.ok()?).ok()?;
+        // A killed run stops mid-write, so the LAST mirrored line is routinely
+        // a partial JSON object. Skipping an unparsable line keeps the earlier
+        // complete assistant turns; aborting the whole scan on it (the previous
+        // `?`) threw away the very partial result this function exists to
+        // recover. A read error is different: the remainder of the file is not
+        // trustworthy, so stop there with what has already been collected.
+        let Ok(line) = line else {
+            break;
+        };
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         if entry.get("type").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
-        let blocks = entry
-            .pointer("/message/content")
-            .and_then(Value::as_array)?;
+        let Some(blocks) = entry.pointer("/message/content").and_then(Value::as_array) else {
+            continue;
+        };
         let text: Vec<&str> = blocks
             .iter()
             .filter_map(|block| {
@@ -6361,6 +6412,56 @@ mod tests {
         );
     }
 
+    /// A definition's `maxTurns` may be larger than the resource cap the runner
+    /// was installed with. The loop must resolve to the tighter bound and end
+    /// with the truncation marker; letting the request win made turn `cap + 1`
+    /// reach `begin_turn`, which fails the whole run as a limit error and
+    /// discards the report.
+    #[test]
+    fn a_request_cannot_widen_the_installed_resource_turn_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![
+            assistant_turn(),
+            json!({
+                "content": [
+                    {"type": "text", "text": "still working"},
+                    {"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "y"}}
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "never requested"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+        ]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            Arc::new(RecordingHost::new("ok")),
+            dir.path().to_path_buf(),
+        )
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            max_turns: Some(2),
+            ..crate::agent_execution::ResourceLimits::default()
+        })
+        // A later fallback assignment must not widen the monitor's hard cap.
+        .with_default_max_turns(Some(10));
+        let mut req = request("keep going");
+        req.max_turns = Some(10);
+
+        let outcome = runner.run(&req).expect(
+            "the installed cap must stop the run with a truncation marker, not a limit error",
+        );
+        assert!(outcome_is_truncated(&outcome));
+        assert_eq!(
+            outcome.content.last().unwrap().text,
+            crate::agents::SUBAGENT_TRUNCATED_MARKER
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "the request may not widen the cap to 10");
+    }
+
     /// A subagent runs legacy's `query()` too, so an output-token cut must be
     /// resumed there, not reported as a failure. Before this the child loop
     /// bailed with `subagent provider turn failed: max_tokens` on the same
@@ -7749,6 +7850,56 @@ mod tests {
         );
         drop(messages);
         let _ = server.join().unwrap();
+    }
+
+    /// A killed run stops mid-write, so the mirrored transcript's last line is
+    /// often a partial JSON object. That truncation must not discard the
+    /// complete assistant turn before it — the partial result the killed
+    /// notification carries. A non-assistant or text-less line is skipped too.
+    #[test]
+    fn killed_notification_keeps_the_partial_result_before_a_truncated_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-killed.output");
+        let first = json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": "older"}]}
+        })
+        .to_string();
+        let second = json!({
+            "type": "assistant",
+            "message": {"content": [
+                {"type": "text", "text": "newest"},
+                {"type": "text", "text": "answer"}
+            ]}
+        })
+        .to_string();
+        let malformed = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"te";
+        std::fs::write(&path, format!("{first}\n{second}\n{malformed}\n")).unwrap();
+
+        assert_eq!(
+            partial_result_from_transcript(&path, 0).as_deref(),
+            Some("newest\nanswer"),
+            "the complete turn before the cut must survive"
+        );
+        // The launch offset still applies: a resumed run sharing the output
+        // file only sees its own suffix.
+        let offset = format!("{first}\n").len() as u64;
+        assert_eq!(
+            partial_result_from_transcript(&path, offset).as_deref(),
+            Some("newest\nanswer")
+        );
+        assert_eq!(
+            partial_result_from_transcript(&path, path.metadata().unwrap().len()).as_deref(),
+            None
+        );
+
+        // A malformed line in the middle is skipped, not treated as EOF.
+        let recovered = dir.path().join("agent-killed-recovered.output");
+        std::fs::write(&recovered, format!("{malformed}\n{first}\n")).unwrap();
+        assert_eq!(
+            partial_result_from_transcript(&recovered, 0).as_deref(),
+            Some("older")
+        );
     }
 
     /// The detached runner carries the parent's client factory, so a background

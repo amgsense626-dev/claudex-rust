@@ -397,7 +397,12 @@ impl SseByteDecoder {
                         None => break,
                         // Genuinely invalid byte: decode lossily and move on.
                         Some(len) => {
-                            let end = valid + len;
+                            // The valid prefix was drained just above (when it was
+                            // non-empty), so the invalid sequence now starts at
+                            // offset 0. Sizing the slice from the PRE-drain
+                            // `valid + len` reads into the bytes that follow it,
+                            // and past the end of a short buffer it panics.
+                            let end = len;
                             let lossy = String::from_utf8_lossy(&self.pending[..end]).into_owned();
                             self.text.push_str(&lossy);
                             self.pending.drain(..end);
@@ -834,7 +839,10 @@ pub fn uploader_retry_delay_ms(
 ) -> u64 {
     let jitter = jitter_component(jitter_ms);
     match retry_after_ms {
-        Some(retry_after) => retry_after.clamp(base_delay_ms, max_delay_ms) + jitter,
+        // `u64::clamp` panics when `min > max`; a caller-owned
+        // [`UploaderConfig`] can invert them. `max` then `min` is JavaScript's
+        // `Math.min(Math.max(value, base), max)` and is panic-free.
+        Some(retry_after) => retry_after.max(base_delay_ms).min(max_delay_ms) + jitter,
         None => {
             let exponent = failures.saturating_sub(1).min(31);
             base_delay_ms
@@ -3646,6 +3654,18 @@ mod tests {
     }
 
     #[test]
+    fn decoder_replaces_an_invalid_utf8_byte_without_panicking() {
+        // A stray continuation byte after valid text: the lossy branch used to
+        // slice `pending[..valid + len]` AFTER draining `valid` bytes, so a
+        // short buffer indexed past its end and panicked.
+        let mut decoder = SseByteDecoder::new();
+        let frames = decoder.push(b"data: a\xFFb\n\n");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data.as_deref(), Some("a\u{fffd}b"));
+        assert!(decoder.pending_text().is_empty());
+    }
+
+    #[test]
     fn decoder_rejects_pending_tail_over_the_limit() {
         let mut decoder = SseByteDecoder::with_limit(64);
         let error = decoder
@@ -3871,6 +3891,16 @@ mod tests {
         assert_eq!(
             uploader_retry_delay_ms(1, Some(2_000), 500, 8_000, 0),
             2_000
+        );
+    }
+
+    #[test]
+    fn uploader_retry_delay_survives_inverted_bounds() {
+        // A caller can build `UploaderConfig` with base > max; `clamp` asserts
+        // min <= max even in release, so the server hint path used to panic.
+        assert_eq!(
+            uploader_retry_delay_ms(1, Some(8_500), 9_000, 8_000, 0),
+            8_000
         );
     }
 

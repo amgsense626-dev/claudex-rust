@@ -1,4 +1,4 @@
-﻿//! Global Search dialog core (`src/components/GlobalSearchDialog.tsx`).
+//! Global Search dialog core (`src/components/GlobalSearchDialog.tsx`).
 //!
 //! The legacy QUICK_SEARCH surface is feature-gated off on the upstream build,
 //! but this module pins the pure behavior the proposed dialog uses: bounded
@@ -467,6 +467,11 @@ fn span_width(text: &str) -> usize {
 }
 
 /// `truncateStartToWidth` (`truncate.ts:82`): keep the tail, prefix `…`.
+///
+/// Iterated by grapheme cluster, not scalar. A path or filename ending in a
+/// ZWJ family emoji split across scalars leaves a dangling joiner in the tail
+/// and measures wider than the budget, so the very truncation meant to fit the
+/// pane overran it.
 fn truncate_start_to_width(text: &str, max_width: usize) -> String {
     if span_width(text) <= max_width {
         return text.to_owned();
@@ -474,15 +479,17 @@ fn truncate_start_to_width(text: &str, max_width: usize) -> String {
     if max_width <= 1 {
         return "\u{2026}".to_owned();
     }
-    let mut kept: Vec<char> = Vec::new();
+    let span = Span::raw(text);
+    let glyphs: Vec<_> = span.styled_graphemes(Style::default()).collect();
+    let mut kept: Vec<&str> = Vec::new();
     let mut width = 0usize;
-    for character in text.chars().rev() {
-        let character_width = span_width(&character.to_string());
-        if width + character_width > max_width - 1 {
+    for glyph in glyphs.iter().rev() {
+        let glyph_width = span_width(glyph.symbol);
+        if width + glyph_width > max_width - 1 {
             break;
         }
-        kept.push(character);
-        width += character_width;
+        kept.push(glyph.symbol);
+        width += glyph_width;
     }
     let tail: String = kept.into_iter().rev().collect();
     format!("\u{2026}{tail}")
@@ -498,13 +505,15 @@ fn truncate_to_width_no_ellipsis(text: &str, max_width: usize) -> String {
     }
     let mut kept = String::new();
     let mut width = 0usize;
-    for character in text.chars() {
-        let character_width = span_width(&character.to_string());
-        if width + character_width > max_width {
+    // Cluster-wise for the same reason as `truncate_start_to_width`: never
+    // split a ZWJ/VS sequence and never exceed the measured budget.
+    for glyph in Span::raw(text).styled_graphemes(Style::default()) {
+        let glyph_width = span_width(glyph.symbol);
+        if width + glyph_width > max_width {
             break;
         }
-        kept.push(character);
-        width += character_width;
+        kept.push_str(glyph.symbol);
+        width += glyph_width;
     }
     kept
 }
@@ -534,7 +543,11 @@ pub fn truncate_path_middle(path: &str, max_width: usize) -> String {
     if max_width < 5 {
         return truncate_start_to_width(path, max_width);
     }
-    let last_slash = path.rfind('/');
+    // `search_workspace` reports host-native paths. On Windows they use `\`,
+    // and matching only `/` treated the whole path as a filename, so the
+    // middle-truncation arm never ran and the directory context the tail is
+    // supposed to keep was silently dropped.
+    let last_slash = path.rfind(['/', '\\']);
     let (directory, filename) = match last_slash {
         Some(index) => (&path[..index], &path[index..]),
         None => ("", path),
@@ -1483,6 +1496,38 @@ mod tests {
             "src/component\u{2026}/MyComponent.tsx"
         );
         assert_eq!(truncate_path_middle("a.rs", 20), "a.rs");
+    }
+
+    #[test]
+    fn truncate_path_middle_reads_windows_separators() {
+        // `search_workspace` yields host-native paths; on Windows that is `\`.
+        // Splitting only on `/` treated the whole path as a filename and took
+        // the from-start arm, dropping the directory the middle arm keeps.
+        assert_eq!(
+            truncate_path_middle(r"src\components\deeply\nested\folder\MyComponent.tsx", 30),
+            "src\\component\u{2026}\\MyComponent.tsx"
+        );
+    }
+
+    #[test]
+    fn truncation_never_splits_a_zwj_cluster_or_overruns_the_budget() {
+        // Scalars in a ZWJ family are `👩 ZWJ 💻`. Cutting between them leaves
+        // a dangling joiner whose painted width exceeds `max_width`.
+        let text = "a\u{1f469}\u{200d}\u{1f4bb}b";
+        let start = truncate_start_to_width(text, 3);
+        assert!(span_width(&start) <= 3, "{start:?}");
+        assert!(
+            !start.starts_with('\u{200d}') && !start.ends_with('\u{200d}'),
+            "dangling joiner: {start:?}"
+        );
+        let head = truncate_to_width_no_ellipsis(text, 3);
+        assert!(span_width(&head) <= 3, "{head:?}");
+        // A complete ZWJ cluster legitimately contains the joiner; only a joiner
+        // at the cut boundary is a dangling half-cluster.
+        assert!(
+            !head.starts_with('\u{200d}') && !head.ends_with('\u{200d}'),
+            "dangling joiner: {head:?}"
+        );
     }
 
     #[test]
