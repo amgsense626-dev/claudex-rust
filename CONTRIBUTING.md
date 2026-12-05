@@ -75,7 +75,9 @@ claudex/
 ├── Cargo.toml              # Rust dependencies and metadata
 ├── README.md               # User-facing documentation
 ├── ARCHITECTURE.md         # System design documentation
-└── CONTRIBUTING.md         # This file
+├── CHANGELOG.md            # Version history and release notes
+├── CONTRIBUTING.md         # This file
+└── docs/                   # Guides, themes, benchmarks and release notes
 ```
 
 ## Coding Standards
