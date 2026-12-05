@@ -1600,38 +1600,15 @@ impl Session {
         self.resumed_history_len = self.resumed_history_len.min(self.rich_history.len());
         self.messages.truncate(message_count);
 
-        // Clean up ContentReplacement entries whose tool_use_ids no longer exist
-        // after truncation. Otherwise fresh results after rewind are incorrectly
-        // treated as FROZEN (already replaced).
-        let remaining_tool_use_ids = {
-            let mut ids = std::collections::BTreeSet::new();
-            for entry in &self.transcript {
-                if let Some(tool_use_id) = entry.raw.get("tool_use_id").and_then(|v| v.as_str()) {
-                    ids.insert(tool_use_id.to_string());
-                }
-            }
-            ids
-        };
-
-        self.transcript.retain_mut(|entry| {
-            if entry.kind == crate::session_jsonl::EntryKind::ContentReplacement {
-                if let Some(replacements) = entry.raw.get_mut("replacements") {
-                    if let Some(array) = replacements.as_array_mut() {
-                        array.retain(|replacement| {
-                            replacement
-                                .get("tool_use_id")
-                                .and_then(|id| id.as_str())
-                                .map(|id| remaining_tool_use_ids.contains(id))
-                                .unwrap_or(false)
-                        });
-                        // Keep the entry if it still has replacements
-                        return !array.is_empty();
-                    }
-                }
-            }
-            true
-        });
-
+        // Drop replacement records for tool_use ids this rewind removed. The
+        // budget treats a recorded id as FROZEN ("already replaced"), so a
+        // record left behind after the truncation would make the next run of
+        // the SAME tool call re-apply the old placeholder instead of sending
+        // the real fresh result. Legacy never hits this because its
+        // `ContentReplacementState` is process-local and a rewind does not
+        // replay the truncated ids; this port persists the records into the
+        // transcript, so the truncation has to prune them itself.
+        self.prune_content_replacements_to_history();
         self.checkpoint();
         Ok(())
     }
@@ -1684,6 +1661,12 @@ impl Session {
         self.messages = messages;
         self.rich_history = rich_history;
         self.resumed_history_len = 0;
+        // Compaction also drops tool results from the summarized prefix. The
+        // persisted `content-replacement` records for those ids would otherwise
+        // mark the ids FROZEN, so a later fresh result for an id the summary
+        // removed could not be sent at full size. Prune to the retained tail,
+        // same rule as `rewind_to` (see `prune_content_replacements_to_history`).
+        self.prune_content_replacements_to_history();
         self.checkpoints
             .retain(|checkpoint| checkpoint.message_count <= system_count);
         self.permission_modes
@@ -2183,6 +2166,11 @@ impl Session {
         self.messages = messages;
         self.rich_history = rich_history;
         self.resumed_history_len = 0;
+        // The summarized region may have carried tool results whose ids are
+        // gone from the retained history. Their `content-replacement` records
+        // would freeze those ids, so drop them with the messages, exactly as
+        // `rewind_to` and `compact_to` do.
+        self.prune_content_replacements_to_history();
         match coverage {
             PartialCompactCoverage::Prefix => {
                 self.checkpoints
@@ -2204,6 +2192,73 @@ impl Session {
         self.transcript.push(summary);
         self.checkpoint();
         Ok(metadata)
+    }
+
+    /// Drop `content-replacement` records whose `toolUseId` no longer appears in
+    /// the retained rich history, deleting any entry that ends up empty.
+    ///
+    /// A record is the budget's "this id was already replaced" marker:
+    /// `ToolResultReplacementRecord::to_wire` writes
+    /// `{kind, toolUseId, replacement}` (`tools/tool_result_budget.rs:147-153`)
+    /// and `reconstruct_content_replacement_state` (`:583-590`) turns every
+    /// record whose id is still a message candidate into a FROZEN id. The key
+    /// is therefore `toolUseId` — camelCase, matching legacy's
+    /// `ContentReplacementRecord` (`src/services/tools/toolResultStorage.ts:488-493`)
+    /// — not the `tool_use_id` snake_case spelling used inside message blocks.
+    ///
+    /// `rich_history` is the authoritative retained set: it is the track
+    /// `replay_history_for_provider` hands to the provider, and the same track
+    /// `collect_candidates_by_message` (`tool_result_budget.rs:273-289`) walks
+    /// for candidates. A record whose id survives there must be kept so the
+    /// already-cached preview bytes re-apply unchanged; one whose id was
+    /// truncated must go, or the next run of that id is treated as FROZEN and
+    /// the model sees a stale placeholder instead of the real result.
+    fn prune_content_replacements_to_history(&mut self) {
+        use std::collections::BTreeSet;
+        let surviving: BTreeSet<String> = self
+            .rich_history
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse(call) => Some(call.id.clone()),
+                // A result/reference shares the tool_use id; including it keeps
+                // a record alive if a malformed history retains only the reply.
+                ContentBlock::ToolResult(result) => Some(result.id.clone()),
+                ContentBlock::ToolReferences { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        self.transcript.retain_mut(|entry| {
+            // Only main-thread records. A subagent sidechain record is keyed by
+            // its agent (`content_replacements_for_session` skips entries with
+            // an `agentId`, `session_jsonl.rs:608-623`), and its ids live in
+            // the agent's own history — this session's `rich_history` cannot
+            // answer whether they survived, so leave them untouched.
+            if entry.kind != EntryKind::ContentReplacement
+                || entry.agent_id.as_deref().is_some_and(|id| !id.is_empty())
+            {
+                return true;
+            }
+            let Some(replacements) = entry
+                .raw
+                .get_mut("replacements")
+                .and_then(Value::as_array_mut)
+            else {
+                // A legacy entry without a replacement array is not ours to
+                // interpret; leave it byte-identical.
+                return true;
+            };
+            replacements.retain(|record| {
+                record
+                    .get("toolUseId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| surviving.contains(id))
+            });
+            // An entry that no longer describes any surviving id is dead
+            // weight in the transcript; legacy writes one entry per enforcement
+            // pass, so dropping empty ones matches its `length > 0` guard.
+            !replacements.is_empty()
+        });
     }
 
     /// Drop transcript history that was reachable only through the rewound-away
@@ -9338,6 +9393,100 @@ mod tests {
                 .checkpoints
                 .iter()
                 .all(|checkpoint| checkpoint.id != "future")
+        );
+    }
+
+    /// A rewind must drop the `content-replacement` record for a tool_use id it
+    /// truncated, or the budget treats the next run of that id as FROZEN and the
+    /// model receives the old placeholder instead of the fresh result. Records
+    /// whose id survives must be preserved byte-for-byte so an already-cached
+    /// preview still re-applies.
+    #[test]
+    fn rewind_drops_content_replacements_for_truncated_tool_uses_only() {
+        use crate::tools::{ToolCall, ToolResult};
+        let mut session = Session::new(None);
+        session.messages = vec![
+            Message::user("first"),
+            Message::assistant("answer".into()),
+            Message::user("second"),
+            Message::assistant("second answer".into()),
+        ];
+        // Turn 1 (retained by `rewind_to(2)`) resolves tool_use "kept"; turn 2
+        // (truncated) resolves "dropped".
+        session.rich_history = vec![
+            RichMessage::user("first"),
+            RichMessage {
+                is_meta: None,
+                role: "assistant".into(),
+                content: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "kept".into(),
+                    name: "Read".into(),
+                    input: json!({"file_path": "kept.txt"}),
+                })],
+            },
+            RichMessage::tool_results([ToolResult::success("kept", "kept bytes")]),
+            RichMessage {
+                is_meta: None,
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("answer".into())],
+            },
+            RichMessage::user("second"),
+            RichMessage {
+                is_meta: None,
+                role: "assistant".into(),
+                content: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "dropped".into(),
+                    name: "Read".into(),
+                    input: json!({"file_path": "dropped.txt"}),
+                })],
+            },
+            RichMessage::tool_results([ToolResult::success("dropped", "dropped bytes")]),
+            RichMessage {
+                is_meta: None,
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("second answer".into())],
+            },
+        ];
+        let kept = ToolResultReplacementRecord {
+            tool_use_id: "kept".into(),
+            replacement: "PREVIEW kept".into(),
+        };
+        let dropped = ToolResultReplacementRecord {
+            tool_use_id: "dropped".into(),
+            replacement: "PREVIEW dropped".into(),
+        };
+        // Separate entries, like separate enforcement passes: the surviving id
+        // keeps its entry while the fully-orphaned entry is removed.
+        session.record_content_replacements(&[kept.clone()]);
+        session.record_content_replacements(&[dropped.clone()]);
+
+        session.rewind_to(2).unwrap();
+
+        assert!(
+            !serde_json::to_string(&session.transcript)
+                .unwrap()
+                .contains("dropped"),
+            "the truncated tool_use's replacement must not survive the rewind"
+        );
+        assert_eq!(
+            session.content_replacement_records(),
+            vec![kept],
+            "a record whose tool_use survives is preserved verbatim"
+        );
+        let replacement_entries: Vec<&TranscriptEntry> = session
+            .transcript
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::ContentReplacement)
+            .collect();
+        assert_eq!(
+            replacement_entries.len(),
+            1,
+            "the entry left with no surviving records is dropped"
+        );
+        assert_eq!(
+            replacement_entries[0].raw["replacements"][0]["toolUseId"],
+            "kept",
+            "the wire key is camelCase `toolUseId`, not a snake_case spelling"
         );
     }
 

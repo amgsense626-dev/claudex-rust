@@ -6090,6 +6090,177 @@ mod tests {
         );
     }
 
+    /// A block-array `tool_result` (an image/file read) must count its nested
+    /// `content_blocks`, not just the short human-readable `content` summary.
+    ///
+    /// The pre-fix estimator read `rough_token_count(&result.content)` only, so
+    /// a result whose entire payload lived in a block array (`FileReadTool`'s
+    /// image arm, `src/tools/FileReadTool/FileReadTool.ts:656-668`) counted as
+    /// the handful of tokens in its summary. The content budget it feeds
+    /// (`estimate_rich_messages_tokens` -> `auto_compact_threshold`) could then
+    /// never see those results, which is the audit-backlog finding this pins.
+    /// The fix mirrors [`count_tool_result_tokens`] onto
+    /// `tool_result_budget.rs:233-258`: a `text` block costs its string, an
+    /// `image`/`document` block a flat [`IMAGE_MAX_TOKEN_SIZE`], everything else
+    /// zero.
+    #[test]
+    fn block_array_tool_result_crosses_the_budget_that_the_summary_alone_misses() {
+        use crate::api::{ContentBlock, RichMessage};
+        use crate::tools::ToolResult;
+
+        // A block-array result whose content blocks carry ~10k characters of
+        // text, behind a summary string that is deliberately tiny. That is the
+        // FileRead-of-a-text-file shape: `content` is a "Read N lines" style
+        // note, the real body is the array.
+        let block_chars = 40_000usize;
+        let summary = "[file body follows]".to_owned();
+        let blocks = vec![serde_json::json!({"type": "text", "text": "x".repeat(block_chars)})];
+        let block_result = ToolResult::blocks("read-1", summary.clone(), blocks);
+        // The same result with the array absent: byte-for-byte the summary is
+        // all the estimator used to see.
+        let summary_only = ToolResult::success("read-1", summary.clone());
+
+        let conversation = |result: ToolResult| {
+            vec![
+                RichMessage::user("read the file"),
+                RichMessage {
+                    role: "assistant".into(),
+                    content: vec![ContentBlock::ToolUse(crate::tools::ToolCall {
+                        id: "read-1".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({"file_path": "big.txt"}),
+                    })],
+                    is_meta: None,
+                },
+                RichMessage::tool_results([result]),
+            ]
+        };
+
+        let with_blocks = estimate_rich_messages_tokens(&conversation(block_result));
+        let without_blocks = estimate_rich_messages_tokens(&conversation(summary_only));
+
+        // The block body is 40k characters at 4 bytes/token -> exactly 10k raw
+        // tokens, while the summary is a dozen. Before the fix the estimator read
+        // only `content`, so the two estimates were identical. The 4/3 pad is
+        // applied to the summed raw total once, so the block's contribution to
+        // the final estimate is at least its raw token count.
+        let block_tokens = rough_token_count(&"x".repeat(block_chars));
+        assert!(
+            with_blocks - without_blocks > block_tokens,
+            "the array text must be counted, not just the summary: \
+             block-array {with_blocks} vs summary-only {without_blocks}"
+        );
+        assert!(
+            with_blocks > 10_000 && without_blocks < 100,
+            "block-array result {with_blocks} vs summary-only {without_blocks}"
+        );
+
+        // And the budget actually fires only for the block-array conversation:
+        // pick a threshold between the two estimates, exactly as
+        // `auto_compact_decision` would compare against
+        // `auto_compact_threshold(model)`.
+        let threshold = (with_blocks + without_blocks) / 2;
+        let inputs = |tokens: i64| AutoCompactInputs {
+            token_count: tokens,
+            snip_tokens_freed: 0,
+            auto_compact_threshold: threshold,
+            auto_compact_enabled: true,
+            query_source: Some("repl_main_thread"),
+            gates: CompactFeatureGates::default(),
+        };
+        // With the block body counted the midpoint threshold is crossed (the
+        // content budget fires); with only the summary it is not.
+        assert!(
+            auto_compact_decision(&inputs(with_blocks), None, false).should_compact(),
+            "the block-array result must push the conversation over the budget"
+        );
+        assert!(
+            !auto_compact_decision(&inputs(without_blocks), None, false).should_compact(),
+            "the summary-only result must stay under the budget"
+        );
+    }
+
+    /// The time-based microcompact path counts a block-array result's nested
+    /// blocks when it reports `tokens_saved`, and clears the array along with
+    /// the summary (microCompact.ts:494).
+    ///
+    /// Before the fix the saved count was `rough_token_count(&result.content)`
+    /// -- the summary only -- so a conversation whose oldest large result was an
+    /// image/file block array reported a handful of saved tokens and the
+    /// `tokensSaved === 0`/clearing accounting badly understated the reclaim.
+    /// This is the same block-aware count [`count_tool_result_tokens`] applies.
+    #[test]
+    fn time_based_microcompact_saves_the_block_array_text_not_just_the_summary() {
+        use crate::api::{ContentBlock, RichMessage};
+        use crate::tools::{ToolCall, ToolResult};
+
+        let block_chars = 40_000usize;
+        let older = ToolResult::blocks(
+            "call_1",
+            "[file body follows]",
+            vec![serde_json::json!({"type": "text", "text": "x".repeat(block_chars)})],
+        );
+        let mut conversation = vec![
+            RichMessage::user("read both files"),
+            RichMessage {
+                is_meta: None,
+                role: "assistant".into(),
+                content: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "call_1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({"file_path": "big.txt"}),
+                })],
+            },
+            RichMessage::tool_results([older]),
+            RichMessage {
+                is_meta: None,
+                role: "assistant".into(),
+                content: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "call_2".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({"file_path": "small.txt"}),
+                })],
+            },
+            // The newest result is kept by keep_recent = 1, so only the
+            // block-array result above is cleared.
+            RichMessage::tool_results([ToolResult::success("call_2", "kept")]),
+        ];
+
+        let saved = maybe_time_based_microcompact(
+            &mut conversation,
+            Some(65.0),
+            Some("repl_main_thread"),
+            &time_based_mc(),
+        );
+        let saved = saved.expect("the old block-array result must be cleared");
+        // `count_tool_result_tokens` ignores a `content_blocks` result's summary
+        // string entirely: the saved count is exactly the nested text block's
+        // estimate. Pre-fix it was the summary's ~5 tokens; post-fix it is the
+        // whole 10k-token body.
+        let block_tokens = rough_token_count(&"x".repeat(block_chars));
+        assert_eq!(
+            saved, block_tokens,
+            "tokens_saved must be the block body's estimate, not the summary's"
+        );
+        assert!(
+            saved > rough_token_count("[file body follows]") * 100,
+            "the block body ({saved}) must dwarf the summary's estimate"
+        );
+
+        // The cleared result loses its array too, so it can never be
+        // double-counted or re-sent as pixels.
+        let cleared = conversation
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult(result) if result.id == "call_1" => Some(result),
+                _ => None,
+            })
+            .expect("call_1 result still present");
+        assert_eq!(cleared.content, TIME_BASED_MC_CLEARED_MESSAGE);
+        assert_eq!(cleared.content_blocks, None);
+    }
+
     // -----------------------------------------------------------------------
     // Cached-MC WIRE side (claude.ts `addCacheBreakpoints`)
     // -----------------------------------------------------------------------

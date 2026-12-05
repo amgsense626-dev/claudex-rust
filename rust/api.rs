@@ -6430,9 +6430,21 @@ impl ApiClient {
                     // A cleared credential is retryable by definition; the 403
                     // it usually arrives as is not, which is the legacy bug.
                     last_reason = Some(error.message.clone());
-                    if attempt < self.retry.max_retries {
-                        cancellable_wait(self.retry.delay(attempt + 1), cancel)?;
+                    // A cleared credential may spend the next retry slot, but it
+                    // must NOT spend one past the budget. `attempt` is 0-based
+                    // (`0..=max_retries`), so `attempt == max_retries` is the
+                    // final allowed request; `continue` there falls off the
+                    // iterator and reports exhaustion via the `bail!` below.
+                    // Legacy's own loop re-checks `attempt > maxRetries` BEFORE
+                    // clearing (`withRetry.ts:367-382`), so a credential failure
+                    // on the last attempt is terminal. Return the provider error
+                    // here for the same reason the refresh/overflow arms below do
+                    // (`ApiClient::retry_attempts`), instead of re-entering the
+                    // loop merely to fail its exhausted-iterator check.
+                    if attempt >= self.retry.max_retries {
+                        return Err(error.into());
                     }
+                    cancellable_wait(self.retry.delay(attempt + 1), cancel)?;
                     continue;
                 }
                 // Legacy rebuilds the client when the provider rejects the
@@ -19683,6 +19695,80 @@ mod tests {
             401
         );
         server.join().unwrap();
+    }
+
+    /// A cloud-credential (AWS Bedrock) failure must spend exactly
+    /// `max_retries + 1` requests, and the final allowed attempt must surface the
+    /// provider error rather than `continue` into the retry iterator again.
+    ///
+    /// Legacy checks the retry budget BEFORE clearing a cloud credential
+    /// (`withRetry.ts:367-382`: `attempt > maxRetries` returns first, then
+    /// `handleAwsCredentialError` clears and retries). The Rust loop's
+    /// `0..=max_retries` iterator already caps the COUNT at `max_retries + 1`,
+    /// so the over-retry hazard here is structural, not a live extra request:
+    /// the cleared-credential arm used to `continue` even on the last allowed
+    /// attempt. That skipped the typed-error return and fell through to the
+    /// exhaustion `bail!`, which replaced the classified `ProviderError` (403)
+    /// with a generic "failed after N attempts" string. The fix returns
+    /// `error.into()` once `attempt >= max_retries`, so the final attempt reports
+    /// the provider error exactly as the refresh/overflow arms above do and as
+    /// legacy's rethrow does.
+    ///
+    /// `ProviderCredentialCache::clear_aws_credentials` calls
+    /// `refresh_rejected_credential`, a no-op without an installed refresher
+    /// (Bedrock is bearer-only here), so the failed token is re-presented: every
+    /// attempt fails with the same AWS credential 403. The server counts the
+    /// requests and the test asserts exactly `max_retries + 1` for budgets 0, 1
+    /// and 3, and that the surfaced error is still the classified 403. The body
+    /// spells the typed `CredentialsProviderError` name, which is what makes
+    /// `api_failure_from_provider_message` set `is_aws_credentials_error`
+    /// (`api.rs:2738-2742`); the bare generic 403 text does not, and would
+    /// instead be caught by the OAuth-refresh arm.
+    #[test]
+    fn bedrock_credential_retry_spends_exactly_max_retries_plus_one_attempts() {
+        // Bedrock treats ANY 403 as a credential problem (`withRetry.ts:631-644`),
+        // and the `CredentialsProviderError:` prefix routes it through
+        // `handle_cloud_auth_error`'s AWS arm.
+        const AWS_403: &str = r#"{"error":{"type":"forbidden","message":"CredentialsProviderError: Could not load credentials from any providers"}}"#;
+
+        for max_retries in [0usize, 1, 3] {
+            let (base_url, server) = canned_provider(
+                (0..max_retries + 4)
+                    .map(|_| (403u16, "application/json", AWS_403.to_owned()))
+                    .collect(),
+            );
+            let settings = local_client(ApiFormat::Anthropic, base_url).settings;
+            let mut client =
+                ApiClient::new_for_provider(settings, ProviderKind::Bedrock).unwrap();
+            // Bedrock authorizes with a signer; install one so each attempt dials
+            // the loopback server instead of failing before the transport.
+            client.set_request_signer(Arc::new(StaticTokenSigner::new("bedrock-token").unwrap()));
+            client.set_retry_policy(RetryPolicy {
+                max_retries,
+                base_delay: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(2),
+                ..RetryPolicy::default()
+            });
+
+            let error = client
+                .send(&[Message::user("hi")])
+                .expect_err("a persistent AWS credential 403 must fail the request");
+            let served = server.join().unwrap();
+            assert_eq!(
+                served,
+                max_retries + 1,
+                "max_retries={max_retries}: the cleared-credential arm must not \
+                 issue a request past the budget"
+            );
+            // The final attempt's error surfaces, not a synthetic wrapper.
+            assert_eq!(
+                error
+                    .downcast_ref::<ProviderError>()
+                    .expect("classified provider error")
+                    .status,
+                403
+            );
+        }
     }
 
     #[test]
