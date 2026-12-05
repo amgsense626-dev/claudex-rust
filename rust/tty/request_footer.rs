@@ -15,6 +15,11 @@ struct Usage {
     input: Option<u64>,
     output: Option<u64>,
     request_started: Option<Instant>,
+    /// When the provider last reported output tokens. The rate is measured to
+    /// this instant, not to the render/turn-end clock: time spent after the
+    /// stream (tool execution, UI work) is not generation time, and repainting
+    /// between usages must not make the shown rate decay.
+    last_output_observed: Option<Instant>,
     observed_output: bool,
     final_rate: Option<f64>,
 }
@@ -86,11 +91,12 @@ impl RequestUsage {
         usage.input = None;
         usage.output = None;
         usage.request_started = Some(now);
+        usage.last_output_observed = None;
         usage.observed_output = false;
         usage.final_rate = None;
     }
 
-    pub(super) fn observe(&self, report: &Value, wire: ProviderKind, _now: Instant) {
+    pub(super) fn observe(&self, report: &Value, wire: ProviderKind, now: Instant) {
         let (input, output) = counts(report, wire);
         let mut usage = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(input) = input {
@@ -99,6 +105,7 @@ impl RequestUsage {
         if let Some(output) = output {
             usage.output = Some(usage.output.unwrap_or(0).max(output));
             usage.observed_output = true;
+            usage.last_output_observed = Some(now);
         }
         if let Some(input) = usage.input {
             usage.used = Some(input.saturating_add(usage.output.unwrap_or(0)));
@@ -112,7 +119,8 @@ impl RequestUsage {
         } else if usage.observed_output {
             match (usage.request_started, usage.output) {
                 (Some(started), Some(output)) => {
-                    let elapsed = now.saturating_duration_since(started);
+                    let measured_to = usage.last_output_observed.unwrap_or(now);
+                    let elapsed = measured_to.saturating_duration_since(started);
                     (elapsed.as_secs_f64() >= 0.1).then_some(output as f64 / elapsed.as_secs_f64())
                 }
                 _ => None,
@@ -197,6 +205,7 @@ mod tests {
         assert_eq!(usage.snapshot(second), (Some(1_000_070), Some(20.0)));
 
         usage.begin_request(second);
+        let third = second + std::time::Duration::from_secs(3);
         usage.observe(
             &json!({
                 "prompt_tokens":30,
@@ -204,15 +213,32 @@ mod tests {
                 "prompt_tokens_details":{"cached_tokens":10}
             }),
             ProviderKind::OpenAiChat,
-            second,
+            third,
         );
-        assert_eq!(usage.snapshot(second), (Some(42), None));
-        let third = second + std::time::Duration::from_secs(3);
         assert_eq!(usage.snapshot(third), (Some(42), Some(4.0)));
         usage.finish(third);
         assert_eq!(
             usage.snapshot(second + std::time::Duration::from_secs(13)),
             (Some(42), Some(4.0))
+        );
+    }
+
+    /// A new request must clear the previous turn's pinned rate and observation
+    /// state, or the footer keeps showing the old speed for the new turn.
+    #[test]
+    fn begin_request_clears_a_pinned_rate_and_restarts_the_window() {
+        let usage = RequestUsage::default();
+        let start = Instant::now();
+        usage.begin_request(start);
+        let end = start + std::time::Duration::from_secs(1);
+        usage.observe(&json!({"output_tokens":10}), ProviderKind::Anthropic, end);
+        usage.finish(end);
+        assert_eq!(usage.snapshot(end).1, Some(10.0));
+        usage.begin_request(end);
+        assert_eq!(
+            usage.snapshot(end).1,
+            None,
+            "the pinned rate belongs to the previous request"
         );
     }
 
@@ -223,12 +249,12 @@ mod tests {
         let band = RequestFooter::new("Balance", ProviderKind::Anthropic);
         let start = Instant::now();
         band.usage.begin_request(start);
+        let finished = start + std::time::Duration::from_secs(2);
         band.usage.observe(
             &json!({"input_tokens":7,"output_tokens":6}),
             ProviderKind::Anthropic,
-            start,
+            finished,
         );
-        let finished = start + std::time::Duration::from_secs(2);
         band.usage.finish(finished);
 
         // Before the commit the idle footer is the untouched default: `—`.

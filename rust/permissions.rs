@@ -185,7 +185,6 @@ pub enum PathSafetyPattern {
     /// `.claudex/{commands,agents,skills}` directory (`isClaudeConfigFilePath`,
     /// `:225-241`), caught by the middle loop of `checkPathSafetyForAutoEdit`
     /// (`:641-650`).
-    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     ClaudeConfig,
     /// A leading `\\` or `//` on a WRITE subject, caught by
     /// `isDangerousFilePathToAutoEdit` (`filesystem.ts:440-444`, reported by the
@@ -3008,10 +3007,11 @@ pub(crate) fn file_subject_path_safety_block(
     }
     // The write path runs `checkPathSafetyForAutoEdit`'s loops in their legacy
     // order (`filesystem.ts:630-661`): the battery first — so on Windows
-    // `//host/share` gets the suspicious-pattern text — and only then
-    // `isDangerousFilePathToAutoEdit`. Its leading-shape test (`:442`) is the
-    // first branch of that function, so it is not tested separately here any
-    // more; the whole predicate runs at once, over every path.
+    // `//host/share` gets the suspicious-pattern text — then
+    // `isClaudeConfigFilePath`, and only then `isDangerousFilePathToAutoEdit`.
+    // The dangerous predicate's leading-shape test (`:442`) is its first
+    // branch, so it is not tested separately here; the whole predicate runs at
+    // once, over every path.
     for path in &paths {
         if has_suspicious_windows_path_pattern(path, platform_windows, platform_wsl) {
             return Some(PathSafetyBlock {
@@ -3020,8 +3020,24 @@ pub(crate) fn file_subject_path_safety_block(
             });
         }
     }
-    // `isClaudeConfigFilePath` sits between these two loops in legacy
-    // (`:641-650`); it is a separate gap and is not ported here.
+    // `isClaudeConfigFilePath` (`filesystem.ts:641-650`). Leaving this loop out
+    // let a Write/Edit to `~/.doge/settings.json`, a `--settings` file or a
+    // project `.claudex/{commands,agents,skills}` entry fall through to the
+    // grant/acceptEdits baseline and be auto-approved: those paths are missing
+    // from the dangerous-directory battery (`.claudex`, `settings.json` under
+    // the config home), so no later check caught them. The mid-pipeline
+    // position is load-bearing: a deny rule already won above, and the ask is
+    // ahead of the ask rules and the mode allow.
+    let settings_files = claude_config_settings_files(roots);
+    let project_dirs = claude_config_project_dirs(roots);
+    for path in &paths {
+        if is_claude_config_path(path, &settings_files, &project_dirs) {
+            return Some(PathSafetyBlock {
+                access,
+                pattern: PathSafetyPattern::ClaudeConfig,
+            });
+        }
+    }
     for path in &paths {
         if is_dangerous_file_path_to_auto_edit(path, roots, platform_windows) {
             return Some(PathSafetyBlock {
@@ -3230,7 +3246,12 @@ fn gitignore_regex_body(pattern: &str) -> Option<String> {
                 index += 1;
             }
             '[' => {
-                let close = body[index + 1..].chars().position(|c| c == ']');
+                // `index` is a CHAR index into `chars`; slicing `body` (a
+                // `&str`) with it would use a byte index and panic whenever a
+                // preceding non-ASCII character makes the two disagree (a rule
+                // like `中[ab].txt` would abort the permission check). Scan the
+                // char vector instead, exactly as the class is read from it.
+                let close = chars[index + 1..].iter().position(|c| *c == ']');
                 match close {
                     Some(offset) => {
                         let inner: String = chars[index + 1..index + 1 + offset].iter().collect();
@@ -7659,6 +7680,15 @@ mod tests {
             ("file?.txt", "C:/project/file12.txt", false),
             ("[ab].txt", "C:/project/a.txt", true),
             ("[ab].txt", "C:/project/c.txt", false),
+            // A character class after a non-ASCII character. The matcher used
+            // to slice its byte string with a CHAR index, so these rules
+            // panicked before reaching the class (a 3- or 4-byte character
+            // makes `index + 1` land inside it). `ignore` is byte-agnostic
+            // here, so the class semantics are the same as the ASCII rows.
+            ("中[ab].txt", "C:/project/中a.txt", true),
+            ("中[ab].txt", "C:/project/中c.txt", false),
+            ("📁[ab].txt", "C:/project/📁b.txt", true),
+            ("é[ab].txt", "C:/project/éa.txt", true),
             // Outside the pattern's root, or escaping it, cannot match.
             ("secrets/**", "C:/Users/dev/secrets/x.txt", false),
             ("secrets/**", "../outside/x.txt", false),
@@ -8556,12 +8586,23 @@ mod tests {
                     PermissionOutcome::NeedsApproval,
                     "{path:?} auto-edited under {mode:?} with a Write grant: legacy forces manual approval (filesystem.ts:1302-1338)"
                 );
+                // `.claude/settings.json` is caught by the middle
+                // `isClaudeConfigFilePath` loop (`:641-650`), which runs before
+                // the dangerous-file loop and renders its own sentence; the
+                // others reach the sensitive-file text (`:657`).
+                let expected = if path == ".claude/settings.json" {
+                    format!(
+                        "Claude requested permissions to write to {path}, but you haven't granted it yet."
+                    )
+                } else {
+                    format!(
+                        "Claude requested permissions to edit {path} which is a sensitive file."
+                    )
+                };
                 assert_eq!(
                     decision.message("Write", Some(&subject.input)),
-                    Some(format!(
-                        "Claude requested permissions to edit {path} which is a sensitive file."
-                    )),
-                    "the dangerous-file text must be legacy's, verbatim (`filesystem.ts:657`)"
+                    Some(expected),
+                    "the path-safety text must be legacy's, verbatim"
                 );
             }
             // The same mode must still auto-allow an ordinary path, and must
@@ -8578,6 +8619,53 @@ mod tests {
                     "{path:?} was blocked under {mode:?}: the port is over-firing"
                 );
             }
+        }
+    }
+
+    /// The middle `isClaudeConfigFilePath` loop (`filesystem.ts:641-650`) is a
+    /// write-only check that the dangerous-directory battery does NOT subsume:
+    /// `.claudex` is absent from `DANGEROUS_DIRECTORIES` and `foo.md` from
+    /// `DANGEROUS_FILES`, so without the middle loop these writes fell through
+    /// to the grant/`acceptEdits` allow. The settings-file arm is covered by the
+    /// `.claude/settings.json` row above; this test pins the config-directory
+    /// arm, which no other check reaches.
+    #[test]
+    fn a_project_claude_config_write_asks_even_under_accept_edits() {
+        let context = PermissionContext::default();
+        let write = |path: &str| call("Write", serde_json::json!({"file_path": path}));
+        for mode in [
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+            PermissionMode::Auto,
+        ] {
+            let granted = Permissions::for_mode(mode)
+                .with_file_roots(probe_roots())
+                .with_grants(["Write".to_owned(), "Edit".to_owned()]);
+            for path in [".claudex/agents/reviewer.md", ".claudex/commands/run.md"] {
+                let subject = write(path);
+                let decision = granted.decide_call(&subject, &context);
+                assert_eq!(
+                    decision.outcome(),
+                    PermissionOutcome::NeedsApproval,
+                    "{path:?} was auto-edited under {mode:?}: the config-directory \
+                     safety block is missing"
+                );
+                assert_eq!(
+                    decision.message("Write", Some(&subject.input)),
+                    Some(format!(
+                        "Claude requested permissions to write to {path}, but you haven't granted it yet."
+                    )),
+                    "the Claude-config text must be legacy's, verbatim \
+                     (`filesystem.ts:646`)"
+                );
+            }
+            // The same mode still auto-allows an ordinary project file.
+            assert_eq!(
+                granted
+                    .decide_call(&write("src/main.rs"), &context)
+                    .outcome(),
+                PermissionOutcome::Allow
+            );
         }
     }
 

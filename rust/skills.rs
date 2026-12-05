@@ -4706,7 +4706,7 @@ pub fn bundled_definitions() -> Vec<BundledDefinition> {
         BundledDefinition {
             skill: BundledSkill {
                 name: "keybindings-help",
-                description: "Use when the user wants to customize keyboard shortcuts, rebind keys, add chord bindings, or modify ~/.doge/keybindings.json. Examples: \"rebind ctrl+s\", \"add a chord shortcut\", \"change the submit key\", \"customize keybindings\".",
+                description: "Use when the user wants to customize keyboard shortcuts, rebind keys, add chord bindings, or modify ~/.claudex/keybindings.json. Examples: \"rebind ctrl+s\", \"add a chord shortcut\", \"change the submit key\", \"customize keybindings\".",
                 argument_hint: None,
                 allowed_tools: &["Read"],
                 user_invocable: false,
@@ -5395,8 +5395,8 @@ You will use the AskUserQuestion to understand what the user wants to automate. 
 - If you think the skill will require arguments, suggest arguments based on what you observed. Make sure you understand what someone would need to provide.
 - If it's not clear, ask if this skill should run inline (in the current conversation) or forked (as a sub-agent with its own context). Forked is better for self-contained tasks that don't need mid-process user input; inline is better when the user wants to steer mid-process.
 - Ask where the skill should be saved. Suggest a default based on context (repo-specific workflows → repo, cross-repo personal workflows → user). Options:
-  - **This repo** (`.doge/skills/<name>/SKILL.md`) — for workflows specific to this project
-  - **Personal** (`~/.doge/skills/<name>/SKILL.md`) — follows you across all repos
+  - **This repo** (`.claudex/skills/<name>/SKILL.md`) — for workflows specific to this project
+  - **Personal** (`~/.claudex/skills/<name>/SKILL.md`) — follows you across all repos
 
 **Round 3: Breaking down each step**
 For each major step, if it's not glaringly obvious, ask:
@@ -5659,7 +5659,7 @@ fn render_claude_api(arguments: &str) -> String {
 /// `keybindings.ts:149-290`. GAP: the generated reserved-shortcut list and the
 /// contexts/actions tables come from `src/keybindings/*` source-of-truth arrays
 /// that are not ported; only the static sections are rendered.
-pub const KEYBINDINGS_INTRO: &str = "# Keybindings Skill\n\nCreate or modify `~/.doge/keybindings.json` to customize keyboard shortcuts.\n\n## CRITICAL: Read Before Write\n\n**Always read `~/.doge/keybindings.json` first** (it may not exist yet). Merge changes with existing bindings — never replace the entire file.\n\n- Use **Edit** tool for modifications to existing files\n- Use **Write** tool only if the file does not exist yet";
+pub const KEYBINDINGS_INTRO: &str = "# Keybindings Skill\n\nCreate or modify `~/.claudex/keybindings.json` to customize keyboard shortcuts.\n\n## CRITICAL: Read Before Write\n\n**Always read `~/.claudex/keybindings.json` first** (it may not exist yet). Merge changes with existing bindings — never replace the entire file.\n\n- Use **Edit** tool for modifications to existing files\n- Use **Write** tool only if the file does not exist yet";
 
 pub const KEYBINDINGS_KEYSTROKE_SYNTAX: &str = "## Keystroke Syntax\n\n**Modifiers** (combine with `+`):\n- `ctrl` (alias: `control`)\n- `alt` (aliases: `opt`, `option`) — note: `alt` and `meta` are identical in terminals\n- `shift`\n- `meta` (aliases: `cmd`, `command`)\n\n**Special keys**: `escape`/`esc`, `enter`/`return`, `tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`\n\n**Chords**: Space-separated keystrokes, e.g. `ctrl+k ctrl+s` (1-second timeout between keystrokes)\n\n**Examples**: `ctrl+shift+p`, `alt+enter`, `ctrl+k ctrl+n`";
 
@@ -5777,9 +5777,9 @@ Choose the appropriate file based on scope:
 
 | File | Scope | Git | Use For |
 |------|-------|-----|---------|
-| `~/.doge/settings.json` | Global | N/A | Personal preferences for all projects |
-| `.doge/settings.json` | Project | Commit | Team-wide hooks, permissions, plugins |
-| `.doge/settings.local.json` | Project | Gitignore | Personal overrides for this project |
+| `~/.claudex/settings.json` | Global | N/A | Personal preferences for all projects |
+| `.claudex/settings.json` | Project | Commit | Team-wide hooks, permissions, plugins |
+| `.claudex/settings.local.json` | Project | Gitignore | Personal overrides for this project |
 
 Settings load in order: user → project → local (later overrides earlier).
 
@@ -5990,7 +5990,7 @@ Hooks can return JSON to control behavior:
       "matcher": "Bash",
       "hooks": [{
         "type": "command",
-        "command": "jq -r '.tool_input.command' >> ~/.doge/bash-log.txt"
+        "command": "jq -r '.tool_input.command' >> ~/.claudex/bash-log.txt"
       }]
     }]
   }
@@ -6040,7 +6040,7 @@ Given an event, matcher, target file, and desired behavior, follow this flow. Ea
 
    Check exit code AND side effect (file actually formatted, test actually ran). If it fails you get a real error — fix (wrong package manager? tool not installed? jq path wrong?) and retest. Once it works, wrap with `2>/dev/null || true` (unless the user wants a blocking check).
 
-4. **Write the JSON.** Merge into the target file (schema shape in the "Hook Structure" section above). If this creates `.doge/settings.local.json` for the first time, add it to .gitignore — the Write tool doesn't auto-gitignore it.
+4. **Write the JSON.** Merge into the target file (schema shape in the "Hook Structure" section above). If this creates `.claudex/settings.local.json` for the first time, add it to .gitignore — the Write tool doesn't auto-gitignore it.
 
 5. **Validate syntax + schema in one shot:**
 
@@ -6054,7 +6054,7 @@ Given an event, matcher, target file, and desired behavior, follow this flow. Ea
 
    **Always clean up** — revert the violation, strip the sentinel prefix — whether the proof passed or failed.
 
-   **If proof fails but pipe-test passed and `jq -e` passed**: the settings watcher isn't watching `.doge/` — it only watches directories that had a settings file when this session started. The hook is written correctly. Tell the user to open `/hooks` once (reloads config) or restart — you can't do this yourself; `/hooks` is a user UI menu and opening it ends this turn.
+   **If proof fails but pipe-test passed and `jq -e` passed**: the settings watcher isn't watching `.claudex/` — it only watches directories that had a settings file when this session started. The hook is written correctly. Tell the user to open `/hooks` once (reloads config) or restart — you can't do this yourself; `/hooks` is a user UI menu and opening it ends this turn.
 
 7. **Handoff.** Tell the user the hook is live (or needs `/hooks`/restart per the watcher caveat). Point them at `/hooks` to review, edit, or disable it later. The UI only shows "Ran N hooks" if a hook errors or is slow — silent success is invisible by design.
 "#;

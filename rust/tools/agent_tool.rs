@@ -1196,10 +1196,33 @@ fn looks_like_agent_id(value: &str) -> bool {
     if let Some(rest) = value.strip_prefix("agent-") {
         return hex(rest, 32);
     }
-    if let Some(rest) = value.strip_prefix('a') {
-        return hex(rest, 16);
+    let Some(rest) = value.strip_prefix('a') else {
+        return false;
+    };
+    if hex(rest, 16) {
+        return true;
     }
-    false
+    // The legacy CLI's labelled form is `a-<label>-<16 hex>`; a transcript
+    // written by it must still route to the resume branch, or SendMessage
+    // silently falls through to the teammate mailbox and the agent never sees
+    // the message. The separator is required, and the label between it and
+    // the hex suffix cannot be empty (`a--<hex>` is not an id).
+    let Some(rest) = rest.strip_prefix('-') else {
+        return false;
+    };
+    match rest.rsplit_once('-') {
+        Some((label, suffix)) => {
+            // The label is model-controlled (SendMessage `to`) and reaches
+            // path construction, so keep it to the legacy alphabet: letters,
+            // digits, '_' and '-'. No dots or separators.
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+                && hex(suffix, 16)
+        }
+        None => false,
+    }
 }
 
 /// The parent thread's replacement map, read from the Rust-native session file
@@ -2231,6 +2254,23 @@ mod tests {
             "Grep".to_owned()
         ]));
         assert!(!can_read_output_file(&[]));
+    }
+
+    /// Legacy's agent ids may carry a label before the hex suffix
+    /// (`a<label>-<16 hex>`). Those transcripts must still be resumable; only
+    /// exact id shapes reach the in-process resume branch, so rejecting the
+    /// labelled form silently downgrades SendMessage to the mailbox path.
+    #[test]
+    fn labelled_legacy_agent_ids_route_to_the_resume_branch() {
+        assert!(looks_like_agent_id("a0123456789abcdef"));
+        assert!(looks_like_agent_id("a-worker-0123456789abcdef"));
+        assert!(looks_like_agent_id("a-api-tester-0123456789abcdef"));
+        assert!(looks_like_agent_id(&format!("agent-{}", "a".repeat(32))));
+        assert!(!looks_like_agent_id("a-worker"));
+        assert!(!looks_like_agent_id("a-0123456789abcde"));
+        assert!(!looks_like_agent_id("a--0123456789abcdef"));
+        assert!(!looks_like_agent_id("worker-0123456789abcdef"));
+        assert!(!looks_like_agent_id("agent-not-hex"));
     }
 
     /// Input validation is the agent domain's parser, whose text reaches the

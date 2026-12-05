@@ -1071,7 +1071,15 @@ pub fn kill_in_process_teammate(
     });
     // `setTimeout(evictTerminalTask.bind(null, taskId, setAppState),
     // STOPPED_DISPLAY_MS)` (`:316-319`): deferred, so the record survives the
-    // 3s "stopped" display window.
+    // "stopped" display window and is then removed. A detached timer matches
+    // legacy's handle and does not require a consumer to notice the field.
+    let evict_id = task_id.to_owned();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(
+            super::state::STOPPED_DISPLAY_MS,
+        ));
+        evict_terminal_task(&evict_id);
+    });
     true
 }
 
@@ -1526,8 +1534,12 @@ pub fn run_in_process_teammate(
         task.work_abort = AbortHandle::new();
         true
     });
-    evict_terminal_task(task_id);
     if !already_terminal {
+        // A kill already owns this record and asked its consumer to evict it
+        // after `STOPPED_DISPLAY_MS`. Evicting here would erase the "stopped"
+        // row before that window opens, so only the path that claims the
+        // Running status may remove it.
+        evict_terminal_task(task_id);
         emit(SdkTaskTerminated {
             task_id: task_id.to_owned(),
             status: "completed".to_owned(),
@@ -1599,8 +1611,13 @@ fn fail_in_process_teammate(
         task.work_abort = AbortHandle::new();
         true
     });
-    evict_terminal_task(task_id);
     if !already_terminal {
+        // The kill path claimed this task and already emitted its "stopped"
+        // bookend plus a deferred eviction. Reusing that record here would send
+        // the leader a "failed" idle notification for a teammate it stopped and
+        // remove the terminal row the kill intended to show for
+        // `STOPPED_DISPLAY_MS`.
+        evict_terminal_task(task_id);
         emit(SdkTaskTerminated {
             task_id: task_id.to_owned(),
             status: "failed".to_owned(),
@@ -1608,19 +1625,18 @@ fn fail_in_process_teammate(
             summary: Some(identity.agent_id.clone()),
             evict_after_ms: None,
         });
+        send_idle_notification(
+            store,
+            &identity.agent_name,
+            identity.color.as_deref(),
+            &identity.team_name,
+            Some("failed"),
+            None,
+            None,
+            Some("failed"),
+            Some(&error),
+        );
     }
-
-    send_idle_notification(
-        store,
-        &identity.agent_name,
-        identity.color.as_deref(),
-        &identity.team_name,
-        Some("failed"),
-        None,
-        None,
-        Some("failed"),
-        Some(&error),
-    );
 
     RunnerResult {
         success: false,
@@ -2682,6 +2698,82 @@ mod tests {
         assert_eq!(
             payload.get("failureReason").and_then(Json::as_str),
             Some("model exploded")
+        );
+    }
+
+    /// A kill that lands while a turn is executing claims the record and asks
+    /// its consumer to evict it after `STOPPED_DISPLAY_MS`. The runner's own
+    /// completion tail must not then flip it to `completed`, emit a second
+    /// bookend, or remove the row the kill is meant to display.
+    #[test]
+    fn a_concurrent_kill_owns_the_completion_path_and_its_eviction() {
+        let _registry = registry_guard();
+        clear_task_registry();
+        let (_dir, store) = store();
+        let config = runner_config("tester");
+        let task_id = config.task_id.clone();
+        let kill_id = task_id.clone();
+        let mut executor = scripted(move |_turn, _request| {
+            assert!(kill_in_process_teammate(&kill_id, None, None, &mut |_| {}));
+            Ok(Vec::new())
+        });
+        let mut events = Vec::new();
+        let result = run_in_process_teammate(
+            &store,
+            &config,
+            &mut executor,
+            &mut TurnLoopOptions {
+                poll_interval: Duration::ZERO,
+                ..Default::default()
+            },
+            &mut |event| events.push(event),
+        );
+
+        assert!(result.success, "no turn failed; the kill ended the loop");
+        assert!(
+            events.is_empty(),
+            "the kill already emitted its stopped bookend: {events:?}"
+        );
+        let task = get_task(&task_id).expect("the kill's deferred eviction owns the record");
+        assert_eq!(task.status, TaskStatus::Killed);
+    }
+
+    /// The `catch` tail must not turn a kill into a `failed` record plus a
+    /// leader-visible failure notification. The kill path already claimed the
+    /// task; the error that ended the turn is a consequence of the stop.
+    #[test]
+    fn a_concurrent_kill_suppresses_the_failure_notification() {
+        let _registry = registry_guard();
+        clear_task_registry();
+        let (_dir, store) = store();
+        let config = runner_config("tester");
+        let task_id = config.task_id.clone();
+        let kill_id = task_id.clone();
+        let mut executor = scripted(move |_turn, _request| {
+            assert!(kill_in_process_teammate(&kill_id, None, None, &mut |_| {}));
+            Err("model exploded".to_owned())
+        });
+        let mut events = Vec::new();
+        let result = run_in_process_teammate(
+            &store,
+            &config,
+            &mut executor,
+            &mut TurnLoopOptions::default(),
+            &mut |event| events.push(event),
+        );
+
+        assert!(!result.success);
+        assert!(
+            events.is_empty(),
+            "only the kill emits a bookend: {events:?}"
+        );
+        assert_eq!(
+            get_task(&task_id).expect("still registered").status,
+            TaskStatus::Killed
+        );
+        assert!(
+            store.read_mailbox(TEAM_LEAD_NAME, "alpha").is_empty(),
+            "a killed teammate must not send the leader a failed idle notification"
         );
     }
 

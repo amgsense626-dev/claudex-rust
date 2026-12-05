@@ -434,12 +434,20 @@ fn control_lines(width: u16, can_switch_source: bool, theme: &Theme) -> Vec<Line
     let mut lines = Vec::new();
     let mut row = String::new();
     for &(key, _, compact) in actions {
-        let label = if compact.len() <= room { compact } else { key };
-        if label.len() > room {
+        // Measure in cells, matching every other width decision here. The
+        // labels are ASCII today, so this is not a visible change, but wiring a
+        // localized label through this loop must not let it overrun the pane.
+        let label = if Span::raw(compact).width() <= room {
+            compact
+        } else {
+            key
+        };
+        let label_width = Span::raw(label).width();
+        if label_width > room {
             continue;
         }
         if !row.is_empty() {
-            if Span::raw(row.as_str()).width() + 3 + label.len() <= room {
+            if Span::raw(row.as_str()).width() + 3 + label_width <= room {
                 row.push_str(" · ");
             } else {
                 lines.push(Line::from(Span::styled(std::mem::take(&mut row), style)));
@@ -1036,7 +1044,20 @@ fn two_column(
             Span::styled(value.to_owned(), value_style),
         ])
     };
-    if width >= 64 {
+    // The wide layout reserves a 34-cell left column. A long favorite-model
+    // id (a router-qualified or 1M-suffixed id is easily 30+ cells) pushes
+    // `used` past that reservation, so the right-hand pair no longer starts at
+    // a fixed column and can run past `width`, where the dialog's Paragraph
+    // clips it. Fit the whole row first and fall back to the stacked form —
+    // the same layout used below 64 columns — instead of hiding a value.
+    let left_used = left.map_or(2, |(label, value)| {
+        2 + Span::raw(label).width() + 1 + Span::raw(value).width()
+    });
+    let right_used = Span::raw(right.0).width() + 1 + Span::raw(right.1).width();
+    // The right pair starts at 34, or one cell past a longer left value so
+    // the two columns can never be glued together.
+    let right_start = (left_used + 1).max(34);
+    if width >= 64 && right_start + right_used <= width {
         let mut spans = Vec::new();
         let mut used = 2usize;
         match left {
@@ -1052,7 +1073,7 @@ fn two_column(
             }
             None => spans.push(Span::raw("  ")),
         }
-        spans.push(Span::raw(" ".repeat(34usize.saturating_sub(used))));
+        spans.push(Span::raw(" ".repeat(right_start.saturating_sub(used))));
         spans.push(Span::raw(right.0.to_owned()));
         spans.push(Span::raw(" "));
         spans.push(Span::styled(right.1.to_owned(), value_style));
@@ -1074,7 +1095,15 @@ fn heatmap_lines(
     today: NaiveDate,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let weeks = width.saturating_sub(4).clamp(10, 52);
+    // Every day row is `"  "` + a four-column day label + one column per week
+    // (the month line and the legend reserve the same six-column gutter), so
+    // the grid must budget SIX cells for that gutter. Reserving four made the
+    // row two cells wider than the pane at 14–56 columns, and the dialog's
+    // Paragraph silently clipped the newest two weeks off the right edge.
+    let weeks = width.saturating_sub(6).min(52);
+    if weeks == 0 {
+        return Vec::new();
+    }
     let start = today
         - Duration::days(
             i64::from(today.weekday().num_days_from_sunday()) + (weeks as i64 - 1) * 7,
@@ -1150,17 +1179,20 @@ fn heatmap_lines(
         lines.push(Line::from(spans));
     }
     lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::raw("      Less "),
-        Span::styled("░".to_owned(), claude),
-        Span::raw(" "),
-        Span::styled("▒".to_owned(), claude),
-        Span::raw(" "),
-        Span::styled("▓".to_owned(), claude),
-        Span::raw(" "),
-        Span::styled("█".to_owned(), claude),
-        Span::raw(" More"),
-    ]));
+    // The legend is 23 cells; below that it would overrun the pane.
+    if width >= 23 {
+        lines.push(Line::from(vec![
+            Span::raw("      Less "),
+            Span::styled("░".to_owned(), claude),
+            Span::raw(" "),
+            Span::styled("▒".to_owned(), claude),
+            Span::raw(" "),
+            Span::styled("▓".to_owned(), claude),
+            Span::raw(" "),
+            Span::styled("█".to_owned(), claude),
+            Span::raw(" More"),
+        ]));
+    }
     lines
 }
 
@@ -1722,6 +1754,27 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_grids_fit_the_six_cell_gutter() {
+        // The rendered frame clips silently, so the buffer-based
+        // `every_width_is_respected` cannot see a line that overruns. Check the
+        // logical heatmap rows directly: the day rows are a six-cell gutter
+        // plus one cell per week, and a four-cell budget pushed the newest two
+        // weeks past the right edge at common widths.
+        let daily = fixture().daily_activity;
+        let today = Utc::now().date_naive();
+        for width in [24usize, 30, 40, 46, 56, 60, 80] {
+            let lines = heatmap_lines(&daily, width, today, &Theme::default());
+            for line in &lines {
+                assert!(
+                    line.width() <= width,
+                    "width={width}: {:?}",
+                    line_text(line)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn two_column_rows_align_by_cells_for_wide_glyph_values() {
         let style = Style::default();
         let column = |line: &Line<'static>, needle: &str| {
@@ -1748,6 +1801,48 @@ mod tests {
             column(&cjk[0], "Total tokens:"),
             "a wide-glyph value must not move the right-hand column: {:?}",
             line_text(&cjk[0])
+        );
+    }
+
+    #[test]
+    fn long_favorite_model_stacks_instead_of_clipping_the_right_column() {
+        // A router-qualified 1M id is long enough that the fixed 34-cell left
+        // column cannot hold it at 64 columns; the wide layout used to push
+        // "Total tokens:" past the pane, where the Paragraph clipped it. The
+        // stacked form keeps both values visible and every row inside `width`.
+        let long = "anthropic/claude-sonnet-4-6[1m]";
+        let lines = two_column(
+            Some(("Favorite model:", long)),
+            ("Total tokens:", "12.3M"),
+            64,
+            Style::default(),
+            Style::default(),
+        );
+        assert_eq!(lines.len(), 2, "the row must stack: {lines:?}");
+        let text = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Favorite model:"), "{text}");
+        assert!(text.contains(long), "{text}");
+        assert!(text.contains("Total tokens:"), "{text}");
+        assert!(text.contains("12.3M"), "{text}");
+        for line in &lines {
+            assert!(
+                line.width() <= 64,
+                "a stacked row must fit the pane: {:?}",
+                line_text(line)
+            );
+        }
+
+        // A short value still shares the row while it fits.
+        assert_eq!(
+            two_column(
+                Some(("Favorite model:", "ab")),
+                ("Total tokens:", "12.3M"),
+                120,
+                Style::default(),
+                Style::default(),
+            )
+            .len(),
+            1
         );
     }
 

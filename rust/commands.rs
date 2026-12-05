@@ -973,8 +973,16 @@ pub fn mcp_add_server(args: &[String]) -> Result<String> {
     if crate::chrome::is_claude_in_chrome_mcp_server(&name) {
         bail!("Cannot add MCP server \"{name}\": this name is reserved.");
     }
-    let separator = args.iter().position(|value| value == "--");
-    let command_index = separator.map_or(2, |index| index + 1);
+    // `--` separates the server name from the command only in the documented
+    // position (`<config> <NAME> -- <COMMAND>`). Searching for it anywhere in
+    // the tail treated a later `--` intended for the child command (for
+    // example `node script.js -- --flag`) as the separator and replaced the
+    // real command with `--flag`.
+    let command_index = if args.get(2).map(String::as_str) == Some("--") {
+        3
+    } else {
+        2
+    };
     let command = args
         .get(command_index)
         .filter(|value| !value.is_empty() && *value != "--")
@@ -7535,7 +7543,16 @@ fn worktree_command(args: &GenericArgs) -> Result<()> {
         }
         Some("rm") if (2..=3).contains(&args.args.len()) => {
             let repository = std::env::current_dir()?;
-            let force = args.args.get(2).map(String::as_str) == Some("--force");
+            // A third token is the documented `--force`; anything else used to
+            // be silently dropped, removing the worktree without the flag the
+            // user thought they passed.
+            let force = match args.args.get(2).map(String::as_str) {
+                None => false,
+                Some("--force") => true,
+                Some(other) => {
+                    bail!("usage: claudex worktree rm <NAME> [--force] (unknown option {other})")
+                }
+            };
             let worktree = crate::lifecycle::remove_worktree(&repository, &args.args[1], force)?;
             println!("removed worktree {}", worktree.path.display());
             Ok(())
@@ -13491,7 +13508,11 @@ fn comparison_keys(path: &std::path::Path) -> Vec<String> {
 }
 
 fn path_is_within(path: &std::path::Path, root: &std::path::Path) -> bool {
-    let separator = b'\\';
+    // `comparison_key` keeps the host separator (`\` on Windows after its
+    // normalisation, `/` elsewhere), so the boundary check must use the same
+    // one; a hard-coded backslash made every nested directory on Unix look
+    // outside its working directory.
+    let separator = std::path::MAIN_SEPARATOR as u8;
     let roots = comparison_keys(root);
     comparison_keys(path).iter().any(|candidate| {
         roots.iter().any(|root| {
@@ -27161,6 +27182,31 @@ mod tests {
     }
 
     #[test]
+    fn mcp_add_only_treats_the_documented_separator_as_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("mcp.json");
+        std::fs::write(&config, r#"{"mcpServers":{}}"#).expect("seed config");
+        let args = vec![
+            config.to_string_lossy().into_owned(),
+            "server".to_owned(),
+            "node".to_owned(),
+            "script.js".to_owned(),
+            "--".to_owned(),
+            "--flag".to_owned(),
+        ];
+        mcp_add_server(&args).expect("the command's own -- is an argument");
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).expect("config"))
+                .expect("valid json");
+        let server = &value["mcpServers"]["server"];
+        assert_eq!(server["command"], "node");
+        assert_eq!(
+            server["args"],
+            serde_json::json!(["script.js", "--", "--flag"])
+        );
+    }
+
+    #[test]
     fn attribution_extraction_matches_legacy_settings_axes() {
         let environment = AttributionEnvironment {
             user_type: None,
@@ -30156,6 +30202,27 @@ mod tests {
             })
             .starts_with("Added ")
         );
+    }
+
+    #[test]
+    fn worktree_rm_rejects_an_unknown_third_argument() {
+        let error = worktree_command(&GenericArgs {
+            args: vec!["rm".to_owned(), "name".to_owned(), "--bogus".to_owned()],
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown option --bogus"), "{error}");
+    }
+
+    #[test]
+    fn path_containment_uses_the_host_separator() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let child = parent.join("child");
+        let sibling_prefix = root.path().join("parently");
+        assert!(path_is_within(&child, &parent));
+        assert!(path_is_within(&parent, &parent));
+        assert!(!path_is_within(&sibling_prefix, &parent));
     }
 
     #[test]

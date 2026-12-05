@@ -203,15 +203,19 @@ pub fn get_parent_session_id() -> String {
 
 /// `isTeammate()` (`teammate.ts:125-131`): an in-process context, or BOTH an
 /// agent id and a team name.
+///
+/// The two readers are used rather than just the dynamic context because a
+/// pane-spawned (out-of-process) teammate has no in-process/dynamic context at
+/// all: its identity arrives as `CLAUDE_CODE_AGENT_ID` /
+/// `CLAUDE_CODE_TEAM_NAME` (`spawnUtils.ts`'s identity flags become the env
+/// pair), and [`get_agent_id`]/[`get_team_name`] are what see it. Checking the
+/// context alone reported every process-based teammate as a non-teammate.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_teammate() -> bool {
     if is_in_process_teammate() {
         return true;
     }
-    match get_dynamic_team_context() {
-        Some(context) => !context.agent_id.is_empty() && !context.team_name.is_empty(),
-        None => false,
-    }
+    !get_agent_id().is_empty() && !get_team_name(None).is_empty()
 }
 
 /// `isPlanModeRequired()` (`teammate.ts:149-156`), whose last resort is
@@ -568,7 +572,10 @@ pub fn build_spawn_inherited_cli_flags(
 /// forwarded explicitly. The order is load-bearing: the generated `env A=1 B=2`
 /// prefix is compared in tests and appears verbatim in the pane command.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-pub const TEAMMATE_ENV_VARS: [&str; 17] = [
+pub const TEAMMATE_ENV_VARS: [&str; 19] = [
+    // The pane passes identity on the CLI, but a nested child inherits these.
+    "CLAUDE_CODE_AGENT_ID",
+    "CLAUDE_CODE_TEAM_NAME",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
@@ -982,7 +989,12 @@ mod tests {
 
     #[test]
     fn dynamic_context_readers_follow_the_priority_order() {
+        let _serial = crate::test_support::process_env_guard();
         let _guard = identity_guard();
+        let _env = crate::test_support::EnvGuard::remove(&[
+            super::super::AGENT_ID_ENV_VAR,
+            super::super::TEAM_NAME_ENV_VAR,
+        ]);
         clear_all_identity();
         assert_eq!(get_agent_id(), env_or_empty(super::super::AGENT_ID_ENV_VAR));
         assert!(!is_teammate(), "no context means not a teammate");
@@ -1024,7 +1036,12 @@ mod tests {
 
     #[test]
     fn is_teammate_requires_both_id_and_team() {
+        let _serial = crate::test_support::process_env_guard();
         let _guard = identity_guard();
+        let _env = crate::test_support::EnvGuard::remove(&[
+            super::super::AGENT_ID_ENV_VAR,
+            super::super::TEAM_NAME_ENV_VAR,
+        ]);
         clear_all_identity();
         set_dynamic_team_context(Some(DynamicTeamContext {
             agent_id: "only-id".to_owned(),
@@ -1040,9 +1057,42 @@ mod tests {
         clear_all_identity();
     }
 
+    /// A pane-spawned teammate has no in-process or dynamic context: its
+    /// identity is the `CLAUDE_CODE_AGENT_ID` / `CLAUDE_CODE_TEAM_NAME` pair
+    /// forwarded by `build_inherited_env_vars`. `isTeammate()` must see that
+    /// pair (legacy reads `getAgentId()`/`getTeamName()`, both of which fall
+    /// back to the environment), or every out-of-process teammate is treated
+    /// as the lead.
+    #[test]
+    fn process_spawned_identity_is_a_teammate_through_the_environment() {
+        let _serial = crate::test_support::process_env_guard();
+        let _identity = identity_guard();
+        clear_all_identity();
+        let _restore = crate::test_support::EnvGuard::new(&[
+            super::super::AGENT_ID_ENV_VAR,
+            super::super::TEAM_NAME_ENV_VAR,
+        ]);
+        unsafe {
+            std::env::set_var(super::super::AGENT_ID_ENV_VAR, "tester@alpha");
+            std::env::set_var(super::super::TEAM_NAME_ENV_VAR, "alpha");
+        }
+        assert_eq!(get_agent_id(), "tester@alpha");
+        assert_eq!(get_team_name(None), "alpha");
+        assert!(is_teammate());
+        // Both halves are required, exactly as in the context-based path.
+        unsafe { std::env::remove_var(super::super::TEAM_NAME_ENV_VAR) };
+        assert!(!is_teammate());
+        clear_all_identity();
+    }
+
     #[test]
     fn team_lead_detection_matches_legacy() {
+        let _serial = crate::test_support::process_env_guard();
         let _guard = identity_guard();
+        let _env = crate::test_support::EnvGuard::remove(&[
+            super::super::AGENT_ID_ENV_VAR,
+            super::super::TEAM_NAME_ENV_VAR,
+        ]);
         clear_all_identity();
         assert!(!is_team_lead(None), "no leadAgentId means not a lead");
         assert!(!is_team_lead(Some("")), "empty leadAgentId is falsy");

@@ -88,8 +88,13 @@ impl Locale {
     }
 
     /// Get locale identifier (e.g., "en_US", "zh_CN")
+    ///
+    /// A hyphenated code already names the language *and* the region
+    /// (`zh-CN`), so only its language half is combined with [`Self::region`];
+    /// keeping the whole code produced `zh_CN_CN`.
     pub fn identifier(&self) -> String {
-        format!("{}_{}", self.code().replace("-", "_"), self.region())
+        let language = self.code().split('-').next().unwrap_or_default();
+        format!("{language}_{}", self.region())
     }
 
     /// The CLDR cardinal plural category for `count`.
@@ -259,6 +264,14 @@ mod tests {
     fn test_locale_display() {
         assert_eq!(Locale::English.to_string(), "en");
         assert_eq!(Locale::ChineseSimplified.to_string(), "zh-CN");
+    }
+
+    #[test]
+    fn identifier_combines_language_and_region_once() {
+        assert_eq!(Locale::English.identifier(), "en_US");
+        assert_eq!(Locale::ChineseSimplified.identifier(), "zh_CN");
+        assert_eq!(Locale::Japanese.identifier(), "ja_JP");
+        assert_eq!(Locale::Spanish.identifier(), "es_ES");
     }
 
     #[test]

@@ -223,12 +223,18 @@ impl I18n {
 
     /// Get the current locale
     pub fn current_locale(&self) -> Locale {
-        self.current_locale.read().unwrap().clone()
+        *self
+            .current_locale
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Set a new locale and update formatter
     pub fn set_locale(&self, locale: Locale) -> Result<()> {
-        *self.current_locale.write().unwrap() = locale.clone();
+        *self
+            .current_locale
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = locale;
         self.formatter.set_locale(locale);
         Ok(())
     }
@@ -362,9 +368,13 @@ pub fn install_startup_locale(
 
 /// The installed process-wide manager, if startup reached installation.
 pub fn active_i18n() -> Option<I18n> {
-    ACTIVE_LOCALE
-        .get()
-        .map(|state| state.read().unwrap().i18n.clone())
+    ACTIVE_LOCALE.get().map(|state| {
+        state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .i18n
+            .clone()
+    })
 }
 
 pub fn active_locale() -> Option<Locale> {
@@ -372,9 +382,12 @@ pub fn active_locale() -> Option<Locale> {
 }
 
 pub fn active_source() -> Option<LocaleSource> {
-    ACTIVE_LOCALE
-        .get()
-        .map(|state| state.read().unwrap().source)
+    ACTIVE_LOCALE.get().map(|state| {
+        state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .source
+    })
 }
 
 /// Change the process-wide locale without restarting.
@@ -384,7 +397,9 @@ pub fn active_source() -> Option<LocaleSource> {
 pub fn set_active_locale(locale: Locale, source: LocaleSource) -> Result<()> {
     match ACTIVE_LOCALE.get() {
         Some(state) => {
-            let mut state = state.write().unwrap();
+            let mut state = state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.i18n.set_locale(locale)?;
             state.source = source;
             Ok(())
@@ -408,6 +423,19 @@ mod tests {
         let i18n = I18n::with_locale(Locale::English).unwrap();
         assert_eq!(i18n.current_locale(), Locale::English);
 
+        i18n.set_locale(Locale::Spanish).unwrap();
+        assert_eq!(i18n.current_locale(), Locale::Spanish);
+    }
+
+    #[test]
+    fn poisoned_locale_lock_is_recovered() {
+        let i18n = I18n::with_locale(Locale::English).unwrap();
+        let cloned = i18n.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cloned.current_locale.write().expect("first lock is clean");
+            panic!("poison the locale lock");
+        }));
+        assert_eq!(i18n.current_locale(), Locale::English);
         i18n.set_locale(Locale::Spanish).unwrap();
         assert_eq!(i18n.current_locale(), Locale::Spanish);
     }

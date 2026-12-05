@@ -746,7 +746,24 @@ pub fn js_resolve(cwd: &str, path: &str, platform_windows: bool) -> String {
         let root_relative = !chars.is_empty() && (chars[0] == '/' || chars[0] == '\\');
 
         let combined = if has_drive {
-            path.replace('/', "\\")
+            let path_drive: String = chars[..2].iter().collect();
+            let rest: String = chars[2..].iter().collect();
+            let rest_rooted = rest.starts_with('\\') || rest.starts_with('/');
+            if rest_rooted {
+                path.replace('/', "\\")
+            } else if !drive.is_empty() && path_drive.eq_ignore_ascii_case(&drive) {
+                // Drive-relative on the cwd's own drive: Node/Windows resolve
+                // this against that drive's current directory, which for the
+                // process's own drive is the cwd (`C:\base\dir` + `C:a` →
+                // `C:\base\dir\a`, oracle `normpath-win-oracle7.ts`). Treating
+                // it as a rooted path (`C:\a`) put a workspace-relative operand
+                // outside the workspace.
+                format!("{cwd}\\{}", rest.replace('/', "\\"))
+            } else {
+                // A foreign drive's current directory is not tracked here, so
+                // use Node's fallback: that drive's root.
+                format!("{path_drive}\\{}", rest.replace('/', "\\"))
+            }
         } else if root_relative {
             format!("{drive}\\{}", path.replace('/', "\\"))
         } else {
@@ -2847,6 +2864,34 @@ mod tests {
     }
 
     /// Test that strip_env_prefix correctly strips various env command patterns
+    /// Node `path.win32.resolve` semantics for drive-relative operands. The
+    /// same-drive arm is the one that used to be wrong: `E:foo` with the cwd on
+    /// `E:` resolves INSIDE the cwd (`E:\work\foo`), not to the drive root, so a
+    /// workspace-relative operand was classified as outside the workspace. A
+    /// foreign drive has no tracked current directory, so its root is the
+    /// fallback (Node's behaviour when `=C:` is unset, as measured in the
+    /// round-02 oracle).
+    #[test]
+    fn js_resolve_handles_drive_relative_operands() {
+        assert_eq!(js_resolve("E:\\work", "E:foo", true), "E:\\work\\foo");
+        // Drive letters are case-insensitive on Windows.
+        assert_eq!(js_resolve("E:\\work", "e:foo", true), "E:\\work\\foo");
+        assert_eq!(js_resolve("E:\\work", "E:", true), "E:\\work");
+        // `..` is folded after the join, so it can leave the cwd but not the drive.
+        assert_eq!(js_resolve("E:\\work", "E:..\\up", true), "E:\\up");
+        // A different drive falls back to that drive's root.
+        assert_eq!(js_resolve("E:\\work", "C:foo", true), "C:\\foo");
+        assert_eq!(js_resolve("E:\\work", "C:", true), "C:\\");
+        // Rooted and plain-relative forms are unchanged.
+        assert_eq!(js_resolve("E:\\work", "E:\\abs\\x", true), "E:\\abs\\x");
+        assert_eq!(js_resolve("E:\\work", "E:/abs/x", true), "E:\\abs\\x");
+        assert_eq!(js_resolve("E:\\work", "\\foo", true), "E:\\foo");
+        assert_eq!(
+            js_resolve("E:\\work", "sub\\foo", true),
+            "E:\\work\\sub\\foo"
+        );
+    }
+
     #[test]
     fn strip_env_prefix_handles_various_patterns() {
         // Basic env command

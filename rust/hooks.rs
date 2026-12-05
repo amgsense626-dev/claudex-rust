@@ -1517,8 +1517,23 @@ pub fn if_condition_matches(condition: &str, event: HookEvent, payload: &Value) 
 /// `Tool(pattern)` permission-rule form is also accepted and evaluated against
 /// the tool input, so a `matcher` written in `if` syntax keeps working.
 fn matcher_applies(matcher: &str, event: HookEvent, payload: &Value) -> bool {
+    // A matcher written in `if` syntax (`Bash(git *)`) names the tool before
+    // its `(` and is evaluated against the tool input. A REGEX matcher may also
+    // contain `(` — `^(Bash|Edit)$` is a valid legacy matcher — so only a rule
+    // whose tool half names THIS tool is treated as `if` syntax; everything
+    // else falls through to the regex path. Returning early on the mere
+    // presence of `(` silently disabled every grouped-regex matcher.
     if matcher.contains('(') {
-        return if_condition_matches(matcher, event, payload);
+        let (rule_tool, content) = permission_rule_value(matcher);
+        let tool = payload
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if content.is_some()
+            && normalize_legacy_tool_name(&rule_tool) == normalize_legacy_tool_name(tool)
+        {
+            return if_condition_matches(matcher, event, payload);
+        }
     }
     // Each event matches against its own payload field, mirroring the
     // `getMatchingHooks` switch: SessionStart against `source`, PreCompact
@@ -7389,6 +7404,42 @@ mod tests {
         assert!(matches_pattern("Agent", "Task"));
         assert!(matches_pattern("Agent", "^Task$"));
         assert!(matches_pattern("Agent", "Task|Explore"));
+    }
+
+    /// `matcher_applies` accepts both an `if`-syntax rule and a regex. The
+    /// presence of `(` is not enough to decide which one it is: a grouped
+    /// regex (`^(Bash|Edit)$`) must still run through `matches_pattern`, while
+    /// `Bash(git *)` must keep matching on the tool input.
+    #[test]
+    fn matcher_applies_accepts_grouped_regexes_and_if_rules() {
+        let bash = payload(
+            HookEvent::PreToolUse,
+            "Bash",
+            "c",
+            json!({"command":"git status"}),
+        );
+        assert!(matcher_applies(
+            "^(Bash|Edit)$",
+            HookEvent::PreToolUse,
+            &bash
+        ));
+        assert!(matcher_applies("(Bash|Edit)", HookEvent::PreToolUse, &bash));
+        assert!(!matcher_applies(
+            "^(Read|Write)$",
+            HookEvent::PreToolUse,
+            &bash
+        ));
+        // The `if` form keeps working, and a miss in that form does not turn
+        // into a match just because the fallback regex compiles.
+        assert!(matcher_applies("Bash(git *)", HookEvent::PreToolUse, &bash));
+        assert!(!matcher_applies(
+            "Bash(npm *)",
+            HookEvent::PreToolUse,
+            &bash
+        ));
+        // A rule that names the tool is judged by the `if` matcher only; it
+        // must not be reinterpreted as a regex that happens to compile.
+        assert!(!matcher_applies("Bash(.*)", HookEvent::PreToolUse, &bash));
     }
 
     #[test]

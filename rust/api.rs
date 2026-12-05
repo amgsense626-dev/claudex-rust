@@ -2441,7 +2441,13 @@ impl ContextOverflow {
     /// one visible output token.
     pub fn max_tokens_override_for(&self, thinking_budget: Option<u64>) -> Option<u32> {
         let safety_buffer = 1000;
-        let available_context = (self.context_limit - self.input_tokens - safety_buffer).max(0);
+        // Provider-controlled numbers: a hostile/overflowing `input length` sentence
+        // must not panic (debug) or wrap (release) on the live retry path.
+        let available_context = self
+            .context_limit
+            .saturating_sub(self.input_tokens)
+            .saturating_sub(safety_buffer)
+            .max(0);
         if available_context < FLOOR_OUTPUT_TOKENS {
             return None;
         }
@@ -3863,6 +3869,23 @@ impl std::fmt::Display for StreamOverload {
 
 impl std::error::Error for StreamOverload {}
 
+/// A retryable stream failure that is not an overload (an upstream reset, a
+/// server `api_error`, a rate limit). The adapters hand this back only while no
+/// assistant TEXT has reached the caller, so replaying the request cannot
+/// duplicate a visible answer.
+#[derive(Debug)]
+struct StreamRetryable {
+    reason: String,
+}
+
+impl std::fmt::Display for StreamRetryable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for StreamRetryable {}
+
 #[derive(Debug)]
 struct StreamReasoningLimit {
     limit: u32,
@@ -3881,7 +3904,10 @@ impl std::error::Error for StreamReasoningLimit {}
 // The request retry loop has already decided whether this failure can be
 // recovered. Starting a fresh non-streaming request would reset that decision.
 fn skip_stream_fallback(error: &anyhow::Error) -> bool {
-    if error.is::<StreamOverload>() || error.is::<StreamReasoningLimit>() {
+    if error.is::<StreamOverload>()
+        || error.is::<StreamReasoningLimit>()
+        || error.is::<StreamRetryable>()
+    {
         return true;
     }
     if find_typed::<ProviderError>(error).is_some_and(|error| error.kind().is_overload()) {
@@ -4151,8 +4177,20 @@ fn merge_extra_body_params(wire_body: &mut Value, extra: &serde_json::Map<String
             }
         }
     }
-    if let Some(speed) = built_speed {
-        body.insert("speed".to_owned(), speed);
+    match built_speed {
+        // The transport wrote fast mode, so its value wins over the operator's
+        // copy: legacy re-emits `speed` after the spread when it wrote one.
+        Some(speed) => {
+            body.insert("speed".to_owned(), speed);
+        }
+        // No fast mode: the operator's `speed` is the only one, and legacy's
+        // spread puts it on the wire. Dropping it here silently downgraded an
+        // operator-configured fast request to standard.
+        None => {
+            if let Some(speed) = extra.get("speed") {
+                body.insert("speed".to_owned(), speed.clone());
+            }
+        }
     }
 }
 
@@ -4988,11 +5026,16 @@ impl ApiClient {
         }
         let bytes = read_response_cancelable(response, cancel).ok()?;
         let listing = serde_json::from_slice::<Value>(&bytes).ok()?;
-        let row = listing["data"]
-            .as_array()?
-            .iter()
-            .find(|m| m["id"].as_str() == Some(model))?;
-        Some(crate::deployment_limits::parse_model_row(row))
+        let data = listing["data"].as_array()?;
+        if let Some(row) = data.iter().find(|m| m["id"].as_str() == Some(model)) {
+            return Some(crate::deployment_limits::parse_model_row(row));
+        }
+        // The requested id is an alias the listing does not name (a proxy such
+        // as `scnet/SCNet-Max` routed to one backend). Adopt the published
+        // window/output only when EVERY row agrees; a heterogeneous listing
+        // says nothing about the alias.
+        let uniform = crate::deployment_limits::uniform_limits(data);
+        (uniform.context_window.is_some() || uniform.max_output.is_some()).then_some(uniform)
     }
 
     pub fn credential_refresher(&self) -> Option<CredentialRefresher> {
@@ -6251,6 +6294,10 @@ impl ApiClient {
         let mut overloads = self
             .initial_overloads
             .swap(0, std::sync::atomic::Ordering::Relaxed);
+        // One replay for a retryable stream reset: an upstream that drops a
+        // long generation can often serve the retry, and a reset loop should
+        // surface the provider error instead of hammering it.
+        let mut stream_resets = 0usize;
         // Legacy `retryContext.maxTokensOverride` (`withRetry.ts:124`, set at
         // `:416`): the lowered ceiling a `max_tokens` context-overflow 400 asks
         // the next attempt to use. Cleared only by a success.
@@ -6599,6 +6646,21 @@ impl ApiClient {
                         cancellable_wait(delay, cancel)?;
                         continue;
                     }
+                    if error.is::<StreamRetryable>() {
+                        cancel.check()?;
+                        if stream_resets >= 1 || attempt >= self.retry.max_retries {
+                            return Err(error);
+                        }
+                        stream_resets += 1;
+                        let delay = stream_headers
+                            .as_ref()
+                            .and_then(|headers| {
+                                self.plan_status_retry(StatusCode::BAD_GATEWAY, headers, attempt)
+                            })
+                            .unwrap_or(Duration::from_millis(500));
+                        cancellable_wait(delay, cancel)?;
+                        continue;
+                    }
                     let Some(overload) = error.downcast_ref::<StreamOverload>() else {
                         return Err(error);
                     };
@@ -6793,6 +6855,15 @@ impl ApiClient {
                     before_output: !emitted,
                     previously_retryable: legacy_stream_retry && is_retryable_stream_error(&error),
                     kind: stream_error_kind(&error),
+                }
+                .into()
+            } else if legacy_stream_retry && !emitted && is_retryable_stream_error(&error) {
+                // An upstream reset / server api_error before any visible text
+                // is safe to replay. The connection is not an overload, but the
+                // same constraint applies: retrying after text would duplicate
+                // the answer.
+                StreamRetryable {
+                    reason: error.to_string(),
                 }
                 .into()
             } else {
@@ -9968,6 +10039,37 @@ pub(crate) fn provider_sse_error(data: &str) -> anyhow::Error {
     ))
 }
 
+/// The largest frame one SSE stream may accumulate before it is rejected.
+const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Bytes one accumulating frame occupies, including the newline each `data:`
+/// line contributes when the frame is later joined for the parser.
+///
+/// `SseDecoder::data` stores one entry per `data:` line and the frame handed to
+/// the parser is `data.join("\n")`: N lines occupy `sum(len) + (N - 1)` bytes.
+/// Counting only the string bodies (the pre-fix accounting) let a peer pad one
+/// frame with arbitrarily many EMPTY `data:` lines — each holds no bytes but
+/// still costs a `String` header and a newline in the joined payload — so the
+/// 1 MiB ceiling never fired and the vector grew without bound. Counting the
+/// separators closes that hole.
+fn accumulated_sse_frame_bytes<'a>(
+    pending: usize,
+    event: Option<&str>,
+    data: impl IntoIterator<Item = &'a str>,
+) -> usize {
+    let mut lines = 0usize;
+    let mut total = pending.saturating_add(event.map_or(0, str::len));
+    for line in data {
+        total = total.saturating_add(line.len());
+        lines = lines.saturating_add(1);
+    }
+    if lines > 0 {
+        total.saturating_add(lines.saturating_sub(1))
+    } else {
+        total
+    }
+}
+
 /// Incremental SSE decoder: event boundaries are blank lines, not network reads.
 ///
 /// Both fields of [`SseFrame`] are accumulated across `push` calls, so a split
@@ -10024,11 +10126,12 @@ impl SseDecoder {
         if cursor > 0 {
             self.pending.drain(..cursor);
         }
-        if self.pending.len()
-            + self.event.as_ref().map_or(0, String::len)
-            + self.data.iter().map(String::len).sum::<usize>()
-            > 1024 * 1024
-        {
+        let accumulated = accumulated_sse_frame_bytes(
+            self.pending.len(),
+            self.event.as_deref(),
+            self.data.iter().map(String::as_str),
+        );
+        if accumulated > MAX_SSE_FRAME_BYTES {
             bail!("provider SSE frame exceeds 1 MiB");
         }
         Ok(frames)
@@ -12375,6 +12478,31 @@ mod tests {
         decoder.push(b"data: [DONE]").unwrap();
         assert!(decoder.flush_terminator().is_some());
         assert!(decoder.flush_terminator().is_none());
+    }
+
+    /// A frame made only of empty `data:` lines used to evade the 1 MiB
+    /// ceiling: the accounting summed the string bodies (all zero) and ignored
+    /// that both the decoder's `data` vector and the joined payload still grow
+    /// by one entry/newline per line, so a peer could pad a single frame
+    /// without bound.
+    #[test]
+    fn empty_data_lines_cannot_pad_past_the_sse_frame_cap() {
+        assert_eq!(
+            accumulated_sse_frame_bytes(0, None, std::iter::repeat_n("", MAX_SSE_FRAME_BYTES + 1)),
+            MAX_SSE_FRAME_BYTES,
+            "N empty lines join to N - 1 separator bytes"
+        );
+        assert!(
+            accumulated_sse_frame_bytes(0, None, std::iter::repeat_n("", MAX_SSE_FRAME_BYTES + 2))
+                > MAX_SSE_FRAME_BYTES
+        );
+        // End to end: the decoder rejects the padded frame instead of buffering
+        // it. Before the fix this push returned `Ok` with a `data` vector of
+        // over a million empty strings.
+        let mut decoder = SseDecoder::default();
+        let wire = "data:\n".repeat(MAX_SSE_FRAME_BYTES + 2);
+        let error = decoder.push(wire.as_bytes()).unwrap_err().to_string();
+        assert!(error.contains("frame exceeds"), "{error}");
     }
 
     /// Regression for the decoder's old per-line `drain`: it moved the whole
@@ -19279,6 +19407,17 @@ mod tests {
         );
     }
 
+    /// The live path (not the unwired `retry.rs` loop) must survive hostile
+    /// provider text: `i64::MAX` input with a zero limit previously underflowed.
+    #[test]
+    fn hostile_overflow_text_cannot_underflow_the_live_override() {
+        let hostile =
+            "input length and `max_tokens` exceed context limit: 9223372036854775807 + 20000 > 0";
+        let overflow =
+            parse_max_tokens_context_overflow(400, hostile).expect("hostile sentence parses");
+        assert_eq!(overflow.max_tokens_override_for(None), None);
+    }
+
     /// Legacy `initialConsecutive529Errors` (`withRetry.ts:135-141`, seeded by
     /// `claude.ts:2697`): a non-streaming retry that follows a streaming 529
     /// must inherit that overload, so the counted budget is
@@ -22453,6 +22592,32 @@ mod proxy_tests {
             wire.get("speed"),
             None,
             "no fast mode and no operator speed leaves the field absent: {wire}"
+        );
+    }
+
+    /// Legacy spreads the operator's fields last and only re-emits `speed`
+    /// when THIS transport wrote one (fast mode). With no fast mode the
+    /// operator's value is therefore the only one and must reach the wire;
+    /// when fast mode wrote `fast`, that value wins.
+    #[test]
+    fn operator_speed_survives_unless_fast_mode_wrote_one() {
+        let mut extra = serde_json::Map::new();
+        extra.insert("speed".to_owned(), json!("standard"));
+
+        let mut wire = json!({"model": "m"});
+        merge_extra_body_params(&mut wire, &extra);
+        assert_eq!(
+            wire["speed"],
+            json!("standard"),
+            "the operator's speed is the only one, so it must survive the merge: {wire}"
+        );
+
+        let mut wire = json!({"model": "m", "speed": "fast"});
+        merge_extra_body_params(&mut wire, &extra);
+        assert_eq!(
+            wire["speed"],
+            json!("fast"),
+            "a transport-written speed is re-emitted after the spread and wins: {wire}"
         );
     }
 }

@@ -2064,8 +2064,15 @@ pub fn run_retry_loop<T>(
         // -- Max-tokens context overflow (`:384-427`) ----------------------
         if error.is_api_error {
             if let Some(overflow) = parse_max_tokens_context_overflow_error(&error) {
-                let available_context =
-                    (overflow.context_limit - overflow.input_tokens - 1000).max(0);
+                // All three terms come from the provider's 400 text (the exact
+                // parser does not range-check them), so a hostile or garbled
+                // message must saturate instead of underflowing in a debug
+                // build. A negative result reads as "no room", the floor arm.
+                let available_context = overflow
+                    .context_limit
+                    .saturating_sub(overflow.input_tokens)
+                    .saturating_sub(1000)
+                    .max(0);
                 if available_context < FLOOR_OUTPUT_TOKENS {
                     observer.max_tokens_overflow_floor(available_context);
                     // Legacy logs the floor message then rethrows the ORIGINAL
@@ -3619,6 +3626,30 @@ mod tests {
             })
         );
         assert_eq!(observer.count("overflow_floor:1000"), 1);
+        assert_eq!(script.seen.len(), 1);
+    }
+
+    #[test]
+    fn context_overflow_adjustment_saturates_hostile_numbers() {
+        // The exact Anthropic sentence is parsed without range checks, and the
+        // adjustment arithmetic used to underflow (`0 - i64::MAX - 1000`) and
+        // panic in a debug build on this provider-controlled text.
+        let options = options();
+        let env = RetryEnv::default();
+        let message =
+            "input length and `max_tokens` exceed context limit: 9223372036854775807 + 20000 > 0";
+        let mut script = Script::new(vec![fail(400, message)]);
+        let mut clock = TestClock::new();
+        let mut observer = Recorder::default();
+        let error = run(&options, &env, &mut script, &mut clock, &mut observer).unwrap_err();
+        assert_eq!(
+            error,
+            RetryFailure::CannotRetry(CannotRetryError {
+                message: message.to_owned(),
+                reason: CannotRetryReason::ContextOverflowFloor,
+            })
+        );
+        assert_eq!(observer.count("overflow_floor:0"), 1);
         assert_eq!(script.seen.len(), 1);
     }
 
