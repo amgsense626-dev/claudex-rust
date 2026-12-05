@@ -1,10 +1,10 @@
 @echo off
-REM First-time setup script for Claudex development
+REM First-time setup script for CodeNess development
 
 setlocal
 
 echo ========================================
-echo Claudex Development Setup
+echo CodeNess Development Setup
 echo ========================================
 echo.
 
@@ -56,14 +56,14 @@ if /i "%INSTALL_TOOLS%"=="y" (
 
 REM Setup config directory
 echo [4/5] Setting up config directory...
-set CLAUDEX_DIR=%USERPROFILE%\.claudex
-if not exist "%CLAUDEX_DIR%" (
-    mkdir "%CLAUDEX_DIR%"
-    echo Created %CLAUDEX_DIR%
+set CODENESS_DIR=%USERPROFILE%\.codeness
+if not exist "%CODENESS_DIR%" (
+    mkdir "%CODENESS_DIR%"
+    echo Created %CODENESS_DIR%
 )
-if not exist "%CLAUDEX_DIR%\sessions" (
-    mkdir "%CLAUDEX_DIR%\sessions"
-    echo Created %CLAUDEX_DIR%\sessions
+if not exist "%CODENESS_DIR%\sessions" (
+    mkdir "%CODENESS_DIR%\sessions"
+    echo Created %CODENESS_DIR%\sessions
 )
 echo Config directory ready.
 echo.
@@ -81,7 +81,7 @@ if "%ANTHROPIC_API_KEY%"=="" (
     echo   2. Add ANTHROPIC_API_KEY with your key
     echo   3. Restart terminal
     echo.
-    echo Or add to config file: %CLAUDEX_DIR%\config.json
+    echo Or add to config file: %CODENESS_DIR%\config.json
     echo   {"anthropicApiKey": "sk-ant-your-key-here"}
     echo.
 ) else (

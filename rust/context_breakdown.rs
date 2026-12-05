@@ -29,7 +29,7 @@
 //! is an injected `Fn(&ApiCountRequest) -> Option<i64>`, and `api_count: None`
 //! reproduces legacy's both-paths-null behaviour. The live `/context` handler
 //! injects `ApiClient::count_messages_tokens_with_api`, and the standalone
-//! `claudex context` command passes `None` when no credential is configured, so
+//! `codeness context` command passes `None` when no credential is configured, so
 //! the module never reads the network itself.
 //!
 //! Nothing here reads the network, a global, the filesystem, an env var or a
@@ -76,6 +76,7 @@ pub const RESERVED_CATEGORY_NAME: &str = "Autocompact buffer";
 pub const MANUAL_COMPACT_BUFFER_NAME: &str = "Compact buffer";
 
 /// `AUTOCOMPACT_BUFFER_TOKENS` (`src/services/compact/autoCompact.ts:62`).
+#[cfg(test)]
 pub const AUTOCOMPACT_BUFFER_TOKENS: i64 = 13_000;
 
 /// `MANUAL_COMPACT_BUFFER_TOKENS` (`autoCompact.ts:65`), used verbatim as the
@@ -701,6 +702,11 @@ pub struct BreakdownInputs<'a> {
     pub api_count: Option<&'a dyn Fn(&ApiCountRequest) -> Option<i64>>,
 }
 
+/// Test-fixture defaults only. Production callers must resolve
+/// [`crate::compact::model_context_window`] for the live model; the 200k
+/// baseline here must never become a front-end capacity when no model is
+/// selected, which is why this implementation is compiled only for tests.
+#[cfg(test)]
 impl<'a> Default for BreakdownInputs<'a> {
     fn default() -> Self {
         Self {

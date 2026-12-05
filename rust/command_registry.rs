@@ -17,7 +17,7 @@ const LOCAL_COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         kind: CommandType::Local,
     },
-    // Claudex extension, not a legacy slash command: legacy has no
+    // CodeNess extension, not a legacy slash command: legacy has no
     // `name: 'commands'` registration, but the same catalogue is what `/help`
     // and the `Skill` tool consume. It is a harmless read-only listing kept
     // advertised. `/commands` predates this note as a Rust-only convenience.
@@ -31,7 +31,7 @@ const LOCAL_COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         kind: CommandType::Local,
     },
-    // Claudex extension, not a legacy slash command: no `name: 'pwd'` in
+    // CodeNess extension, not a legacy slash command: no `name: 'pwd'` in
     // `src/commands`. Prints the current working directory; harmless superset.
     CommandSpec {
         name: "pwd",
@@ -74,7 +74,7 @@ fn availability_requirement(name: &str) -> AvailabilityRequirement {
     }
 }
 
-/// The Claudex extensions gated behind `CLAUDEX_SHOW_EXTENSIONS=1`.
+/// The CodeNess extensions gated behind `CODENESS_SHOW_EXTENSIONS=1`.
 /// `/bypass` is instead offered by default for explicit local TUI use.
 fn is_rust_extension(name: &str) -> bool {
     matches!(name, "commands" | "history" | "install" | "pwd")
@@ -294,13 +294,13 @@ fn process_is_first_party_console() -> bool {
         "CLAUDE_CODE_COMPATIBLE_API_PROVIDER",
         "OPENAI_BASE_URL",
         "GEMINI_BASE_URL",
-        "CLAUDEX_BASE_URL",
+        "CODENESS_BASE_URL",
     ] {
         if std::env::var_os(name).is_some_and(|value| !value.is_empty()) {
             return false;
         }
     }
-    for name in ["CLAUDEX_API_FORMAT", "CLAUDEX_PROVIDER"] {
+    for name in ["CODENESS_API_FORMAT", "CODENESS_PROVIDER"] {
         if let Ok(value) = std::env::var(name) {
             let value = value.trim().to_ascii_lowercase();
             if !value.is_empty() && value != "anthropic" {
@@ -530,7 +530,7 @@ pub(crate) fn builtin_description(name: &str) -> String {
 /// then the persisted provider row, then the compiled default. A corrupt or
 /// absent config degrades to the default rather than hiding the command.
 fn current_model_label() -> String {
-    let model = ["ANTHROPIC_MODEL", "CLAUDEX_MODEL"]
+    let model = ["ANTHROPIC_MODEL", "CODENESS_MODEL"]
         .iter()
         .find_map(|name| {
             std::env::var(name)
@@ -544,7 +544,7 @@ fn current_model_label() -> String {
 }
 
 fn provider_model_from_config() -> Option<String> {
-    let home = crate::config::claudex_home()?;
+    let home = crate::config::codeness_home()?;
     let contents = std::fs::read_to_string(home.join("config.json")).ok()?;
     let config: serde_json::Value = serde_json::from_str(&contents).ok()?;
     let current_id = config
@@ -590,7 +590,7 @@ fn provider_model_from_config() -> Option<String> {
 /// renders bare, otherwise the resolved default renders `(default)`, and an
 /// unconfigured tier renders `Default`.
 fn model_tier_description() -> String {
-    let config = crate::config::claudex_home()
+    let config = crate::config::codeness_home()
         .and_then(|home| std::fs::read_to_string(home.join("config.json")).ok())
         .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok());
     let explicit = std::env::var("ANTHROPIC_MODEL")
@@ -884,7 +884,7 @@ pub fn advertised_names_for(context: &CommandContext) -> Vec<&'static str> {
 /// Legacy keeps these two lists separate on purpose — `builtInCommandNames()`
 /// (`src/commands.ts:356-359`) is built from the un-hidden array and is what the
 /// SDK `slash_commands` wire reports, while `/help` and the typeahead each
-/// re-filter it with `!cmd.isHidden`. The shell-completion generator is a Claudex
+/// re-filter it with `!cmd.isHidden`. The shell-completion generator is a CodeNess
 /// surface with no legacy counterpart, and it prints a menu for a human to pick
 /// from, so it follows the human-facing list.
 pub fn shown_names_and_aliases() -> Vec<&'static str> {
@@ -993,11 +993,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 /// claiming that notes were loaded.
 pub fn release_notes_text(project: &Path) -> String {
     let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("CLAUDEX_CHANGELOG_PATH") {
+    if let Some(path) = std::env::var_os("CODENESS_CHANGELOG_PATH") {
         candidates.push(PathBuf::from(path));
     }
     candidates.push(project.join("CHANGELOG.md"));
-    candidates.push(project.join(".claudex/cache/changelog.md"));
+    candidates.push(project.join(".codeness/cache/changelog.md"));
     candidates.push(project.join(".claude/cache/changelog.md"));
     if let Some(config_dir) = release_notes_config_dir() {
         candidates.push(config_dir.join("cache/changelog.md"));
@@ -1028,9 +1028,9 @@ pub fn release_notes_text(project: &Path) -> String {
 }
 
 fn release_notes_config_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDEX_CONFIG_DIR")
+    std::env::var_os("CODENESS_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| crate::config::home_dir().map(|path| path.join(".claudex")))
+        .or_else(|| crate::config::home_dir().map(|path| path.join(".codeness")))
 }
 
 fn parse_release_notes(contents: &str) -> Vec<(String, Vec<String>)> {
@@ -1362,10 +1362,10 @@ fn skill_usage_file() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
         return Some(PathBuf::from(dir).join(".claude.json"));
     }
-    if let Some(dir) = std::env::var_os("CLAUDEX_CONFIG_DIR") {
+    if let Some(dir) = std::env::var_os("CODENESS_CONFIG_DIR") {
         return Some(PathBuf::from(dir).join(".claude.json"));
     }
-    crate::config::claudex_home().map(|home| home.join(".claude.json"))
+    crate::config::codeness_home().map(|home| home.join(".claude.json"))
 }
 
 pub fn skill_usage_book_for_current_home() -> SkillUsageBook {
@@ -1959,7 +1959,7 @@ fn bare_command_bucket(
     if path.starts_with(&paths.cwd) {
         return 3;
     }
-    if path.starts_with(&paths.claudex_home) || path.starts_with(&paths.legacy_home) {
+    if path.starts_with(&paths.codeness_home) || path.starts_with(&paths.legacy_home) {
         return 2;
     }
     if path.starts_with(&paths.managed_dir) {
@@ -2459,8 +2459,8 @@ pub(crate) fn expand_skill_from_roots(
 /// Plain Markdown commands are supported from the managed, user and project
 /// command roots `loadMarkdownFilesForSubdir('commands', cwd)` reads
 /// (`loadSkillsDir.ts:570`), with the two project generations
-/// (`.claudex`/`.claude`) in every ancestor directory the Markdown loader walks.
-/// Namespaces use `:` for nested directories, with a bounded walk. `.claudex`
+/// (`.codeness`/`.claude`) in every ancestor directory the Markdown loader walks.
+/// Namespaces use `:` for nested directories, with a bounded walk. `.codeness`
 /// wins over `.claude`, and the deepest directory wins over its ancestors, the
 /// order legacy's `getProjectDirsUpToHome` returns (`markdownConfigLoader.ts:232`)
 /// combined with `findCommand`'s first-wins lookup (`src/commands.ts:700`).
@@ -2473,12 +2473,12 @@ pub fn discover_commands(project: &Path) -> Vec<DiscoveredCommand> {
     // user and project are gated on the enabled setting sources (`:347-359`).
     let home = crate::config::home_dir();
     let legacy_home = crate::session::legacy_config_home().ok();
-    let rust_home = crate::config::claudex_home();
+    let rust_home = crate::config::codeness_home();
     let managed = crate::config::managed_settings_dir();
     let enabled = crate::config::enabled_setting_sources();
     let inputs = crate::markdown_config::MarkdownRootInputs {
         subdir: "commands",
-        generations: &[".claudex", ".claude"],
+        generations: &[".codeness", ".claude"],
         cwd: project,
         home: home.as_deref(),
         legacy_home: legacy_home.as_deref(),
@@ -2505,7 +2505,7 @@ pub(crate) fn discover_commands_in(project: &Path, home: Option<&Path>) -> Vec<D
     // project it is given is this session's root, so it is the boundary's
     // session half (`:191-220`).
     let roots: Vec<_> = crate::markdown_config::project_dirs_with_subdir(
-        &[".claudex", ".claude"],
+        &[".codeness", ".claude"],
         "commands",
         project,
         home,
@@ -2974,7 +2974,7 @@ fn discover_plugin_skills_with_dirs(
 
 fn plugin_directories(project: &Path, plugin_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut directories = vec![
-        project.join(".claudex/plugins"),
+        project.join(".codeness/plugins"),
         project.join(".claude/plugins"),
     ];
     for directory in plugin_dirs {
@@ -3123,7 +3123,7 @@ pub fn argument_policy(name: &str) -> ArgumentPolicy {
         //   upgrade          src/commands/upgrade/upgrade.tsx:9 `(onDone, context)`
         //   usage            src/commands/usage/usage.tsx:4 `(onDone, context)`
         //   version          src/commands/version.ts:3 `async () =>`
-        // `/commands` and `/pwd` are Claudex extensions with no legacy module
+        // `/commands` and `/pwd` are CodeNess extensions with no legacy module
         // at all (see `LOCAL_COMMANDS` above); nothing there could reject a
         // typed argument either, so they share the legacy behaviour.
         "agents" | "agents-platform" | "brief" | "chrome" | "clear" | "commands" | "cost"
@@ -3192,7 +3192,7 @@ pub fn internal_gating(name: &str) -> Option<InternalGating> {
         // (src/commands/remote-setup/index.ts:13-16), false in every probe
         // this tree can run. Unlike a compile-time `feature()` the flag is
         // runtime-openable upstream, so the runtime leg of that gate is the
-        // documented `CLAUDEX_WEB_SETUP_ALLOWED` stand-in (SlashGates in
+        // documented `CODENESS_WEB_SETUP_ALLOWED` stand-in (SlashGates in
         // commands.rs), which opens the dispatch — the advertised surfaces
         // stay closed either way, exactly as for `/voice`.
         // `advisor` is NOT in this group. Legacy's own enumeration
@@ -3442,7 +3442,7 @@ mod tests {
             lookup_in(Path::new("."), "plan").unwrap().description,
             "Enable plan mode or view the current session plan"
         );
-        // `/commands` is a Claudex extension, not a legacy slash command. It
+        // `/commands` is a CodeNess extension, not a legacy slash command. It
         // stays registered but is closed to the default palette; the explicit
         // operator switch opens it without touching the registry.
         assert!(lookup("commands").is_some());
@@ -3451,7 +3451,7 @@ mod tests {
         extension_context.gates.rust_extensions_visible = true;
         assert!(
             extension_context.is_advertised(&lookup("commands").unwrap().0),
-            "CLAUDEX_SHOW_EXTENSIONS must open /commands"
+            "CODENESS_SHOW_EXTENSIONS must open /commands"
         );
         // `/version` is legacy's ant-only command
         // (`src/commands/version.ts:14-19`, `src/commands.ts:241`), so an
@@ -3481,14 +3481,17 @@ mod tests {
             r#"{"current_provider_id":"p1","providers":[{"id":"p1","model":"claude-sonnet-4-6"}]}"#,
         )
         .unwrap();
-        let _config = Restore("CLAUDEX_CONFIG_DIR", std::env::var_os("CLAUDEX_CONFIG_DIR"));
+        let _config = Restore(
+            "CODENESS_CONFIG_DIR",
+            std::env::var_os("CODENESS_CONFIG_DIR"),
+        );
         let _model = Restore("ANTHROPIC_MODEL", std::env::var_os("ANTHROPIC_MODEL"));
-        let _claudex_model = Restore("CLAUDEX_MODEL", std::env::var_os("CLAUDEX_MODEL"));
+        let _codeness_model = Restore("CODENESS_MODEL", std::env::var_os("CODENESS_MODEL"));
         // SAFETY: serialized by the process env guard.
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", home.path());
+            std::env::set_var("CODENESS_CONFIG_DIR", home.path());
             std::env::remove_var("ANTHROPIC_MODEL");
-            std::env::remove_var("CLAUDEX_MODEL");
+            std::env::remove_var("CODENESS_MODEL");
         }
         assert_eq!(
             builtin_description("model"),
@@ -3642,7 +3645,7 @@ mod tests {
             "tag",
             "upgrade",
             "usage",
-            // Claudex-only extensions are closed unless explicitly enabled.
+            // CodeNess-only extensions are closed unless explicitly enabled.
             "commands",
             "history",
             "install",
@@ -4294,7 +4297,7 @@ mod tests {
                 "my-skill",
                 &[],
                 CommandType::Prompt,
-                "/project/.claudex/skills/my-skill/SKILL.md",
+                "/project/.codeness/skills/my-skill/SKILL.md",
                 "mine",
             ),
             suggestion_fixture(
@@ -4326,7 +4329,7 @@ mod tests {
     #[test]
     fn bare_slash_buckets_prompt_rows_by_their_source_path() {
         let paths = crate::config::SettingsPaths::from_parts(
-            std::path::PathBuf::from(r"C:\Users\demo\.claudex"),
+            std::path::PathBuf::from(r"C:\Users\demo\.codeness"),
             std::path::PathBuf::from(r"C:\Users\demo\.doge"),
             std::path::PathBuf::from(r"C:\work\proj"),
             std::path::PathBuf::from(r"C:\ProgramData\ClaudeCode\managed-settings"),
@@ -4337,7 +4340,7 @@ mod tests {
         assert_eq!(
             bare_command_bucket(
                 &row(
-                    &format!(r"{root}\.claudex\commands\deploy.md"),
+                    &format!(r"{root}\.codeness\commands\deploy.md"),
                     CommandType::Prompt
                 ),
                 Some(&paths)
@@ -4653,7 +4656,7 @@ mod tests {
     #[test]
     fn suggestions_from_a_seeded_catalog_rank_and_group() {
         let project = tempfile::tempdir().unwrap();
-        let root = project.path().join(".claudex").join("skills");
+        let root = project.path().join(".codeness").join("skills");
         let skill = root.join("dep");
         std::fs::create_dir_all(&skill).unwrap();
         std::fs::write(
@@ -4845,7 +4848,7 @@ mod tests {
                 "/{name} must not reach the API-key listing"
             );
         }
-        // The four Claudex extensions are registered but closed by default;
+        // The four CodeNess extensions are registered but closed by default;
         // the operator's explicit switch opens them.
         let mut extensions = CommandContext::external_console();
         extensions.gates.rust_extensions_visible = true;
@@ -4861,7 +4864,7 @@ mod tests {
             );
             assert!(
                 extension_listed.iter().any(|entry| entry == name),
-                "/{name} opens with CLAUDEX_SHOW_EXTENSIONS"
+                "/{name} opens with CODENESS_SHOW_EXTENSIONS"
             );
         }
         // These four are registered (a direct call is served) but legacy drops
@@ -4992,7 +4995,7 @@ mod tests {
     #[test]
     fn plain_markdown_commands_are_sorted_scoped_and_expanded() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join(".claudex/commands/team");
+        let dir = root.path().join(".codeness/commands/team");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("review.md"),
@@ -5043,7 +5046,7 @@ mod tests {
             "---\ndescription: Repo command\n---\nRepo",
         );
         write(
-            "home/work/repo/.claudex/commands/repo-rust.md",
+            "home/work/repo/.codeness/commands/repo-rust.md",
             "---\ndescription: Rust generation command\n---\nRepo",
         );
         write(
@@ -5243,7 +5246,7 @@ mod tests {
     #[test]
     fn discovers_local_skill_as_invocable_prompt() {
         let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join(".claudex/skills/quick-check");
+        let folder = root.path().join(".codeness/skills/quick-check");
         std::fs::create_dir_all(&folder).unwrap();
         let skill = folder.join("SKILL.md");
         std::fs::write(
@@ -5255,7 +5258,7 @@ mod tests {
         // "this project's skill went away", not "nobody has any skill installed"
         // — the shared root list now also covers the policy home, the user homes
         // and project ancestors, any of which can legitimately hold a skill.
-        let roots = vec![root.path().join(".claudex").join("skills")];
+        let roots = vec![root.path().join(".codeness").join("skills")];
         let commands = discover_skills_from_roots(&roots);
         assert_eq!(commands[0].name, "quick-check");
         assert_eq!(commands[0].description, "Quick check");
@@ -5267,7 +5270,7 @@ mod tests {
     #[test]
     fn plugin_markdown_commands_are_namespaced_refreshed_and_bounded() {
         let root = tempfile::tempdir().unwrap();
-        let plugin = root.path().join(".claudex/plugins/demo");
+        let plugin = root.path().join(".codeness/plugins/demo");
         let manifest = plugin.join(".claude-plugin");
         let commands = plugin.join("commands/team");
         std::fs::create_dir_all(&manifest).unwrap();
@@ -5357,7 +5360,7 @@ mod tests {
             ),
         ] {
             let root = tempfile::tempdir().unwrap();
-            let plugin = root.path().join(".claudex/plugins/demo");
+            let plugin = root.path().join(".codeness/plugins/demo");
             std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
             std::fs::create_dir_all(plugin.join("docs")).unwrap();
             // A decoy under the conventional directory proves the component
@@ -5405,7 +5408,7 @@ mod tests {
     #[test]
     fn a_non_markdown_file_component_still_contributes_nothing() {
         let root = tempfile::tempdir().unwrap();
-        let plugin = root.path().join(".claudex/plugins/demo");
+        let plugin = root.path().join(".codeness/plugins/demo");
         std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
         std::fs::create_dir_all(plugin.join("docs")).unwrap();
         std::fs::write(
@@ -5423,7 +5426,7 @@ mod tests {
     #[test]
     fn catalog_deduplicates_collisions_by_invocation_priority() {
         let root = tempfile::tempdir().unwrap();
-        let commands = root.path().join(".claudex/commands");
+        let commands = root.path().join(".codeness/commands");
         let skills = root.path().join(".claude/skills/review");
         std::fs::create_dir_all(&commands).unwrap();
         std::fs::create_dir_all(&skills).unwrap();

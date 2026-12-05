@@ -9,7 +9,7 @@
 //! the command with `quoteShellCommand`, so the `eval`'d command never inherits
 //! the session's stdin and each argument keeps its boundary.
 //!
-//! These tests drive the real `claudex` binary against a loopback
+//! These tests drive the real `codeness` binary against a loopback
 //! OpenAI-compatible fixture and assert the *tool result* and the files the
 //! command leaves behind, which is what the model and the user can observe.
 //! No network access, no credentials, no writes outside the temp directory.
@@ -179,7 +179,7 @@ fn wait_bounded(mut child: std::process::Child, what: &str) -> std::process::Out
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("claudex did not finish within 90s for {what:?}");
+            panic!("codeness did not finish within 90s for {what:?}");
         }
         thread::sleep(Duration::from_millis(50));
     };
@@ -207,10 +207,10 @@ fn run_bash_command(dir: &Path, command: &str, timeout_ms: u64) -> (std::process
         )),
         Reply::sse(text_frame("finished")),
     ]);
-    let child = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let child = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
         .args([
@@ -236,7 +236,7 @@ fn run_bash_command(dir: &Path, command: &str, timeout_ms: u64) -> (std::process
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn claudex");
+        .expect("spawn codeness");
     let out = wait_bounded(child, command);
     let requests = received(rx, handle);
     let result_text = requests

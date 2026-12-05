@@ -1314,7 +1314,7 @@ mod tests {
     fn store() -> (tempfile::TempDir, SwarmStore) {
         // Pin the config home inside a tempdir: nothing in this module reads a
         // real home, but a future caller that does would otherwise leak the
-        // operator's own ~/.claudex into an expectation (runbook: hermeticity).
+        // operator's own ~/.codeness into an expectation (runbook: hermeticity).
         let dir = tempfile::tempdir().expect("tempdir");
         let store = SwarmStore::new(dir.path().to_path_buf());
         (dir, store)

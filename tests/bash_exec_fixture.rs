@@ -4,7 +4,7 @@
 //! `tests/e2e_r123_tool_roundtrip.rs` proves one `echo` reaches the model. The
 //! permission decision, the merged-stream result shape, the exit-status
 //! semantics and cwd persistence had no end-to-end evidence at all. This file
-//! supplies it by spawning the real `claudex` binary against a loopback
+//! supplies it by spawning the real `codeness` binary against a loopback
 //! Messages endpoint and asserting on the SECOND (and, for the cwd case, THIRD)
 //! request body — the model-facing bytes.
 //!
@@ -173,7 +173,7 @@ struct Run {
     /// Owns the scratch directory; `work` is its path for the assertions.
     _work: tempfile::TempDir,
     work: PathBuf,
-    /// Owns `CLAUDEX_CONFIG_DIR`.
+    /// Owns `CODENESS_CONFIG_DIR`.
     _config: tempfile::TempDir,
     output: std::process::Output,
     requests: Vec<Captured>,
@@ -251,14 +251,14 @@ fn run_bash(calls: &[(&str, &str)], grants: &[&str]) -> Run {
     replies.push(final_turn());
     let (url, rx, handle) = mock(replies);
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work.path())
-        .env("CLAUDEX_CONFIG_DIR", config.path())
-        .env("CLAUDEX_API_KEY", "r140-bash-fixture-key")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_CONFIG_DIR", config.path())
+        .env("CODENESS_API_KEY", "r140-bash-fixture-key")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
-        .env("CLAUDEX_BASE_URL", &url)
+        .env("CODENESS_BASE_URL", &url)
         .env("ANTHROPIC_BASE_URL", &url)
         .args([
             "--api-format",
@@ -274,7 +274,7 @@ fn run_bash(calls: &[(&str, &str)], grants: &[&str]) -> Run {
             "Bash",
         ])
         .args(grants);
-    let output = command.output().expect("the claudex binary runs");
+    let output = command.output().expect("the codeness binary runs");
     let requests = take(rx);
     handle.join().unwrap();
     assert_eq!(

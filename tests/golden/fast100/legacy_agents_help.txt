@@ -1,4 +1,4 @@
-Usage: claudex-legacy agents [options]
+Usage: codeness-legacy agents [options]
 
 List configured agents
 

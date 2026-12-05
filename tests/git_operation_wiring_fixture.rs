@@ -16,7 +16,7 @@
 //! (`src/utils/sessionStorage.ts:2759`–`:2766`). That is the only observable
 //! difference this port can assert, so that is what these tests assert.
 //!
-//! The positive cases run the real `claudex` binary through a loopback provider
+//! The positive cases run the real `codeness` binary through a loopback provider
 //! that issues a `Bash` tool call, exactly as
 //! `tests/migration_wave2.rs::a_shell_tool_call_emits_a_live_tool_progress_frame`
 //! does. Nothing touches the network and nothing writes outside the temp dir.
@@ -42,10 +42,10 @@ use std::{
 };
 
 /// The provider answers with a **plain JSON** chat-completion body, not an SSE
-/// stream: `claudex -p` (non-streaming) reads `choices[].message`, and a
+/// stream: `codeness -p` (non-streaming) reads `choices[].message`, and a
 /// `data:`-framed body is rejected as `invalid JSON: expected value at line 1
 /// column 1`. Captured from this lane's own loopback probe run against
-/// `./.lane/target/debug/claudex.exe`. The streaming shape is
+/// `./.lane/target/debug/codeness.exe`. The streaming shape is
 /// `tests/migration_wave2.rs:215`–`:232`'s `delta` frame, used there because
 /// that fixture drives `--output-format stream-json`.
 fn bash_call(id: &str, command: &str) -> String {
@@ -110,12 +110,12 @@ fn provider(replies: Vec<String>) -> (String, mpsc::Receiver<usize>, thread::Joi
 }
 
 /// Run the real binary with a config home inside `dir`, so nothing touches the
-/// operator's `~/.claudex`.
+/// operator's `~/.codeness`.
 fn cli(dir: &Path, url: &str, session_id: &str) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture")
         .env_remove("CLAUDE_CONFIG_DIR")
         // The inherited provider-managed base URL on this box is deleted by
         // `managedEnv.ts` before anything routes on it; passing `--base-url`

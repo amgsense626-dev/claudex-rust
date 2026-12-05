@@ -10,7 +10,7 @@
 //! ## Mounting
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so this target cannot
-//! `use claudex::git_state`. It mounts the SAME translation unit the binary
+//! `use codeness::git_state`. It mounts the SAME translation unit the binary
 //! compiles (`rust/git_state.rs`), the convention of
 //! `tests/trusted_device_lane_r85.rs` and `tests/api_stream_lane_r80.rs`.
 //! `git_state.rs` is self-contained except for the canonical

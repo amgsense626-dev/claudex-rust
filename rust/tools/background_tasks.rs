@@ -464,7 +464,7 @@ impl Drop for EphemeralAgentSession {
         if let Some(root) = self.root.take()
             && let Err(error) = root.close()
         {
-            eprintln!("claudex: could not remove private Agent files: {error}");
+            eprintln!("codeness: could not remove private Agent files: {error}");
         }
     }
 }
@@ -637,7 +637,7 @@ impl BackgroundTasks {
 
     pub(crate) fn new_ephemeral(task_list: &str) -> Result<(Self, EphemeralAgentSession)> {
         let mut builder = tempfile::Builder::new();
-        builder.prefix("claudex-agent-session-").rand_bytes(20);
+        builder.prefix("codeness-agent-session-").rand_bytes(20);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1957,9 +1957,9 @@ pub const TASK_STOP_DESCRIPTION: &str = r#"
 ///   shell completing never notifies, let alone with a path.
 /// * *"Task IDs can be found using the /tasks command"* — `/tasks`
 ///   (`rust/commands.rs:8710`) lists the *lifecycle* registry
-///   (`~/.claudex/data/lifecycle/background`, ids like `bg-<pid>-<ms>`, from
+///   (`~/.codeness/data/lifecycle/background`, ids like `bg-<pid>-<ms>`, from
 ///   `--background` runs), while these tools read the *tool-task* registry
-///   (`~/.claudex/tasks/<list-id>`, ids from [`generate_task_id`], prefixed
+///   (`~/.codeness/tasks/<list-id>`, ids from [`generate_task_id`], prefixed
 ///   `b`/`a`/…). Two different directories and two incompatible id namespaces,
 ///   so `/tasks` cannot yield an id `TaskOutput` or `TaskStop` accepts.
 /// * *"Works with all task types: background shells, async agents, and remote

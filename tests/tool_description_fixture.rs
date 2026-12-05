@@ -482,7 +482,7 @@ fn wire_with(
         tx.send(request).unwrap();
     });
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(name) {
@@ -491,13 +491,13 @@ fn wire_with(
     }
     command
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy"))
         .env("HOME", dir.path().join("home"))
         .env("USERPROFILE", dir.path().join("home"))
         .env("LOCALAPPDATA", dir.path().join("home"))
         .env("APPDATA", dir.path().join("home"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_API_KEY", "fixture")
         .env("API_TIMEOUT_MS", "20000")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         // The golden below is the default-on cell: legacy's Bash prompt carries

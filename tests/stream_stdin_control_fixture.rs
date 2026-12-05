@@ -14,10 +14,10 @@ use std::{
 };
 
 fn run(dir: &std::path::Path, stdin: &str) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .args([
             "--api-format",

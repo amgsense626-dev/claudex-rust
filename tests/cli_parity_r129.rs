@@ -1,13 +1,13 @@
 //! Round-129 CLI parity fixtures — the residual divergences in
 //! `docs/rust-rewrite/lanes/r126/cliparity.md` §7.
 //!
-//! Every test spawns the real `claudex` binary (`CARGO_BIN_EXE_claudex`). The
+//! Every test spawns the real `codeness` binary (`CARGO_BIN_EXE_codeness`). The
 //! legacy side is `bun run ./src/bootstrap-entry.ts` driven through a wrapper
 //! that assigns `process.argv` exactly, because `bun run` mangles `--` and
 //! option-looking tokens before the script sees them (`r126/cliparity.md` §0).
 //! Every legacy number below was re-measured that way on 2026-11-11; where the
-//! two CLIs disagree only by their program token (`claudex-legacy` vs
-//! `claudex`, 7 bytes) the assertion says so instead of pretending to compare.
+//! two CLIs disagree only by their program token (`codeness-legacy` vs
+//! `codeness`, 7 bytes) the assertion says so instead of pretending to compare.
 //!
 //! ## The three record items
 //!
@@ -48,7 +48,7 @@ struct Observed {
 
 /// Run the real binary in an isolated temp cwd with an isolated config home and
 /// no credential-like environment, so no case can reach a provider or the
-/// developer's `~/.claudex`. stdin is `/dev/null` so nothing blocks on a TTY.
+/// developer's `~/.codeness`. stdin is `/dev/null` so nothing blocks on a TTY.
 fn run(args: &[&str]) -> (Observed, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     let observed = run_in(dir.path(), args);
@@ -56,15 +56,15 @@ fn run(args: &[&str]) -> (Observed, tempfile::TempDir) {
 }
 
 fn run_in(cwd: &std::path::Path, args: &[&str]) -> Observed {
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(cwd)
-        .env("CLAUDEX_CONFIG_DIR", cwd.join("config"))
+        .env("CODENESS_CONFIG_DIR", cwd.join("config"))
         .env("CLAUDE_CONFIG_DIR", cwd.join("legacy-config"))
-        .env_remove("CLAUDEX_API_KEY")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
@@ -72,7 +72,7 @@ fn run_in(cwd: &std::path::Path, args: &[&str]) -> Observed {
         .stdin(Stdio::null())
         .args(args)
         .output()
-        .expect("the claudex binary under test runs");
+        .expect("the codeness binary under test runs");
     Observed {
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -169,7 +169,7 @@ fn mcp_unknown_command_carries_commanders_suggestion() {
     let (help, _dir) = run(&["mcp", "--help"]);
     assert_eq!(help.code, Some(0));
     assert!(help.stderr.is_empty());
-    assert!(help.stdout.starts_with("Usage: claudex mcp "));
+    assert!(help.stdout.starts_with("Usage: codeness mcp "));
 }
 
 /// The per-verb option pool, and the two things that keep it from leaking:
@@ -267,7 +267,7 @@ fn mcp_unknown_option_carries_the_verbs_own_suggestion() {
 /// The r126 §7 figure "`mcp -- add --help` … legacy add-help 1,450 B" did not
 /// survive the exact-argv driver: that page is `mcp add --help` / `mcp help
 /// add`. The last two rows pin the page at 1,443 B, exactly legacy's 1,450 B
-/// minus the 7-byte `claudex-legacy` program token.
+/// minus the 7-byte `codeness-legacy` program token.
 #[test]
 fn mcp_parent_double_dash_makes_a_verbs_tail_operands() {
     for (argv, expected) in [
@@ -317,7 +317,7 @@ fn mcp_parent_double_dash_makes_a_verbs_tail_operands() {
     assert_eq!(verb_help.code, Some(0));
     assert!(verb_help.stderr.is_empty());
     assert!(
-        verb_help.stdout.starts_with("Usage: claudex mcp serve "),
+        verb_help.stdout.starts_with("Usage: codeness mcp serve "),
         "serve help regressed: {:?}",
         verb_help.stdout
     );
@@ -342,7 +342,7 @@ fn mcp_parent_double_dash_makes_a_verbs_tail_operands() {
         assert!(page.stderr.is_empty(), "{context}");
         assert!(
             page.stdout
-                .starts_with("Usage: claudex mcp add [options] <name> <commandOrUrl> [args...]"),
+                .starts_with("Usage: codeness mcp add [options] <name> <commandOrUrl> [args...]"),
             "{context}: {:?}",
             page.stdout
         );
@@ -350,7 +350,7 @@ fn mcp_parent_double_dash_makes_a_verbs_tail_operands() {
             page.stdout.len(),
             1443,
             "{context}: legacy is 1,450 B; the only difference is the 7-byte \
-             `claudex-legacy` program token"
+             `codeness-legacy` program token"
         );
     }
 }
@@ -396,7 +396,7 @@ fn help_visibility_matches_legacy_and_help_all_keeps_the_expanded_page() {
     // Print mode registers no subcommand in legacy, so `-p --help` is the
     // 957-byte `Commands:` block shorter and its usage line is
     // `[options] [prompt]`. Captured legacy bytes: 7,523 B with the
-    // `claudex-legacy` token, 7,516 B with `claudex`.
+    // `codeness-legacy` token, 7,516 B with `codeness`.
     let (options, _) = expected
         .split_once("\nCommands:\n")
         .expect("commands section");

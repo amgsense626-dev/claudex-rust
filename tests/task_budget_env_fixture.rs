@@ -108,10 +108,10 @@ fn provider() -> (
 }
 
 fn run(dir: &std::path::Path, url: &str, extra: &[(&str, &str)]) -> std::process::Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codeness"));
     cmd.current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         // The hardening: the inherited developer shell exports
         // CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 (as do several CI/agent

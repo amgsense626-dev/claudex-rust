@@ -365,7 +365,7 @@ const fn deny_reason(trust: WorkspaceTrust) -> TrustDenyReason {
 /// `persisted_trust_for_cwd` (`main.rs:11744-11761`) so a wiring site has a
 /// seam with an implementation rather than a predicate it must re-derive.
 ///
-/// Reads the Rust native global config — `$CLAUDEX_CONFIG_DIR/config.json` —
+/// Reads the Rust native global config — `$CODENESS_CONFIG_DIR/config.json` —
 /// and asks `config::check_has_trust_dialog_accepted` for the git-root project
 /// key plus the cwd's ancestor chain (`src/utils/config.ts:742-780`).
 ///
@@ -380,8 +380,8 @@ pub fn persisted_trust_for_cwd() -> WorkspaceTrust {
     let Ok(paths) = config::SettingsPaths::resolve() else {
         return WorkspaceTrust::Unknown;
     };
-    let file = paths.claudex_home.join("config.json");
-    let backup = paths.claudex_home.join("backups");
+    let file = paths.codeness_home.join("config.json");
+    let backup = paths.codeness_home.join("backups");
     let global =
         config::load_global_config(&file, &config::default_global_config(), &backup, 0).config;
     let Ok(cwd) = std::env::current_dir() else {
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn persisted_trust_for_cwd_reads_the_pinned_config_home() {
         let root = std::env::temp_dir().join(format!(
-            "claudex-workspace-trust-{}-{}",
+            "codeness-workspace-trust-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -668,11 +668,11 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&root).expect("temp config home");
-        let previous = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let previous = std::env::var_os("CODENESS_CONFIG_DIR");
         // SAFETY: single-threaded test run (`--test-threads=1`, the crate's
         // convention for env-mutating tests, see rust/config.rs:13687-13745),
         // and the previous value is restored below.
-        unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", &root) };
+        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", &root) };
 
         // 1. Empty config home: the lookup runs and finds no acceptance.
         assert_eq!(persisted_trust_for_cwd(), WorkspaceTrust::Untrusted);
@@ -695,8 +695,8 @@ mod tests {
         // Restore the environment BEFORE asserting so a failure cannot leak the
         // pinned home into another test.
         match previous {
-            Some(value) => unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", value) },
-            None => unsafe { std::env::remove_var("CLAUDEX_CONFIG_DIR") },
+            Some(value) => unsafe { std::env::set_var("CODENESS_CONFIG_DIR", value) },
+            None => unsafe { std::env::remove_var("CODENESS_CONFIG_DIR") },
         }
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(observed, WorkspaceTrust::Trusted);

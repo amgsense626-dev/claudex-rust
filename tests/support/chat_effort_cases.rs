@@ -8,7 +8,7 @@ fn fixture(tag: &str, url: &str) -> (PathBuf, PathBuf) {
     let mut doc: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     doc["current_provider_id"] = "gateway".into();
-    doc["providers"] = serde_json::json!([{"id":"gateway", "name":"Fixture Chat", "api_format":"openai", "model":MODEL, "base_url":url, "api_key_env":"CLAUDEX_FIXTURE_KEY"}]);
+    doc["providers"] = serde_json::json!([{"id":"gateway", "name":"Fixture Chat", "api_format":"openai", "model":MODEL, "base_url":url, "api_key_env":"CODENESS_FIXTURE_KEY"}]);
     std::fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
     (cwd, config)
 }
@@ -25,8 +25,8 @@ fn start_with_env(
     vars: &[(&str, &str)],
 ) -> (PtySession, ResizeCapture) {
     let mut overrides = vec![
-        ("CLAUDEX_FIXTURE_KEY", "sk-local-only"),
-        ("CLAUDEX_MAX_RETRIES", "0"),
+        ("CODENESS_FIXTURE_KEY", "sk-local-only"),
+        ("CODENESS_MAX_RETRIES", "0"),
         ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ("HTTP_PROXY", "http://127.0.0.1:9"),
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
@@ -37,7 +37,7 @@ fn start_with_env(
         ("MAX_THINKING_TOKENS", ""),
         ("CLAUDE_CODE_DISABLE_THINKING", "0"),
         ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
-        ("CLAUDEX_CHAT_EFFORT_MODE", mode),
+        ("CODENESS_CHAT_EFFORT_MODE", mode),
     ];
     overrides.extend_from_slice(vars);
     let env = isolated_env_with(config, cwd, &overrides);

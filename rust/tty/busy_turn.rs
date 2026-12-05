@@ -891,7 +891,7 @@ fn spawn_reader() {
     }
     PUMP_RUNNING.store(true, Ordering::SeqCst);
     match thread::Builder::new()
-        .name("claudex-busy-keyboard".into())
+        .name("codeness-busy-keyboard".into())
         .spawn(pump_loop)
     {
         Ok(handle) => *slot = Some(handle),

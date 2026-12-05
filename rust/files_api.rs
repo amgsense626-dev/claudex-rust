@@ -196,7 +196,7 @@ where
     }
 
     Err(FilesApiError::new(format!(
-        "{operation} failed: {last_error} (after {} attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)",
+        "{operation} failed: {last_error} (after {} attempts; check your network connection and API base URL, or run 'codeness auth status' to verify credentials)",
         policy.max_retries
     )))
 }
@@ -325,7 +325,7 @@ fn download_file_with_policy(
                 Err(FilesApiError::new(format!("File not found: {file_id}")))
             }
             Ok(outcome) if outcome.status == 401 => Err(FilesApiError::new(
-                "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable.",
+                "Authentication failed: invalid or missing API key. Run 'codeness auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable.",
             )),
             Ok(outcome) if outcome.status == 403 => Err(FilesApiError::new(format!(
                 "Access denied to file: {file_id}"
@@ -499,7 +499,7 @@ fn upload_file_with_policy(
             // Non-retriable — legacy throws `UploadNonRetriableError` and
             // returns a failure result without retrying.
             Ok(outcome) if outcome.status == 401 => Err(FilesApiError::new(
-                "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable.",
+                "Authentication failed: invalid or missing API key. Run 'codeness auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable.",
             )),
             Ok(outcome) if outcome.status == 403 => {
                 Err(FilesApiError::new("Access denied for upload"))
@@ -1204,9 +1204,9 @@ mod tests {
     }
 
     fn test_dir(name: &str) -> PathBuf {
-        let root = std::env::var_os("CLAUDEX_TEST_ROOT")
+        let root = std::env::var_os("CODENESS_TEST_ROOT")
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("claudex-tests"));
+            .unwrap_or_else(|| std::env::temp_dir().join("codeness-tests"));
         let path = root.join("files_api_test").join(name);
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create external test directory");
@@ -1373,7 +1373,7 @@ mod tests {
         let error = download_file("file_1", &config(&server)).unwrap_err();
         assert_eq!(
             error.message,
-            "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable."
+            "Authentication failed: invalid or missing API key. Run 'codeness auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable."
         );
         assert_eq!(server.request_count(), 1, "401 must not be retried");
     }
@@ -1405,7 +1405,7 @@ mod tests {
             download_file_with_policy("file_1", &config(&server), &fast_policy()).unwrap_err();
         assert_eq!(
             error.message,
-            "Download file file_1 failed: server error (HTTP 500): the API is temporarily unavailable (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
+            "Download file file_1 failed: server error (HTTP 500): the API is temporarily unavailable (after 3 attempts; check your network connection and API base URL, or run 'codeness auth status' to verify credentials)"
         );
         assert_eq!(server.request_count(), 3);
     }
@@ -1421,7 +1421,7 @@ mod tests {
             download_file_with_policy("file_1", &config(&server), &fast_policy()).unwrap_err();
         assert_eq!(
             error.message,
-            "Download file file_1 failed: unexpected response (HTTP 400) (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
+            "Download file file_1 failed: unexpected response (HTTP 400) (after 3 attempts; check your network connection and API base URL, or run 'codeness auth status' to verify credentials)"
         );
         assert_eq!(server.request_count(), 3);
     }
@@ -1474,7 +1474,7 @@ mod tests {
         );
         assert_eq!(
             result.unwrap_err().message,
-            "Download file file_1 failed: the request did not succeed (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
+            "Download file file_1 failed: the request did not succeed (after 3 attempts; check your network connection and API base URL, or run 'codeness auth status' to verify credentials)"
         );
         assert_eq!(attempts, 3);
         assert_eq!(
@@ -2024,7 +2024,7 @@ mod tests {
                 assert_eq!(path, "d.txt");
                 assert_eq!(
                     error,
-                    "Upload file d.txt failed: Upload succeeded but no file ID returned (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
+                    "Upload file d.txt failed: Upload succeeded but no file ID returned (after 3 attempts; check your network connection and API base URL, or run 'codeness auth status' to verify credentials)"
                 );
             }
             other => panic!("expected failure, got {other:?}"),
@@ -2042,7 +2042,7 @@ mod tests {
             UploadResult::Failure { error, .. } => {
                 assert_eq!(
                     error,
-                    "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable."
+                    "Authentication failed: invalid or missing API key. Run 'codeness auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable."
                 )
             }
             other => panic!("expected failure, got {other:?}"),
@@ -2110,7 +2110,7 @@ mod tests {
             UploadResult::Failure { error, .. } => {
                 assert_eq!(
                     error,
-                    "Upload file i.txt failed: server error (HTTP 500): the API is temporarily unavailable (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
+                    "Upload file i.txt failed: server error (HTTP 500): the API is temporarily unavailable (after 3 attempts; check your network connection and API base URL, or run 'codeness auth status' to verify credentials)"
                 )
             }
             other => panic!("expected failure, got {other:?}"),
@@ -2132,7 +2132,7 @@ mod tests {
         match result {
             UploadResult::Failure { error, .. } => assert_eq!(
                 error,
-                "Upload file j.txt failed: unexpected response (HTTP 400) (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
+                "Upload file j.txt failed: unexpected response (HTTP 400) (after 3 attempts; check your network connection and API base URL, or run 'codeness auth status' to verify credentials)"
             ),
             other => panic!("expected failure, got {other:?}"),
         }

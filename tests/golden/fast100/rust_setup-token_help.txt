@@ -1,4 +1,4 @@
-Usage: claudex setup-token [options]
+Usage: codeness setup-token [options]
 
 Set up a long-lived authentication token (requires Claude subscription)
 

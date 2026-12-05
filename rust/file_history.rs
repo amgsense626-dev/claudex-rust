@@ -300,7 +300,7 @@ impl FileHistory {
     /// (`src/utils/fileHistory.ts:733-741`, `src/utils/envUtils.ts:7-14`:
     /// `CLAUDE_CONFIG_DIR`, then `~/.doge`). `legacy_config_dir` is therefore
     /// the *legacy* home, which is not necessarily this history's
-    /// `config_dir` (the Rust/Claudex home).
+    /// `config_dir` (the Rust/CodeNess home).
     ///
     /// Hard links are preferred; `ENOENT` drops the whole snapshot (legacy
     /// counts a failed snapshot and does not record it), while any other link

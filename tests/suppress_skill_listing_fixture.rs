@@ -24,11 +24,11 @@
 //!
 //! ## The seam
 //!
-//! No lib target, so the test drives `CARGO_BIN_EXE_claudex` with an isolated
+//! No lib target, so the test drives `CARGO_BIN_EXE_codeness` with an isolated
 //! config home, an isolated `HOME`, a temp project, and a loopback Chat
 //! Completions mock that records the request bodies. The resumed session is
 //! written to the exact file `SessionStore` reads —
-//! `<CLAUDEX_CONFIG_DIR>/data/sessions/<id>.json` (`rust/session.rs:3841-3844`,
+//! `<CODENESS_CONFIG_DIR>/data/sessions/<id>.json` (`rust/session.rs:3841-3844`,
 //! `:4146`) — and `--resume <id>` from that project's cwd loads it
 //! (`rust/main.rs:18436`).
 //!
@@ -252,7 +252,7 @@ impl Fixture {
     /// One project skill under the root `rust/skills.rs:2116-2126` walks, so the
     /// listing has a discovery-driven entry in both cases.
     fn write_project_skill(&self) {
-        let folder = self.project().join(".claudex/skills").join(SKILL_NAME);
+        let folder = self.project().join(".codeness/skills").join(SKILL_NAME);
         std::fs::create_dir_all(&folder).expect("skill directory");
         std::fs::write(
             folder.join("SKILL.md"),
@@ -365,12 +365,12 @@ struct Run {
 /// Every credential-like variable is removed rather than blanked, so a key in
 /// the operator's own environment can never reach this child.
 fn run(fixture: &Fixture, url: &str, id: &str) -> Run {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     for name in [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
-        "CLAUDEX_BASE_URL",
+        "CODENESS_BASE_URL",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "OPENAI_API_KEY",
         "DOGE_API_KEY",
@@ -387,11 +387,11 @@ fn run(fixture: &Fixture, url: &str, id: &str) -> Run {
     }
     command
         .current_dir(fixture.project())
-        .env("CLAUDEX_CONFIG_DIR", fixture.root.join("config"))
+        .env("CODENESS_CONFIG_DIR", fixture.root.join("config"))
         .env("CLAUDE_CONFIG_DIR", fixture.root.join("legacy-home"))
         .env("HOME", fixture.root.join("home"))
         .env("USERPROFILE", fixture.root.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1")
         .args([
             "--api-format",
@@ -407,7 +407,7 @@ fn run(fixture: &Fixture, url: &str, id: &str) -> Run {
         ]);
     let output = command
         .output()
-        .expect("the claudex binary under test runs");
+        .expect("the codeness binary under test runs");
     Run {
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

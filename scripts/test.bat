@@ -20,7 +20,7 @@ if /i "%~1"=="--help" goto help
 goto invalid
 
 :unit
-set "targets=--bin claudex"
+set "targets=--bin codeness"
 if "%~2"=="" goto run
 goto named
 
@@ -36,7 +36,7 @@ set "harness=-- --nocapture"
 goto named
 
 :serial
-set "targets=--bin claudex"
+set "targets=--bin codeness"
 set "harness=-- --test-threads=1"
 if "%~2"=="" goto run
 goto named
@@ -50,7 +50,7 @@ for /f "usebackq eol=# tokens=* delims=" %%G in ("scripts\serial-groups.txt") do
     if not "%%G"=="" (
         echo.
         echo [serial] %%G
-        cargo test --locked --all-features --bin claudex "%%G" -- --test-threads=1
+        cargo test --locked --all-features --bin codeness "%%G" -- --test-threads=1
         if errorlevel 1 (
             set "rc=1"
             goto finish
@@ -70,7 +70,7 @@ goto run
 :help
 echo Usage: test.bat [mode] [name]
 echo   all                    Run all tests ^(default^)
-echo   unit [filter]          Run unit tests in the claudex binary
+echo   unit [filter]          Run unit tests in the codeness binary
 echo   integration [target]   Run all integration targets or one named target
 echo   specific filter        Run matching tests across targets, with output
 echo   serial [filter]        Run binary unit tests with one test thread
@@ -123,13 +123,13 @@ for %%V in (
     ANTHROPIC_VERTEX_PROJECT_ID
     ANTHROPIC_FOUNDRY_BASE_URL
     ANTHROPIC_FOUNDRY_RESOURCE
-    CLAUDEX_API_KEY
-    CLAUDEX_API_FORMAT
-    CLAUDEX_BASE_URL
-    CLAUDEX_MODEL
-    CLAUDEX_CONFIG_DIR
-    CLAUDEX_BEDROCK_BEARER_TOKEN
-    CLAUDEX_VERTEX_ACCESS_TOKEN
+    CODENESS_API_KEY
+    CODENESS_API_FORMAT
+    CODENESS_BASE_URL
+    CODENESS_MODEL
+    CODENESS_CONFIG_DIR
+    CODENESS_BEDROCK_BEARER_TOKEN
+    CODENESS_VERTEX_ACCESS_TOKEN
     DOGE_API_KEY
     DOGE_BASE_URL
     MAX_THINKING_TOKENS

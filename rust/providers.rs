@@ -1306,7 +1306,7 @@ pub fn max_effort_reaches_the_wire(model: &str, kind: ProviderKind, base_url: &s
     let parsed = reqwest::Url::parse(base_url).ok();
     let host = parsed.as_ref().and_then(reqwest::Url::host_str);
     let (standard, switch_only) = super::chat_effort::chat_effort_wire(kind, host)
-        // An invalid `CLAUDEX_CHAT_EFFORT_MODE` already fails client
+        // An invalid `CODENESS_CHAT_EFFORT_MODE` already fails client
         // construction (`GatewaySupport::for_client`), so this fallback is
         // unreachable in a running session; treating it as a gateway keeps the
         // picker from hiding a level on a settings typo.
@@ -2455,7 +2455,7 @@ impl ProviderAdapter for Anthropic {
                 // "invalid Anthropic thinking signature" while the streaming
                 // path handled the identical bytes. That is user-visible on the
                 // default `--output-format text`/`json` path, i.e. a plain
-                // `claudex "prompt"`, against the compat proxies this fork
+                // `codeness "prompt"`, against the compat proxies this fork
                 // exists for. Fixed to default `""` here, exactly as the
                 // streaming path does.
                 //
@@ -6804,7 +6804,7 @@ mod tests {
     ///   streaming parser and legacy, which initialises `signature: ''` when it
     ///   opens a thinking block (`claude.ts:2173-2174`) and never re-reads it on
     ///   the non-streaming carry (`:876-888`). Requiring the key here was
-    ///   strictly *stricter than legacy* and killed the plain `claudex "prompt"`
+    ///   strictly *stricter than legacy* and killed the plain `codeness "prompt"`
     ///   turn against any provider that omits the field; that was the bug.
     /// * The port's unsigned `Reasoning` block (Chat `reasoning_content`, Gemini
     ///   thought parts, legacy imports) STILL fails before a follow-up: it has

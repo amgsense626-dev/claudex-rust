@@ -105,9 +105,9 @@ impl ThemeConfig {
 
     /// Load from config file
     fn load_from_config() -> Result<Self, String> {
-        // Read from ~/.claudex/theme.json
+        // Read from ~/.codeness/theme.json
         let home = dirs::home_dir().ok_or("Cannot find home directory")?;
-        let config_dir = home.join(".claudex");
+        let config_dir = home.join(".codeness");
         let theme_path = config_dir.join("theme.json");
 
         if !theme_path.exists() {
@@ -123,7 +123,7 @@ impl ThemeConfig {
     /// Save to config file
     pub fn save_to_config(&self) -> Result<(), String> {
         let home = dirs::home_dir().ok_or("Cannot find home directory")?;
-        let config_dir = home.join(".claudex");
+        let config_dir = home.join(".codeness");
 
         std::fs::create_dir_all(&config_dir)
             .map_err(|e| format!("Cannot create config dir: {}", e))?;

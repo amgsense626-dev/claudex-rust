@@ -1,4 +1,4 @@
-//! `claudex context` renders the legacy per-category panel from the newest
+//! `codeness context` renders the legacy per-category panel from the newest
 //! persisted session, and keeps the no-session error.
 //!
 //! The fixture deliberately configures no provider credential: the panel then
@@ -7,7 +7,7 @@
 use std::{fs, path::Path, process::Command};
 
 fn cli(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(name) {
@@ -16,7 +16,7 @@ fn cli(root: &Path) -> Command {
     }
     command
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))

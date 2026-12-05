@@ -142,7 +142,7 @@ fn exchange(tier: Value, explicit: [Option<&str>; 2], expected: [Option<&str>; 2
         }
         seen
     });
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codeness"));
     cmd.env_clear();
     for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(key) {
@@ -162,12 +162,12 @@ fn exchange(tier: Value, explicit: [Option<&str>; 2], expected: [Option<&str>; 2
     let agent = json!({"specialist":{"description":"fixture","prompt":OWNER,"model":PARENT}});
     let output = cmd
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy"))
         .env("LAB_KEY", "parent-fixture")
         .env("OTHER_KEY", "forbidden-fixture")
         .env("OPENAI_BASE_URL", &url)
-        .env("CLAUDEX_TOOL_USE_SUMMARY_MODEL", "Not/Hook")
+        .env("CODENESS_TOOL_USE_SUMMARY_MODEL", "Not/Hook")
         .env("ANTHROPIC_SMALL_FAST_MODEL", "Also/NotHook")
         .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
         .env("NO_PROXY", "localhost,127.0.0.1")
@@ -177,7 +177,7 @@ fn exchange(tier: Value, explicit: [Option<&str>; 2], expected: [Option<&str>; 2
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
         .env("ENABLE_TOOL_SEARCH", "false")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env("API_TIMEOUT_MS", "6000")
         .args([
             "-p",

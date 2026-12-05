@@ -1859,42 +1859,42 @@ mod tests {
         KeyEvent::new(code, modifiers)
     }
 
-    /// A synthetic settings home, with `HOME`/`CLAUDEX_CONFIG_DIR` pinned for
+    /// A synthetic settings home, with `HOME`/`CODENESS_CONFIG_DIR` pinned for
     /// the duration so nothing in the write chain can resolve the operator's
     /// real config. The guard is dropped (and the variables restored) even if
     /// an assertion panics.
     struct TempSettings {
         dir: std::path::PathBuf,
         home: Option<std::ffi::OsString>,
-        claudex: Option<std::ffi::OsString>,
+        codeness: Option<std::ffi::OsString>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl TempSettings {
         fn new(name: &str) -> Self {
-            // One process-wide env lock: `HOME`/`CLAUDEX_CONFIG_DIR` are read by
+            // One process-wide env lock: `HOME`/`CODENESS_CONFIG_DIR` are read by
             // other modules' tests too, and two different mutexes would let a
             // concurrent `set_var` race them.
             let lock = crate::test_support::process_env_guard();
             let dir = std::env::temp_dir().join(format!(
-                "claudex-theme-picker-{name}-{}",
+                "codeness-theme-picker-{name}-{}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("temp settings dir");
             let home = std::env::var_os("HOME");
-            let claudex = std::env::var_os("CLAUDEX_CONFIG_DIR");
+            let codeness = std::env::var_os("CODENESS_CONFIG_DIR");
             // Edition 2024 makes env mutation unsafe. `paths()` is synthetic, so
             // this is belt-and-braces against a resolver path inside the write
             // chain; the lock keeps sibling tests from observing the swap.
             unsafe {
                 std::env::set_var("HOME", &dir);
-                std::env::set_var("CLAUDEX_CONFIG_DIR", &dir);
+                std::env::set_var("CODENESS_CONFIG_DIR", &dir);
             }
             Self {
                 dir,
                 home,
-                claudex,
+                codeness,
                 _lock: lock,
             }
         }
@@ -1929,9 +1929,9 @@ mod tests {
                     Some(value) => std::env::set_var("HOME", value),
                     None => std::env::remove_var("HOME"),
                 }
-                match &self.claudex {
-                    Some(value) => std::env::set_var("CLAUDEX_CONFIG_DIR", value),
-                    None => std::env::remove_var("CLAUDEX_CONFIG_DIR"),
+                match &self.codeness {
+                    Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
+                    None => std::env::remove_var("CODENESS_CONFIG_DIR"),
                 }
             }
             let _ = std::fs::remove_dir_all(&self.dir);

@@ -1537,7 +1537,7 @@ fn strip_env_prefix(command: &str) -> String {
     }
 
     // Must have consumed something and have a command remaining
-    if i <= 4 || i >= chars.len() {
+    if i >= chars.len() {
         return command.to_string();
     }
 

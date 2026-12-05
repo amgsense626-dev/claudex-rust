@@ -48,7 +48,7 @@
 //!
 //! `Cargo.toml` declares `[[bin]]` and no `[lib]`, so a `tests/` target cannot
 //! name `SseDecoder` or `StreamState`. The honest end-to-end seam is the real
-//! `claudex` binary against a loopback fixture: these tests therefore exercise
+//! `codeness` binary against a loopback fixture: these tests therefore exercise
 //! the real decoder, the real transport loop and the real `RichStream` consumer
 //! — which is also the shipped path (`rust/main.rs` calls `stream_rich`). The
 //! in-crate tests for the same rules live beside the decoder in `rust/api.rs`.
@@ -61,9 +61,9 @@
 //! the repo root, so `is_git_repository` stays false for the child's cwd.
 //!
 //! Every fixture binds an ephemeral loopback port and every child gets
-//! `CLAUDEX_BASE_URL`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and
+//! `CODENESS_BASE_URL`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and
 //! `GEMINI_BASE_URL` pinned to it. Both names matter: legacy config deletes
-//! `ANTHROPIC_BASE_URL` while `CLAUDEX_BASE_URL` survives. No real endpoint is
+//! `ANTHROPIC_BASE_URL` while `CODENESS_BASE_URL` survives. No real endpoint is
 //! contacted anywhere in this file.
 
 use std::{
@@ -228,27 +228,27 @@ fn read_request(socket: &mut std::net::TcpStream) -> String {
 // ---------------------------------------------------------------------------
 
 fn run_streaming(fixture: &Fixture, base_url: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(fixture.work())
-        .env("CLAUDEX_CONFIG_DIR", fixture.config())
+        .env("CODENESS_CONFIG_DIR", fixture.config())
         .env("CLAUDE_CONFIG_DIR", fixture.root.join("legacy"))
         .env("HOME", fixture.home())
         .env("USERPROFILE", fixture.home())
         .env("LOCALAPPDATA", fixture.home())
         .env("APPDATA", fixture.home())
-        .env("CLAUDEX_API_KEY", "lane-sse-r81-fixture-key")
+        .env("CODENESS_API_KEY", "lane-sse-r81-fixture-key")
         .env("ANTHROPIC_API_KEY", "lane-sse-r81-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
         // Containment: every base-URL name any provider reads is pinned to the
         // loopback fixture. Unsetting one would NOT disable a provider.
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .env("OPENAI_BASE_URL", base_url)
         .env("GEMINI_BASE_URL", base_url)
         // One attempt, so a retry cannot blur which attempt produced the result.
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
         .args([
             "--api-format",
@@ -263,7 +263,7 @@ fn run_streaming(fixture: &Fixture, base_url: &str) -> Output {
             "ping",
         ])
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 /// The assistant text the run reported, reassembled from the `stream-json`

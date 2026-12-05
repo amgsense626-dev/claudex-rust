@@ -373,7 +373,7 @@ const _: () = assert!(DEFAULT_PARSE_TIMEOUT_MS > MEASURED_COLD_START_P_MAX_MS);
 /// Legacy reads `CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS` the same way
 /// (`parser.ts:208-215`): a positive integer wins, anything else falls back.
 fn parse_timeout() -> Duration {
-    let raw = env::var("CLAUDEX_PWSH_PARSE_TIMEOUT_MS")
+    let raw = env::var("CODENESS_PWSH_PARSE_TIMEOUT_MS")
         .ok()
         .or_else(|| env::var("CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS").ok());
     if let Some(ms) = raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -467,7 +467,7 @@ pub fn parse_power_shell_command(command: &str) -> Option<PsParsed> {
 /// 7+, which is the fast path), then `powershell` (5.1).
 fn candidate_executables() -> Vec<String> {
     let mut candidates = Vec::new();
-    if let Ok(path) = env::var("CLAUDEX_POWERSHELL_PATH")
+    if let Ok(path) = env::var("CODENESS_POWERSHELL_PATH")
         && !path.trim().is_empty()
     {
         candidates.push(path);
@@ -660,7 +660,7 @@ fn parse_power_shell_command_uncached(command: &str) -> Option<PsParsed> {
             MAX_CONCURRENT_PARSERS,
             list.len()
         ));
-        if env::var("CLAUDEX_PWSH_PARSE_DEBUG").is_ok() {
+        if env::var("CODENESS_PWSH_PARSE_DEBUG").is_ok() {
             eprintln!(
                 "[ps-parse] no free parser slot within {}ms",
                 (bound * 2).as_millis()
@@ -784,7 +784,7 @@ fn run_parser(executable: &str, encoded_script: &str, bound: Duration) -> Parser
                     // diagnostic this is indistinguishable from "no parser",
                     // which is how the broken `Trim` line stayed invisible for
                     // three rounds: report it when the operator asks.
-                    if env::var("CLAUDEX_PWSH_PARSE_DEBUG").is_ok() {
+                    if env::var("CODENESS_PWSH_PARSE_DEBUG").is_ok() {
                         eprintln!(
                             "[ps-parse] {executable} exited {}; stderr: {}",
                             code_of(&status),
@@ -821,7 +821,7 @@ fn run_parser(executable: &str, encoded_script: &str, bound: Duration) -> Parser
                         elapsed_ms: elapsed_ms(started),
                     },
                     Err(err) => {
-                        if env::var("CLAUDEX_PWSH_PARSE_DEBUG").is_ok() {
+                        if env::var("CODENESS_PWSH_PARSE_DEBUG").is_ok() {
                             eprintln!(
                                 "[ps-parse] {executable} output did not match PsParsed: {err}; head: {}",
                                 json.trim().chars().take(240).collect::<String>()
@@ -842,7 +842,7 @@ fn run_parser(executable: &str, encoded_script: &str, bound: Duration) -> Parser
                 let _ = child.kill();
                 let _ = child.wait();
                 let waited = elapsed_ms(started);
-                if env::var("CLAUDEX_PWSH_PARSE_DEBUG").is_ok() {
+                if env::var("CODENESS_PWSH_PARSE_DEBUG").is_ok() {
                     eprintln!(
                         "[ps-parse] {executable} timed out after {}ms (waited {waited}ms; \
                          the bound is DEFAULT_PARSE_TIMEOUT_MS unless overridden)",
@@ -2008,7 +2008,7 @@ mod tests {
                     panic!(
                         "{label}: parse seam returned None for {command:?} on Windows — the \
                          parser-backed permission path is DEAD. Last failure was: {last}; re-run \
-                         with CLAUDEX_PWSH_PARSE_DEBUG=1 for the stderr, and probe the host \
+                         with CODENESS_PWSH_PARSE_DEBUG=1 for the stderr, and probe the host \
                          directly (powershell.exe -NoProfile -NonInteractive -EncodedCommand \
                          ...). The bound is {DEFAULT_PARSE_TIMEOUT_MS}ms."
                     );
@@ -3404,15 +3404,15 @@ mod tests {
         // Legacy reads CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS, a positive integer wins
         // and anything else falls back (`parser.ts:208-215`); the port answers
         // both names.
-        let _claudex = SavedEnv::set("CLAUDEX_PWSH_PARSE_TIMEOUT_MS", "18000");
+        let _codeness = SavedEnv::set("CODENESS_PWSH_PARSE_TIMEOUT_MS", "18000");
         assert_eq!(parse_timeout(), Duration::from_millis(18_000));
-        let _garbage = SavedEnv::set("CLAUDEX_PWSH_PARSE_TIMEOUT_MS", "not-a-number");
+        let _garbage = SavedEnv::set("CODENESS_PWSH_PARSE_TIMEOUT_MS", "not-a-number");
         assert_eq!(
             parse_timeout(),
             Duration::from_millis(DEFAULT_PARSE_TIMEOUT_MS),
             "a non-numeric override must fall back to the documented bound, not to zero"
         );
-        let _zero = SavedEnv::set("CLAUDEX_PWSH_PARSE_TIMEOUT_MS", "0");
+        let _zero = SavedEnv::set("CODENESS_PWSH_PARSE_TIMEOUT_MS", "0");
         assert_eq!(
             parse_timeout(),
             Duration::from_millis(DEFAULT_PARSE_TIMEOUT_MS),
@@ -3421,7 +3421,7 @@ mod tests {
         // The port-specific name wins when both are present, so an operator can
         // set one without fighting the other.
         let _legacy_name = SavedEnv::set("CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS", "19000");
-        let _mine = SavedEnv::set("CLAUDEX_PWSH_PARSE_TIMEOUT_MS", "20000");
+        let _mine = SavedEnv::set("CODENESS_PWSH_PARSE_TIMEOUT_MS", "20000");
         assert_eq!(parse_timeout(), Duration::from_millis(20_000));
     }
 

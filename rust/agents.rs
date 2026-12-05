@@ -17,7 +17,7 @@
 //! API client belong to another domain, so this module builds the request
 //! (system prompt, resolved tools, hooks context, limits), drives the
 //! `SubagentStart` / `SubagentStop` hooks, and assembles the result the parent
-//! agent sees. `claudex agents` remains a read-only listing.
+//! agent sees. `codeness agents` remains a read-only listing.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
@@ -457,15 +457,15 @@ pub fn load_agent_memory_prompt(agent_type: &str, scope: AgentMemoryScope) -> St
 
 const GENERAL_PURPOSE_IDENTITY: (&str, &str) = (
     "You are an agent for Claude Code, Anthropic's official CLI for Claude.",
-    "You are a coding agent in Claudex.",
+    "You are a coding agent in CodeNess.",
 );
 const EXPLORE_IDENTITY: (&str, &str) = (
     "You are a file search specialist for Claude Code, Anthropic's official CLI for Claude.",
-    "You are a file search specialist in Claudex.",
+    "You are a file search specialist in CodeNess.",
 );
 const PLAN_IDENTITY: (&str, &str) = (
     "You are a software architect and planning specialist for Claude Code.",
-    "You are a software architect and planning specialist in Claudex.",
+    "You are a software architect and planning specialist in CodeNess.",
 );
 
 const GENERAL_PURPOSE_GUIDELINES: &str = "Your strengths:
@@ -890,7 +890,7 @@ pub fn built_in_agents() -> Vec<AgentDefinition> {
 /// # Examples
 ///
 /// ```
-/// use claudex::agents::{BuiltinAgentGates, built_in_agents_for};
+/// use codeness::agents::{BuiltinAgentGates, built_in_agents_for};
 ///
 /// let gates = BuiltinAgentGates::from_environment();
 /// let agents = built_in_agents_for(gates);
@@ -1430,7 +1430,7 @@ fn markdown_agent_field_names(text: &str) -> Vec<String> {
 /// # Examples
 ///
 /// ```
-/// use claudex::agents::{parse_agent_markdown, AgentSource};
+/// use codeness::agents::{parse_agent_markdown, AgentSource};
 /// use std::path::Path;
 ///
 /// let path = Path::new(".claude/agents/my-agent.md");
@@ -1604,7 +1604,7 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
 /// # Examples
 ///
 /// ```
-/// use claudex::agents::{parse_agent_json, AgentSource};
+/// use codeness::agents::{parse_agent_json, AgentSource};
 /// use serde_json::json;
 ///
 /// let definition = json!({
@@ -2026,7 +2026,7 @@ fn agent_sources_for(enabled: &[crate::config::SettingSource]) -> BTreeSet<Strin
 /// # Examples
 ///
 /// ```
-/// use claudex::agents::{active_agents, AgentDefinition, AgentSource};
+/// use codeness::agents::{active_agents, AgentDefinition, AgentSource};
 ///
 /// let mut all = vec![
 ///     AgentDefinition::new("my-agent", "Built-in version", "...".to_string()),
@@ -2143,7 +2143,7 @@ fn plugin_agent_roots(plugin: &crate::plugins::PluginDescriptor) -> Vec<PathBuf>
 ///
 /// Discovers and loads agent definitions from built-in agents plus user/project/local
 /// directories based on the `--setting-sources` process flag. Uses default paths:
-/// current working directory, home directory, and `~/.claudex` config directory.
+/// current working directory, home directory, and `~/.codeness` config directory.
 ///
 /// # Arguments
 ///
@@ -2156,7 +2156,7 @@ fn plugin_agent_roots(plugin: &crate::plugins::PluginDescriptor) -> Vec<PathBuf>
 /// # Examples
 ///
 /// ```
-/// use claudex::agents::{load_agents, default_setting_sources};
+/// use codeness::agents::{load_agents, default_setting_sources};
 ///
 /// let sources = default_setting_sources();
 /// let result = load_agents(&sources);
@@ -2180,9 +2180,9 @@ pub fn load_agents(sources: &BTreeSet<String>) -> AgentLoadResult {
 /// Get default agent directory roots for the current process.
 fn default_agent_roots() -> (PathBuf, Option<PathBuf>, Option<PathBuf>) {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let config_dir = env::var_os("CLAUDEX_CONFIG_DIR")
+    let config_dir = env::var_os("CODENESS_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| crate::config::home_dir().map(|path| path.join(".claudex")));
+        .or_else(|| crate::config::home_dir().map(|path| path.join(".codeness")));
     (cwd, crate::config::home_dir(), config_dir)
 }
 
@@ -2197,7 +2197,7 @@ fn default_agent_roots() -> (PathBuf, Option<PathBuf>, Option<PathBuf>) {
 /// * `sources` - Set of enabled source names
 /// * `cwd` - Current working directory for project/local agents
 /// * `home` - Home directory for user agents (optional)
-/// * `config_dir` - Config directory (e.g., `~/.claudex`) for user agents (optional)
+/// * `config_dir` - Config directory (e.g., `~/.codeness`) for user agents (optional)
 ///
 /// # Returns
 ///
@@ -2222,7 +2222,7 @@ pub fn load_agents_from(
 /// * `sources` - Set of enabled source names
 /// * `cwd` - Current working directory
 /// * `home` - Home directory (optional)
-/// * `config_dir` - Config directory like `~/.claudex` (optional)
+/// * `config_dir` - Config directory like `~/.codeness` (optional)
 /// * `legacy_home` - Legacy Claude config home (`$CLAUDE_CONFIG_DIR` or `~/.doge`, optional)
 /// * `managed_dir` - Managed/policy settings directory (optional)
 ///
@@ -2286,7 +2286,7 @@ pub fn load_agents_from_roots_for(
     // precedence.
     let inputs = crate::markdown_config::MarkdownRootInputs {
         subdir: "agents",
-        generations: &[".claudex", ".claude"],
+        generations: &[".codeness", ".claude"],
         cwd,
         home,
         legacy_home,
@@ -2321,10 +2321,10 @@ pub fn load_agents_from_roots_for(
         // (`loadAgentsDir.ts:193-220`) — for project agents that is the
         // SHALLOWEST directory. [`active_agents`] keeps the first of a tie, so
         // the ancestors are handed to it shallowest-first to reach the same
-        // winner. Within one directory `.claudex` still precedes `.claude`, so
+        // winner. Within one directory `.codeness` still precedes `.claude`, so
         // the Rust-native generation wins its own tie.
         let mut groups = crate::markdown_config::project_subdir_groups(
-            &[".claudex", ".claude"],
+            &[".codeness", ".claude"],
             "agents",
             cwd,
             home,
@@ -2337,7 +2337,7 @@ pub fn load_agents_from_roots_for(
     }
     if sources.contains("local") {
         roots.push((cwd.join(".claude/agents.local"), AgentSource::Local));
-        roots.push((cwd.join(".claudex/agents.local"), AgentSource::Local));
+        roots.push((cwd.join(".codeness/agents.local"), AgentSource::Local));
     }
     // One identity set across every root, so a file reached through two config
     // roots is parsed once (`markdownConfigLoader.ts:380-414`).
@@ -2379,10 +2379,10 @@ pub fn load_agents_from_roots_for(
 /// # Examples
 ///
 /// ```
-/// use claudex::agents::load_plugin_agents;
+/// use codeness::agents::load_plugin_agents;
 /// use std::path::PathBuf;
 ///
-/// let plugin_dirs = vec![PathBuf::from("~/.claudex/plugins")];
+/// let plugin_dirs = vec![PathBuf::from("~/.codeness/plugins")];
 /// let agents = load_plugin_agents(&plugin_dirs);
 /// println!("Loaded {} plugin agents", agents.len());
 /// ```
@@ -2418,19 +2418,19 @@ pub fn load_plugin_agents(directories: &[PathBuf]) -> Vec<AgentDefinition> {
 /// CLI means "stay out of the user's config dir", not "ignore the project the
 /// user chose to run in" (`main.rs:191-193`).
 fn project_plugin_directories(cwd: &Path) -> Vec<PathBuf> {
-    vec![cwd.join(".claudex/plugins"), cwd.join(".claude/plugins")]
+    vec![cwd.join(".codeness/plugins"), cwd.join(".claude/plugins")]
 }
 
 /// Determine default plugin directories to search for agent definitions.
 ///
-/// Returns project-local plugin directories (`.claudex/plugins`, `.claude/plugins`)
+/// Returns project-local plugin directories (`.codeness/plugins`, `.claude/plugins`)
 /// plus the install paths of enabled plugins from the config directory.
 /// Disabled plugins are excluded.
 ///
 /// # Arguments
 ///
 /// * `cwd` - Current working directory for project-local plugins
-/// * `config_dir` - Config directory (e.g., `~/.claudex`) for installed plugins
+/// * `config_dir` - Config directory (e.g., `~/.codeness`) for installed plugins
 ///
 /// # Returns
 ///
@@ -2439,11 +2439,11 @@ fn project_plugin_directories(cwd: &Path) -> Vec<PathBuf> {
 /// # Examples
 ///
 /// ```
-/// use claudex::agents::default_plugin_directories;
+/// use codeness::agents::default_plugin_directories;
 /// use std::path::Path;
 ///
 /// let cwd = Path::new(".");
-/// let config_dir = Some(Path::new("/home/user/.claudex"));
+/// let config_dir = Some(Path::new("/home/user/.codeness"));
 /// let dirs = default_plugin_directories(cwd, config_dir);
 /// ```
 pub fn default_plugin_directories(cwd: &Path, config_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -2501,7 +2501,7 @@ fn enabled_installed_plugin_dirs(config_root: &Path) -> Vec<PathBuf> {
 /// # Examples
 ///
 /// ```
-/// use claudex::agents::{load_agents_with_plugins, default_setting_sources};
+/// use codeness::agents::{load_agents_with_plugins, default_setting_sources};
 /// use std::path::PathBuf;
 ///
 /// let sources = default_setting_sources();
@@ -2538,7 +2538,7 @@ pub fn load_agents_with_plugins(
 /// Load agents with automatically detected plugin directories.
 ///
 /// Convenience function that auto-detects plugin directories from the environment
-/// (project-local directories and enabled installed plugins). Used by `claudex agents`
+/// (project-local directories and enabled installed plugins). Used by `codeness agents`
 /// command and the Agent tool when no session context is available.
 ///
 /// # Arguments
@@ -2552,7 +2552,7 @@ pub fn load_agents_with_plugins(
 /// # Examples
 ///
 /// ```
-/// use claudex::agents::{load_agents_with_default_plugins, default_setting_sources};
+/// use codeness::agents::{load_agents_with_default_plugins, default_setting_sources};
 ///
 /// let sources = default_setting_sources();
 /// let result = load_agents_with_default_plugins(&sources);
@@ -4124,7 +4124,7 @@ pub fn run_subagent_with_cancel(
             return Err(error);
         }
         let output_file = std::env::temp_dir()
-            .join("claudex-agent-output")
+            .join("codeness-agent-output")
             .join(format!("{agent_id}.json"));
         // The handle owns the tree from here; its (background) executor applies
         // the keep/remove rule when the run settles.
@@ -5208,10 +5208,10 @@ pub fn run_forked_agent(params: &ForkedAgentParams<'_>) -> Result<ForkedAgentRes
 }
 
 // ---------------------------------------------------------------------------
-// `claudex agents` listing
+// `codeness agents` listing
 // ---------------------------------------------------------------------------
 
-/// Dispatch `claudex agents`, preserving the legacy text shape while making
+/// Dispatch `codeness agents`, preserving the legacy text shape while making
 /// source precedence and shadowed definitions explicit.
 ///
 /// The listing includes plugin agents because that is what legacy lists: its
@@ -5299,7 +5299,7 @@ fn create_agent_command(args: &[String]) -> Result<()> {
             "--location" => location = take_value(args, &mut index, "--location")?,
             "--force" => force = true,
             value => bail!(
-                "usage: claudex agents create --name <TYPE> --description <TEXT> \
+                "usage: codeness agents create --name <TYPE> --description <TEXT> \
                  (--prompt <TEXT>|--prompt-file <PATH>) [--tools all|none|a,b] \
                  [--model M | --model-tier fast|balance|quality] [--color C] [--memory user|project|local] [--location project|user] \
                  [--force] (got {value})"
@@ -5339,7 +5339,7 @@ fn edit_agent_command(args: &[String]) -> Result<()> {
         .first()
         .filter(|value| !value.starts_with('-'))
         .context(
-            "usage: claudex agents edit <TYPE> [--description TEXT] [--prompt TEXT] \
+            "usage: codeness agents edit <TYPE> [--description TEXT] [--prompt TEXT] \
              [--prompt-file PATH] [--tools all|none|a,b] [--model M | --model-tier fast|balance|quality] [--color C] \
              [--memory user|project|local] [--effort E]",
         )?
@@ -5375,7 +5375,7 @@ fn edit_agent_command(args: &[String]) -> Result<()> {
             "--color" => color = Some(take_value(args, &mut index, "--color")?),
             "--memory" => memory = Some(take_value(args, &mut index, "--memory")?),
             "--effort" => effort = Some(take_value(args, &mut index, "--effort")?),
-            value => bail!("usage: claudex agents edit <TYPE> [options] (got {value})"),
+            value => bail!("usage: codeness agents edit <TYPE> [options] (got {value})"),
         }
         index += 1;
     }
@@ -5402,10 +5402,10 @@ fn delete_agent_command(args: &[String]) -> Result<()> {
     let name = args
         .first()
         .filter(|value| !value.starts_with('-'))
-        .context("usage: claudex agents delete <TYPE> --yes")?
+        .context("usage: codeness agents delete <TYPE> --yes")?
         .clone();
     if !args.iter().any(|value| value == "--yes") {
-        bail!("deleting an agent requires --yes: claudex agents delete {name} --yes");
+        bail!("deleting an agent requires --yes: codeness agents delete {name} --yes");
     }
     let sources = default_setting_sources();
     let loaded = load_agents_with_default_plugins(&sources);
@@ -5441,7 +5441,7 @@ fn parse_setting_sources(args: &GenericArgs) -> Result<BTreeSet<String>> {
                 selected = selected_agent_sources(&value["--setting-sources=".len()..])?;
             }
             value => {
-                bail!("usage: claudex agents [--setting-sources user,project,local] (got {value})")
+                bail!("usage: codeness agents [--setting-sources user,project,local] (got {value})")
             }
         }
         index += 1;
@@ -6010,7 +6010,7 @@ fn memory_path_key(path: &Path) -> String {
 }
 
 /// `isMemoryFilePath` — CLAUDE.md / CLAUDE.local.md anywhere, plus `.md` files
-/// under a `.claude/rules/` (or `.claudex/rules/`) directory.
+/// under a `.claude/rules/` (or `.codeness/rules/`) directory.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_memory_file_path(path: &Path) -> bool {
     let name = path
@@ -6024,11 +6024,11 @@ pub fn is_memory_file_path(path: &Path) -> bool {
         return false;
     }
     let text = path.to_string_lossy().replace('\\', "/");
-    text.contains("/.claude/rules/") || text.contains("/.claudex/rules/")
+    text.contains("/.claude/rules/") || text.contains("/.codeness/rules/")
 }
 
 /// Project config directories probed inside each ancestor, in legacy order.
-const PROJECT_CONFIG_DIRS: [&str; 2] = [".claude", ".claudex"];
+const PROJECT_CONFIG_DIRS: [&str; 2] = [".claude", ".codeness"];
 
 /// Load every instruction file for the current project, in the legacy order:
 /// managed, user, then project and local files from the root of the working
@@ -7898,7 +7898,7 @@ mod tests {
         let hooks = crate::hooks::ProcessHooks::new().with_command(
             crate::hooks::HookEvent::SubagentStop,
             crate::hooks::HookCommand::new(
-                "claudex-test-hook-that-does-not-exist",
+                "codeness-test-hook-that-does-not-exist",
                 Vec::<String>::new(),
             ),
         );
@@ -8572,7 +8572,7 @@ mod tests {
     #[test]
     fn plugin_agents_reach_the_roster_and_a_same_named_project_agent_wins() {
         let root = tempfile::tempdir().unwrap();
-        let plugin_dirs = root.path().join(".claudex/plugins");
+        let plugin_dirs = root.path().join(".codeness/plugins");
         fs::create_dir_all(&plugin_dirs).unwrap();
         // Declared agent files, plus a malformed file that legacy skips
         // silently rather than reporting. `plan.md` is declared here because a
@@ -8601,7 +8601,7 @@ mod tests {
 
         // 1. With no competing definition, both plugin agents are in the roster
         //    and tagged as plugin agents (this is the bug being fixed: they were
-        //    only ever in the `claudex agents` listing).
+        //    only ever in the `codeness agents` listing).
         let loaded =
             load_agents_from_with_plugins(&sources, root.path(), None, None, &plugin_dirs_arg);
         let x = loaded
@@ -8677,7 +8677,7 @@ mod tests {
         // 3. A plugin agent beats a built-in of the same type, because the
         //    plugin group is applied after the built-in group.
         fs::write(
-            root.path().join(".claudex/plugins/demo/agents/plan.md"),
+            root.path().join(".codeness/plugins/demo/agents/plan.md"),
             agent_file("Plan", "Plugin Plan"),
         )
         .unwrap();
@@ -8722,7 +8722,7 @@ mod tests {
             ),
         ] {
             let root = tempfile::tempdir().unwrap();
-            let plugin_dirs = root.path().join(".claudex/plugins");
+            let plugin_dirs = root.path().join(".codeness/plugins");
             let plugin = plugin_dirs.join("demo");
             fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
             fs::create_dir_all(plugin.join("docs")).unwrap();
@@ -8764,7 +8764,7 @@ mod tests {
                     .is_some_and(|name| name == "reviewer")
             );
 
-            // The roster entry point (what the Agent tool and `claudex agents`
+            // The roster entry point (what the Agent tool and `codeness agents`
             // use) sees it too, not just the raw loader.
             let loaded = load_agents_from_with_plugins(
                 &BTreeSet::from(["project".to_owned()]),
@@ -8797,7 +8797,7 @@ mod tests {
     #[test]
     fn a_non_markdown_file_component_is_rejected_by_the_manifest_schema() {
         let root = tempfile::tempdir().unwrap();
-        let plugin_dirs = root.path().join(".claudex/plugins");
+        let plugin_dirs = root.path().join(".codeness/plugins");
         let plugin = plugin_dirs.join("demo");
         fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
         fs::create_dir_all(plugin.join("docs")).unwrap();
@@ -8828,7 +8828,7 @@ mod tests {
     #[test]
     fn plugin_agent_frontmatter_cannot_escalate_but_project_agent_can() {
         let root = tempfile::tempdir().unwrap();
-        let plugin_dirs = root.path().join(".claudex/plugins");
+        let plugin_dirs = root.path().join(".codeness/plugins");
         fs::create_dir_all(&plugin_dirs).unwrap();
         // Everything a plugin might try to buy for itself, plus everything a
         // plugin is allowed to set — so over-stripping fails loudly too.
@@ -9394,7 +9394,7 @@ mod tests {
 
     #[test]
     fn agent_model_tier_tool_input_is_typed_and_rejects_conflicts() {
-        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
         let parse = |extra: Value| {
             let mut value = json!({"description":"probe","prompt":"probe"});
             value
@@ -9442,7 +9442,7 @@ mod tests {
 
     #[test]
     fn agent_model_tier_definitions_validate_both_spellings() {
-        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("probe.md");
         let markdown = |fields: &str| {
@@ -9527,7 +9527,7 @@ mod tests {
             }
         }
         drop(_migration);
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         assert!(markdown("model: sonnet\nmodel_tier: fast").is_err());
         assert!(json_def(json!({"model":"sonnet", "model_tier":"fast"})).is_err());
     }
@@ -9537,7 +9537,7 @@ mod tests {
         use crate::config::{ApiFormat, Settings};
         use crate::provider_types::ProviderKind;
 
-        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reviewer.md");
         fs::write(
@@ -10339,6 +10339,8 @@ mod tests {
     /// drive root has exactly one, and that one is never probed.
     struct HermeticWorkspace {
         root: PathBuf,
+        _env: crate::test_support::EnvGuard,
+        _serial: std::sync::MutexGuard<'static, ()>,
     }
 
     impl HermeticWorkspace {
@@ -10347,12 +10349,18 @@ mod tests {
             let number = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let base = Self::usable_root();
             let root = base.join(format!(
-                "claudex-hermetic-{}-{}",
+                "codeness-hermetic-{}-{}",
                 std::process::id(),
                 number
             ));
             fs::create_dir_all(&root)
                 .unwrap_or_else(|error| panic!("cannot create {}: {error}", root.display()));
+            let serial = crate::test_support::process_env_guard();
+            let env = crate::test_support::EnvGuard::new(&["HOME", "USERPROFILE"]);
+            unsafe {
+                std::env::set_var("HOME", &root);
+                std::env::set_var("USERPROFILE", &root);
+            }
             // Defence in depth: with the root excluded from the walk nothing
             // above `root` is read, so this must never fire. If it does, the
             // ancestor walk regressed and every count assertion below is junk.
@@ -10366,7 +10374,11 @@ mod tests {
                     directory.display()
                 );
             }
-            Self { root }
+            Self {
+                root,
+                _env: env,
+                _serial: serial,
+            }
         }
 
         fn path(&self) -> &Path {
@@ -10422,7 +10434,7 @@ mod tests {
             static PROBE_COUNTER: std::sync::atomic::AtomicUsize =
                 std::sync::atomic::AtomicUsize::new(0);
             let probe = format!(
-                "claudex-hermetic-probe-{}-{}",
+                "codeness-hermetic-probe-{}-{}",
                 std::process::id(),
                 PROBE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             );
@@ -10534,7 +10546,7 @@ mod tests {
 
     fn memory_paths(root: &Path) -> crate::config::SettingsPaths {
         crate::config::SettingsPaths::from_parts(
-            root.join("claudex"),
+            root.join("codeness"),
             root.join("legacy"),
             root.join("project"),
             root.join("managed"),
@@ -11307,7 +11319,7 @@ mod tests {
         assert!(is_memory_file_path(Path::new("/a/.claude/rules/x.md")));
         assert!(is_memory_file_path(Path::new(r"C:\a\.claude\rules\x.md")));
         assert!(is_memory_file_path(Path::new(
-            "/a/.claudex/rules/deep/x.md"
+            "/a/.codeness/rules/deep/x.md"
         )));
         // A stray markdown file and a non-markdown rules file are not memory.
         assert!(!is_memory_file_path(Path::new("/a/README.md")));
@@ -11322,7 +11334,7 @@ mod tests {
         assert_eq!(render_memory_files(&[]), "");
         let files = vec![
             MemoryFile {
-                path: PathBuf::from("/home/u/.claudex/CLAUDE.md"),
+                path: PathBuf::from("/home/u/.codeness/CLAUDE.md"),
                 kind: crate::config::MemoryType::User,
                 content: "  global rules  \n".to_owned(),
                 parent: None,
@@ -11347,7 +11359,7 @@ mod tests {
         let text = render_memory_files(&files);
         assert!(text.starts_with(MEMORY_INSTRUCTION_PROMPT), "{text}");
         assert!(
-            text.contains("Contents of /home/u/.claudex/CLAUDE.md (user's private global instructions for all projects):\n\nglobal rules"),
+            text.contains("Contents of /home/u/.codeness/CLAUDE.md (user's private global instructions for all projects):\n\nglobal rules"),
             "{text}"
         );
         assert!(
@@ -11512,7 +11524,11 @@ mod tests {
             &paths.memory_path(crate::config::MemoryType::Managed),
             "managed rules",
         );
+        let upstream = paths.upstream_user_home();
         for file in paths.user_memory_files() {
+            if upstream.as_ref().is_some_and(|home| file.starts_with(home)) {
+                continue;
+            }
             write_file(&file, "user rules");
         }
         write_file(
@@ -11539,7 +11555,7 @@ mod tests {
         );
         // Both user layers are read: the legacy fork's and the Rust-native one.
         assert_eq!(files[1].path, paths.legacy_home.join("CLAUDE.md"));
-        assert_eq!(files[2].path, paths.claudex_home.join("CLAUDE.md"));
+        assert_eq!(files[2].path, paths.codeness_home.join("CLAUDE.md"));
         // Content is trimmed of frontmatter/comments only, not reflowed.
         assert_eq!(files[0].content, "managed rules");
     }
@@ -11585,7 +11601,7 @@ mod tests {
         let nested = root.path().join("project").join("sub").join("deep");
         fs::create_dir_all(&nested).unwrap();
         let paths = crate::config::SettingsPaths::from_parts(
-            root.path().join("claudex"),
+            root.path().join("codeness"),
             root.path().join("legacy"),
             nested.clone(),
             root.path().join("managed"),
@@ -11675,7 +11691,7 @@ mod tests {
     fn at_includes_load_the_including_file_then_the_target() {
         let root = HermeticWorkspace::new();
         let paths = memory_paths(root.path());
-        let included = paths.claudex_home.join("extra.md");
+        let included = paths.codeness_home.join("extra.md");
         write_file(&included, "included content");
         write_file(
             &paths.memory_path(crate::config::MemoryType::User),
@@ -11708,7 +11724,7 @@ mod tests {
             &paths.memory_path(crate::config::MemoryType::User),
             "main\n@./nested.md\n",
         );
-        write_file(&paths.claudex_home.join("nested.md"), "nested");
+        write_file(&paths.codeness_home.join("nested.md"), "nested");
         let files = load_memory_files(&paths, &enabled);
         let contents: Vec<&str> = files.iter().map(|file| file.content.as_str()).collect();
         assert_eq!(
@@ -11727,8 +11743,8 @@ mod tests {
             &paths.memory_path(crate::config::MemoryType::User),
             "level a\n@./b.md\n",
         );
-        write_file(&paths.claudex_home.join("b.md"), "level b\n@./c.md\n");
-        write_file(&paths.claudex_home.join("c.md"), "level c\n@./CLAUDE.md\n");
+        write_file(&paths.codeness_home.join("b.md"), "level b\n@./c.md\n");
+        write_file(&paths.codeness_home.join("c.md"), "level c\n@./CLAUDE.md\n");
         let enabled =
             crate::config::get_enabled_setting_sources(&[crate::config::SettingSource::User]);
         let files = load_memory_files(&paths, &enabled);
@@ -11809,7 +11825,7 @@ mod tests {
         let files = load_memory_files(&paths, &enabled);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].content, "legacy instructions");
-        assert!(!paths.claudex_home.join("CLAUDE.md").exists());
+        assert!(!paths.codeness_home.join("CLAUDE.md").exists());
     }
 
     // -----------------------------------------------------------------------

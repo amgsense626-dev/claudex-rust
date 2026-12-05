@@ -1,4 +1,4 @@
-﻿//! The `/skills` dialog, following doge's `SkillsMenu.tsx`.
+//! The `/skills` dialog, following doge's `SkillsMenu.tsx`.
 //!
 //! The data and grouping come from [`crate::skills::collect_skill_panel_rows`],
 //! the same core that owns the legacy admission filter, source buckets,
@@ -19,7 +19,7 @@ use crate::{
 
 pub const TITLE: &str = "Skills";
 pub const EMPTY_MESSAGE: &str = "No skills found";
-pub const EMPTY_CREATE_HINT: &str = "Create skills in .claudex/skills/ or ~/.claudex/skills/";
+pub const EMPTY_CREATE_HINT: &str = "Create skills in .codeness/skills/ or ~/.codeness/skills/";
 pub const CLOSE_HINT: &str = "Esc to close";
 pub const DISMISS_MESSAGE: &str = "Skills dialog dismissed";
 
@@ -196,7 +196,7 @@ mod tests {
             loaded_from: SkillLoadedFrom::Skills,
             source: SkillSource::ProjectSettings,
             plugin_name: plugin.map(str::to_owned),
-            root: PathBuf::from(".claudex/skills"),
+            root: PathBuf::from(".codeness/skills"),
             description_tokens: tokens,
         }
     }
@@ -221,7 +221,7 @@ mod tests {
                 "Skills",
                 "No skills found",
                 "",
-                "Create skills in .claudex/skills/ or ~/.claudex/skills/",
+                "Create skills in .codeness/skills/ or ~/.codeness/skills/",
                 "",
                 "Esc to close",
             ]
@@ -234,14 +234,14 @@ mod tests {
         let group = SkillPanelGroup {
             source: SkillSource::ProjectSettings,
             title: "Project skills".to_owned(),
-            subtitle_roots: vec![project.join(".claudex/skills")],
+            subtitle_roots: vec![project.join(".codeness/skills")],
             skills: vec![row("alpha", None, 12), row("beta", Some("demo"), 1_500)],
         };
         let lines = plain(&state(project, vec![group]));
         assert_eq!(lines[0], "Skills");
         assert_eq!(lines[1], "2 skills");
         assert_eq!(lines[2], "");
-        assert_eq!(lines[3], "Project skills (.claudex\\skills)");
+        assert_eq!(lines[3], "Project skills (.codeness\\skills)");
         assert_eq!(lines[4], "alpha · ~12 description tokens");
         assert_eq!(lines[5], "beta · demo · ~1.5k description tokens");
         assert_eq!(lines[6], "");
@@ -255,7 +255,7 @@ mod tests {
             vec![SkillPanelGroup {
                 source: SkillSource::ProjectSettings,
                 title: "Project skills".to_owned(),
-                subtitle_roots: vec![PathBuf::from(".claudex/skills")],
+                subtitle_roots: vec![PathBuf::from(".codeness/skills")],
                 skills: vec![row("alpha", None, 9)],
             }],
         );
@@ -282,7 +282,7 @@ mod tests {
             let grouped = SkillPanelGroup {
                 source: SkillSource::ProjectSettings,
                 title: "Project skills".to_owned(),
-                subtitle_roots: vec![project.join(".claudex/skills")],
+                subtitle_roots: vec![project.join(".codeness/skills")],
                 skills: vec![long.clone(), short.clone()],
             };
             let rendered = state(project, vec![grouped]).render(width, &theme);
@@ -292,7 +292,7 @@ mod tests {
             let grouped_short = SkillPanelGroup {
                 source: SkillSource::ProjectSettings,
                 title: "Project skills".to_owned(),
-                subtitle_roots: vec![project.join(".claudex/skills")],
+                subtitle_roots: vec![project.join(".codeness/skills")],
                 skills: vec![short.clone(), short.clone()],
             };
             let short_rows = ui::plain_rows(
@@ -335,10 +335,10 @@ mod tests {
     fn live_collection_finds_a_project_skill() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
-        let folder = project.join(".claudex/skills/menu-test");
+        let folder = project.join(".codeness/skills/menu-test");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir(project.join(".git")).unwrap();
-        let outside = root.path().join(".claudex/skills/outside-menu");
+        let outside = root.path().join(".codeness/skills/outside-menu");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(
             outside.join("SKILL.md"),
@@ -352,7 +352,10 @@ mod tests {
         .unwrap();
         let dialog = SkillsDialogState::load(&project, &[]);
         let text = plain(&dialog).join("\n");
-        assert!(text.contains("Project skills (.claudex\\skills)"), "{text}");
+        assert!(
+            text.contains("Project skills (.codeness\\skills)"),
+            "{text}"
+        );
         assert!(text.contains("menu-test · ~9 description tokens"), "{text}");
         assert!(!text.contains("outside-menu"), "{text}");
     }

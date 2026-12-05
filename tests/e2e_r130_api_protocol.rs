@@ -1,5 +1,5 @@
 //! Round 130 lane apiverify: the live model-API protocol path, driven through
-//! the real `claudex` binary against loopback mock servers.
+//! the real `codeness` binary against loopback mock servers.
 //!
 //! ## Why this file exists
 //!
@@ -321,11 +321,11 @@ fn cli(run: Run<'_>) -> Output {
 }
 
 fn cli_with_format(run: Run<'_>, format: &str) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(run.work)
-        .env("CLAUDEX_CONFIG_DIR", run.config)
-        .env("CLAUDEX_API_KEY", "r130-apiverify-fixture-key")
+        .env("CODENESS_CONFIG_DIR", run.config)
+        .env("CODENESS_API_KEY", "r130-apiverify-fixture-key")
         .env("ANTHROPIC_API_KEY", "r130-apiverify-fixture-key")
         .env("OPENAI_API_KEY", "r130-apiverify-fixture-key")
         .env("GEMINI_API_KEY", "r130-apiverify-fixture-key")
@@ -337,7 +337,7 @@ fn cli_with_format(run: Run<'_>, format: &str) -> Output {
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env_remove("NODE_ENV")
         // Containment: both resolver spellings plus a dead loopback proxy.
-        .env("CLAUDEX_BASE_URL", run.base_url)
+        .env("CODENESS_BASE_URL", run.base_url)
         .env("ANTHROPIC_BASE_URL", run.base_url)
         .env("OPENAI_BASE_URL", run.base_url)
         .env("GEMINI_BASE_URL", run.base_url)
@@ -355,7 +355,7 @@ fn cli_with_format(run: Run<'_>, format: &str) -> Output {
         // default-on fallback really gets it; `disable_fallback()` sets it
         // explicitly for the tests that want the strict path.
         .env_remove("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env("API_TIMEOUT_MS", "10000")
         .args([
             "--api-format",
@@ -374,7 +374,7 @@ fn cli_with_format(run: Run<'_>, format: &str) -> Output {
     command
         .args(run.args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 fn disable_fallback<'a>() -> Vec<(&'a str, &'a str)> {
@@ -655,13 +655,13 @@ fn effort_exchange<'a>(
         ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
         ("ANTHROPIC_AUTH_TOKEN", ""),
         ("CLAUDE_CODE_OAUTH_TOKEN", ""),
-        ("CLAUDEX_AUTH_TOKEN", ""),
+        ("CODENESS_AUTH_TOKEN", ""),
         ("CLAUDE_CODE_EFFORT_LEVEL", ""),
         ("MAX_THINKING_TOKENS", ""),
         ("CLAUDE_CODE_DISABLE_THINKING", "0"),
         ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
         ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-        ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+        ("CODENESS_CHAT_EFFORT_MODE", "auto"),
         ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "0"),
     ];
     env.extend_from_slice(vars);
@@ -860,7 +860,7 @@ fn effort_wire_openai_standard_chat_and_responses_do_not_send_gateway_parameters
         let chat = effort_body(
             Protocol::OpenAi,
             &flags,
-            &[("CLAUDEX_CHAT_EFFORT_MODE", "standard")],
+            &[("CODENESS_CHAT_EFFORT_MODE", "standard")],
             "/v1/chat/completions",
             ok_chat("effort receipt"),
         );
@@ -938,7 +938,7 @@ fn effort_wire_thinking_enabled_without_effort_sends_high() {
     let body = effort_body(
         Protocol::OpenAi,
         &["--thinking", "enabled"],
-        &[("CLAUDEX_CHAT_EFFORT_MODE", "standard")],
+        &[("CODENESS_CHAT_EFFORT_MODE", "standard")],
         "/v1/chat/completions",
         ok_chat("effort receipt"),
     );
@@ -1112,7 +1112,7 @@ fn effort_wire_gateway_retries_only_the_level_and_standard_retries_once() {
     let (output, requests) = effort_exchange(
         Protocol::OpenAi,
         &["--effort", "none"],
-        &[("CLAUDEX_CHAT_EFFORT_MODE", "standard")],
+        &[("CODENESS_CHAT_EFFORT_MODE", "standard")],
         vec![
             rejection(),
             Reply::json(ok_chat("standard recovery").to_string()),
@@ -1146,7 +1146,7 @@ fn gateway_max_retries_at_the_highest_advertised_effort_and_returns_text() {
     let (output, requests) = effort_exchange(
         Protocol::OpenAi,
         &["--effort", "max", "--max-thinking-tokens", "2048"],
-        &[("CLAUDEX_MAX_RETRIES", "0")],
+        &[("CODENESS_MAX_RETRIES", "0")],
         vec![
             rejection(),
             Reply::json(ok_chat("visible answer after max").to_string()),
@@ -1195,7 +1195,7 @@ fn effort_wire_degrades_an_impossible_cap_and_respects_an_operator_budget() {
         Protocol::OpenAi,
         &["--effort", "high", "--max-thinking-tokens", "5000"],
         &[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "toggle-only"),
+            ("CODENESS_CHAT_EFFORT_MODE", "toggle-only"),
             (
                 "CLAUDE_CODE_EXTRA_BODY",
                 r#"{"max_tokens":128,"thinking_budget":12}"#,
@@ -1236,7 +1236,7 @@ fn effort_wire_overflow_retry_shrinks_the_budget_below_its_new_output_cap() {
     let (output, requests) = effort_exchange(
         Protocol::OpenAi,
         &["--max-thinking-tokens", "9000", "--effort", "low"],
-        &[("CLAUDEX_MAX_RETRIES", "1")],
+        &[("CODENESS_MAX_RETRIES", "1")],
         vec![error, Reply::json(ok_chat("shrunk receipt").to_string())],
     );
     assert!(output.status.success(), "{}", describe(&output));
@@ -1289,12 +1289,12 @@ fn write_page_exchange(
             ("HOME", config.path().to_str().unwrap()),
             ("USERPROFILE", config.path().to_str().unwrap()),
             ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
-            ("CLAUDEX_MAX_RETRIES", "1"),
+            ("CODENESS_MAX_RETRIES", "1"),
             ("CLAUDE_CODE_EFFORT_LEVEL", ""),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("MAX_THINKING_TOKENS", ""),
             ("CLAUDE_CODE_EXTRA_BODY", "{}"),
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
         ],
         args: vec![
@@ -1428,7 +1428,7 @@ fn gateway_reasoning_502_repeats_only_once_and_reports_the_last_limit() {
     let (output, requests) = effort_exchange(
         Protocol::OpenAi,
         &["--effort", "high", "--thinking", "adaptive"],
-        &[("CLAUDEX_MAX_RETRIES", "3")],
+        &[("CODENESS_MAX_RETRIES", "3")],
         vec![
             reasoning_only_gateway_error(8192),
             Reply::json(
@@ -1471,7 +1471,7 @@ fn gateway_reasoning_502_preserves_an_explicit_or_context_limited_ceiling() {
         let (output, requests) = effort_exchange(
             Protocol::OpenAi,
             &flags,
-            &[("CLAUDEX_MAX_RETRIES", "2")],
+            &[("CODENESS_MAX_RETRIES", "2")],
             replies,
         );
         assert!(!output.status.success(), "{}", describe(&output));
@@ -1499,7 +1499,10 @@ fn gateway_reasoning_502_obeys_retry_settings_and_leaves_other_502s_alone() {
         let (output, requests) = effort_exchange(
             Protocol::OpenAi,
             &["--effort", "high", "--thinking", "adaptive"],
-            &[("CLAUDEX_MAX_RETRIES", if provider_veto { "2" } else { "0" })],
+            &[(
+                "CODENESS_MAX_RETRIES",
+                if provider_veto { "2" } else { "0" },
+            )],
             vec![failure],
         );
         assert!(!output.status.success(), "{}", describe(&output));
@@ -1508,7 +1511,7 @@ fn gateway_reasoning_502_obeys_retry_settings_and_leaves_other_502s_alone() {
     let (output, requests) = effort_exchange(
         Protocol::OpenAi,
         &["--effort", "high", "--thinking", "adaptive"],
-        &[("CLAUDEX_MAX_RETRIES", "1")],
+        &[("CODENESS_MAX_RETRIES", "1")],
         vec![
             Reply::error(502, "api_error", "Bad Gateway"),
             Reply::json(ok_chat("recovered").to_string()),
@@ -1579,7 +1582,7 @@ fn gateway_reasoning_sse_preserves_partial_output_and_honors_retry_limits() {
         let (output, requests) = effort_exchange(
             Protocol::OpenAi,
             &["--effort", "high", "--thinking", "adaptive"],
-            &[("CLAUDEX_MAX_RETRIES", retries)],
+            &[("CODENESS_MAX_RETRIES", retries)],
             vec![error],
         );
         assert!(!output.status.success(), "{}", describe(&output));
@@ -1589,7 +1592,7 @@ fn gateway_reasoning_sse_preserves_partial_output_and_honors_retry_limits() {
     let (output, requests) = effort_exchange(
         Protocol::OpenAi,
         &["--effort", "high"],
-        &[("CLAUDEX_MAX_RETRIES", "3")],
+        &[("CODENESS_MAX_RETRIES", "3")],
         vec![
             reasoning_only_gateway_stream(8192),
             reasoning_gateway_catalog(),

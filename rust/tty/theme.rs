@@ -287,13 +287,13 @@ impl Theme {
     /// Read the persisted `theme` setting **once** and resolve it.
     ///
     /// The same document the `/theme` setter writes: `config.json` under
-    /// [`crate::config::claudex_home`] — `$CLAUDEX_CONFIG_DIR`, else `~/.claudex`, never the
+    /// [`crate::config::codeness_home`] — `$CODENESS_CONFIG_DIR`, else `~/.codeness`, never the
     /// legacy `~/.doge`. The key is read exactly as `commands.rs`'s private
     /// `config_string("theme")` reads it: a JSON string member named `theme`, anything else
     /// treated as unset (which is `'auto'`). So a theme set with `/theme` is what the next
     /// session resolves, and a hand-edited `"theme": 5` cannot wedge the renderer.
     pub fn from_settings() -> Self {
-        let config = crate::config::claudex_home()
+        let config = crate::config::codeness_home()
             .and_then(|dir| std::fs::read(dir.join("config.json")).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -1561,12 +1561,12 @@ mod tests {
         // A file-backed round trip of exactly what `from_settings` reads. The env var is
         // process-global, so this takes the one process-wide test-env lock: a module-local
         // mutex would not exclude the other modules' tests that mutate/read
-        // `CLAUDEX_CONFIG_DIR` (commands, bootstrap) and concurrent `set_var` is UB.
+        // `CODENESS_CONFIG_DIR` (commands, bootstrap) and concurrent `set_var` is UB.
         let _guard = crate::test_support::process_env_guard();
         let dir = std::env::temp_dir().join("r62-theme-config");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp config dir");
-        let previous = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let previous = std::env::var_os("CODENESS_CONFIG_DIR");
 
         write_theme_config(&dir, r#"{"theme": "light-daltonized"}"#);
         let theme = with_config_dir(&dir, &previous, Theme::from_settings);
@@ -1596,7 +1596,7 @@ mod tests {
         std::fs::write(dir.join("config.json"), body).expect("write config");
     }
 
-    /// Point `CLAUDEX_CONFIG_DIR` at `dir` for one call, then restore it. `unsafe` for the
+    /// Point `CODENESS_CONFIG_DIR` at `dir` for one call, then restore it. `unsafe` for the
     /// same reason `tty.rs:19092` is: edition 2024 makes env mutation unsafe, and this holds
     /// a lock across the write so no sibling test observes the swap.
     fn with_config_dir<T>(
@@ -1604,11 +1604,11 @@ mod tests {
         previous: &Option<std::ffi::OsString>,
         run: impl FnOnce() -> T,
     ) -> T {
-        unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", dir) };
+        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", dir) };
         let value = run();
         match previous {
-            Some(value) => unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", value) },
-            None => unsafe { std::env::remove_var("CLAUDEX_CONFIG_DIR") },
+            Some(value) => unsafe { std::env::set_var("CODENESS_CONFIG_DIR", value) },
+            None => unsafe { std::env::remove_var("CODENESS_CONFIG_DIR") },
         }
         value
     }

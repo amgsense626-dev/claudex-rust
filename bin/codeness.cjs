@@ -15,14 +15,18 @@ const FORWARDED_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 function resolveBinary(root, platform = process.platform, env = process.env) {
   if (platform !== 'win32') {
-    throw new Error('claudex is Windows-only');
+    throw new Error('codeness is Windows-only');
   }
 
   const packageRoot = path.resolve(root || path.resolve(__dirname, '..'));
-  const explicit = env.CLAUDEX_BINARY || env.CLAUDEX_NATIVE_BINARY;
+  const explicit =
+    env.CODENESS_BINARY ||
+    env.CODENESS_NATIVE_BINARY ||
+    env.CLAUDEX_BINARY ||
+    env.CLAUDEX_NATIVE_BINARY;
   const binary = explicit
     ? path.resolve(explicit)
-    : path.join(packageRoot, 'target', 'release', 'claudex.exe');
+    : path.join(packageRoot, 'target', 'release', 'codeness.exe');
 
   let runnable = false;
   try {
@@ -53,8 +57,8 @@ function reportStartFailure(parent, binary, error) {
   const code = error && error.code ? `${error.code}: ` : '';
   const message = error && error.message ? error.message : String(error);
   parent.stderr.write(
-    `claudex: could not start native binary: ${code}${message} (${binary}). ` +
-      'Run "cargo build --release --bin claudex" from the package root, then retry.\n',
+    `codeness: could not start native binary: ${code}${message} (${binary}). ` +
+      'Run "cargo build --release --bin codeness" from the package root, then retry.\n',
   );
   parent.exitCode = 1;
 }
@@ -65,8 +69,8 @@ function launch(root, args, parent = process, spawnFn = spawn) {
     binary = resolveBinary(root, parent.platform, parent.env || process.env);
   } catch (error) {
     parent.stderr.write(
-      `claudex: ${error.message}. ` +
-        'Run "cargo build --release --bin claudex" from the package root, then retry.\n',
+      `codeness: ${error.message}. ` +
+        'Run "cargo build --release --bin codeness" from the package root, then retry.\n',
     );
     parent.exitCode = 1;
     return;

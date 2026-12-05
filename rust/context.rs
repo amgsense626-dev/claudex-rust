@@ -653,7 +653,7 @@ mod tests {
         );
         write(&paths.cwd.join("inside.md"), "inside-marker");
         write(&root.path().join("external.md"), "external-secret-marker");
-        write(&paths.claudex_home.join("CLAUDE.md"), "@../external.md");
+        write(&paths.codeness_home.join("CLAUDE.md"), "@../external.md");
         let enabled = [SettingSource::Project];
         let files = agents::load_memory_files_with_options(&paths, &enabled, &memory_options());
         assert!(files.iter().any(|file| file.content == "inside-marker"));

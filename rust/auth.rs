@@ -1,4 +1,4 @@
-//! Local authentication for the Rust-native Claudex CLI.
+//! Local authentication for the Rust-native CodeNess CLI.
 //!
 //! Three credential paths live here. The verb-surface port made the COMMAND LINE
 //! match legacy's, and legacy has no flag for two of the Rust-only entry points,
@@ -387,7 +387,7 @@ struct ProviderInfo {
 struct StoredOAuth {
     // Legacy `OAuthTokens` (`src/services/oauth/types.ts:1-6`) is camelCase
     // (`accessToken`/`refreshToken`/`expiresAt` in **milliseconds**). The
-    // aliases below let a restored legacy-shaped record in `~/.claudex`
+    // aliases below let a restored legacy-shaped record in `~/.codeness`
     // be read; serialisation stays snake_case so new writes are unchanged.
     // This does not read `~/.doge` credentials — the file must already be
     // the Rust-native `oauth.json`.
@@ -493,7 +493,7 @@ pub struct OauthAccountInfo {
     pub subscription_created_at: Option<String>,
 }
 
-/// Dispatches `claudex auth` exactly as commander 13.1.0 dispatches the
+/// Dispatches `codeness auth` exactly as commander 13.1.0 dispatches the
 /// `auth` command tree legacy builds at `src/main.tsx:4106-4141`.
 ///
 /// The parse is NOT here: `parse_auth_args` reproduces commander's grammar and
@@ -555,7 +555,7 @@ pub fn setup_token_command(args: &GenericArgs) -> Result<()> {
                 );
             }
             value => bail!(
-                "usage: claudex setup-token [--authorization-code CODE] (unknown option {value})"
+                "usage: codeness setup-token [--authorization-code CODE] (unknown option {value})"
             ),
         }
         index += 1;
@@ -570,11 +570,11 @@ fn status_command(args: &[String]) -> Result<()> {
         match argument.as_str() {
             "--text" => text = true,
             "--json" => json = true,
-            value => bail!("usage: claudex auth status [--json|--text] (unknown option {value})"),
+            value => bail!("usage: codeness auth status [--json|--text] (unknown option {value})"),
         }
     }
     if text && json {
-        bail!("claudex auth status: --json and --text cannot be combined");
+        bail!("codeness auth status: --json and --text cannot be combined");
     }
 
     let status = inspect()?;
@@ -999,7 +999,7 @@ fn legacy_auth_status_lines(
     let logged_in =
         status.logged_in || provider != LegacyApiProvider::FirstParty || has_api_key_env_var;
     if !logged_in {
-        lines.push("Not logged in. Run 'claudex auth login' to authenticate.".to_owned());
+        lines.push("Not logged in. Run 'codeness auth login' to authenticate.".to_owned());
     }
     lines
 }
@@ -1074,7 +1074,7 @@ fn login_command(args: &[String]) -> Result<()> {
             }
             value => {
                 bail!(
-                    "usage: claudex auth login [--manual] [--authorization-code CODE] [--refresh-token TOKEN] (unknown option {value})"
+                    "usage: codeness auth login [--manual] [--authorization-code CODE] [--refresh-token TOKEN] (unknown option {value})"
                 )
             }
         }
@@ -1287,7 +1287,7 @@ fn fetch_and_store_user_roles_with_base(stored: &mut StoredOAuth, api_base: &str
         .context("OAuth roles request failed")?;
     if !response.status().is_success() {
         bail!(
-            "Failed to fetch user roles (HTTP {}): the server rejected the request. Your login may have expired; run 'claudex auth login' again, or check your network connection.",
+            "Failed to fetch user roles (HTTP {}): the server rejected the request. Your login may have expired; run 'codeness auth login' again, or check your network connection.",
             response.status().as_str()
         );
     }
@@ -1321,7 +1321,7 @@ fn create_api_key_with_base(access_token: &str, api_base: &str) -> Result<String
         .context("OAuth API-key creation request failed")?;
     if !response.status().is_success() {
         bail!(
-            "Failed to create API key (HTTP {}): the server rejected the request. Your login may have expired; run 'claudex auth login' again, or check your network connection.",
+            "Failed to create API key (HTTP {}): the server rejected the request. Your login may have expired; run 'codeness auth login' again, or check your network connection.",
             response.status().as_str()
         );
     }
@@ -1492,14 +1492,14 @@ pub(crate) fn populate_account_info_at_startup() -> bool {
         Ok((updated, changed)) => {
             if changed {
                 if let Err(error) = persist_account_info(&config_dir, &updated) {
-                    eprintln!("claudex: could not persist OAuth account info: {error:#}");
+                    eprintln!("codeness: could not persist OAuth account info: {error:#}");
                     return false;
                 }
             }
             changed
         }
         Err(error) => {
-            eprintln!("claudex: could not populate OAuth account info: {error:#}");
+            eprintln!("codeness: could not populate OAuth account info: {error:#}");
             false
         }
     }
@@ -1643,10 +1643,10 @@ const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
 /// and scheme are deliberately distinct from the legacy plaintext record so a
 /// reader can migrate old files without guessing from the presence of token
 /// fields.
-const CREDENTIAL_ENVELOPE_FIELD: &str = "claudexCredential";
+const CREDENTIAL_ENVELOPE_FIELD: &str = "codenessCredential";
 const CREDENTIAL_ENVELOPE_VERSION: u32 = 1;
 const DPAPI_CURRENT_USER_PROTECTION: &str = "dpapi-current-user";
-const DPAPI_CREDENTIAL_ENTROPY: &[u8] = b"claudex.credential.v1";
+const DPAPI_CREDENTIAL_ENTROPY: &[u8] = b"codeness.credential.v1";
 
 /// One token-endpoint request as data: where it goes, the `Content-Type`
 /// header, and the JSON body in legacy's key order.
@@ -2069,7 +2069,7 @@ fn manual_login_with_mode(authorization_code: Option<String>, setup_token: bool)
 /// `ConsoleOAuthFlow.tsx:startOAuth`): the browser PKCE + loopback flow.
 /// Shares [`manual_login_capture`] verbatim so the PKCE verifier, authorize
 /// URL, loopback listener, token POST and `persist_oauth` are one code path
-/// with `claudex auth login`. The dialog's surrounding state machine
+/// with `codeness auth login`. The dialog's surrounding state machine
 /// (`tty::console_oauth_flow`) drives the menus; this only runs the exchange.
 /// `manual_requested` selects the paste capture (`CodeCapture::ManualPaste`)
 /// when the dialog offers it.
@@ -2138,7 +2138,7 @@ fn manual_login_capture(
         &pending.challenge(),
         &pending.state,
     )?;
-    println!("Open this URL in a browser to authorize Claudex:\n{url}");
+    println!("Open this URL in a browser to authorize CodeNess:\n{url}");
 
     let code = match (authorization_code, loopback.as_ref()) {
         // A code on the command line is used verbatim: no browser opens, no
@@ -2158,7 +2158,7 @@ fn manual_login_capture(
         (None, None) => {
             if !std::io::stdin().is_terminal() {
                 bail!(
-                    "the paste-a-code OAuth flow needs an interactive terminal; run `claudex \
+                    "the paste-a-code OAuth flow needs an interactive terminal; run `codeness \
                      auth login` for the browser flow, or pass `--authorization-code CODE`"
                 );
             }
@@ -2318,7 +2318,7 @@ fn write_oauth_credentials(path: &Path, contents: &[u8]) -> Result<Option<&'stat
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CredentialDocument<'a> {
-    claudex_credential: CredentialEnvelope<'a>,
+    codeness_credential: CredentialEnvelope<'a>,
 }
 
 #[derive(Serialize)]
@@ -2431,7 +2431,7 @@ pub mod dpapi {
         };
         if protected == 0 {
             bail!(
-                "Windows DPAPI encryption failed: {}. Run 'claudex auth login' again to re-create the credential file.",
+                "Windows DPAPI encryption failed: {}. Run 'codeness auth login' again to re-create the credential file.",
                 std::io::Error::last_os_error()
             );
         }
@@ -2460,7 +2460,7 @@ pub mod dpapi {
         };
         if plaintext == 0 {
             bail!(
-                "Windows DPAPI decryption failed: {}. The credential file may belong to a different Windows user or machine; run 'claudex auth login' again to re-authenticate.",
+                "Windows DPAPI decryption failed: {}. The credential file may belong to a different Windows user or machine; run 'codeness auth login' again to re-authenticate.",
                 std::io::Error::last_os_error()
             );
         }
@@ -2497,7 +2497,7 @@ fn encode_credential_document(contents: &[u8]) -> Result<Vec<u8>> {
         .context("could not protect credential payload with Windows DPAPI")?;
     let payload = URL_SAFE_NO_PAD.encode(encrypted);
     let document = CredentialDocument {
-        claudex_credential: CredentialEnvelope {
+        codeness_credential: CredentialEnvelope {
             version: CREDENTIAL_ENVELOPE_VERSION,
             protection: DPAPI_CURRENT_USER_PROTECTION,
             payload: &payload,
@@ -2693,7 +2693,7 @@ fn persist_oauth(stored: &StoredOAuth) -> Result<()> {
 /// enterprise-policy cache must not survive either.
 fn logout_command(args: &[String]) -> Result<()> {
     if !args.is_empty() {
-        bail!("usage: claudex auth logout");
+        bail!("usage: codeness auth logout");
     }
 
     let env_sources = configured_environment_sources();
@@ -2716,7 +2716,7 @@ fn logout_command(args: &[String]) -> Result<()> {
         if removed {
             "Removed Rust OAuth credentials."
         } else {
-            "No Rust-persistent credentials are currently managed by Claudex."
+            "No Rust-persistent credentials are currently managed by CodeNess."
         }
     );
     if !env_sources.is_empty() {
@@ -2736,7 +2736,7 @@ pub fn inspect() -> Result<AuthStatus> {
     let stored = read_stored_oauth(&config_dir).ok();
     let persistent_credentials = stored.as_ref().is_some_and(stored_oauth_is_usable);
 
-    let mut candidates = vec!["CLAUDEX_API_KEY"];
+    let mut candidates = vec!["CODENESS_API_KEY"];
     if let Some(name) = provider.api_key_env.as_deref() {
         if is_safe_env_name(name) {
             candidates.push(name);
@@ -2815,11 +2815,11 @@ fn read_stored_oauth(config_dir: &Path) -> Result<StoredOAuth> {
         &path,
         MAX_STORED_OAUTH_BYTES,
         "OAuth credentials",
-        "run `claudex auth login` to replace the file",
+        "run `codeness auth login` to replace the file",
     )?;
     serde_json::from_slice(&contents).with_context(|| {
         format!(
-            "invalid OAuth credentials {}; run `claudex auth login` to replace the file",
+            "invalid OAuth credentials {}; run `codeness auth login` to replace the file",
             path.display()
         )
     })
@@ -2859,17 +2859,17 @@ pub(crate) fn claude_oauth_token_for_ci(config_dir: &Path) -> Result<String> {
         return Ok(token);
     }
     let stored = read_stored_oauth(config_dir).with_context(|| {
-        "no Claude OAuth token is available; run `claudex auth login` or set \
+        "no Claude OAuth token is available; run `codeness auth login` or set \
          CLAUDE_CODE_OAUTH_TOKEN"
     })?;
     let token = validate_oauth_token_value(&stored.access_token, "stored access_token")?;
     if oauth_expired_with_buffer(stored.expires_at) {
-        bail!("the stored Claude OAuth token is expired; run `claudex auth login` again");
+        bail!("the stored Claude OAuth token is expired; run `codeness auth login` again");
     }
     if !should_use_claude_ai_auth(&stored.scopes) {
         bail!(
             "the stored OAuth credential is not a Claude inference token; run \
-             `claudex auth login` again"
+             `codeness auth login` again"
         );
     }
     Ok(token.to_owned())
@@ -2906,7 +2906,7 @@ fn oauth_expired(expires_at: Option<u64>) -> bool {
 fn configured_environment_sources() -> Vec<String> {
     let mut sources = BTreeSet::new();
     for name in [
-        "CLAUDEX_API_KEY",
+        "CODENESS_API_KEY",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
@@ -2934,20 +2934,20 @@ pub(crate) fn config_dir() -> Result<PathBuf> {
     if let Some(path) = TEST_CONFIG_DIR.with(|value| value.borrow().clone()) {
         return Ok(path);
     }
-    if let Some(value) = env::var_os("CLAUDEX_CONFIG_DIR") {
+    if let Some(value) = env::var_os("CODENESS_CONFIG_DIR") {
         let path = PathBuf::from(value);
         if !path.as_os_str().is_empty() {
             return Ok(path);
         }
     }
     crate::config::home_dir()
-        .map(|path| path.join(".claudex"))
-        .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")
+        .map(|path| path.join(".codeness"))
+        .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")
 }
 
 /// Read the provider view of `config.json`, recovering from a corrupt file.
 ///
-/// `claudex auth status` used to exit 1 with `invalid configuration JSON …` on a
+/// `codeness auth status` used to exit 1 with `invalid configuration JSON …` on a
 /// malformed config — the one command a user reaches for while diagnosing a
 /// broken config was itself bricked by it. Legacy's `getConfig`
 /// (`src/utils/config.ts:1470-1621`) never throws for a malformed file, so this
@@ -3315,7 +3315,7 @@ pub(crate) fn stored_subscriber_flags(config_dir: &Path) -> (bool, bool) {
         &config_dir.join("oauth.json"),
         MAX_STORED_OAUTH_BYTES,
         "OAuth credentials",
-        "run `claudex auth login` to replace the file",
+        "run `codeness auth login` to replace the file",
     )
     .ok()
     .and_then(|contents| serde_json::from_slice::<serde_json::Value>(&contents).ok());
@@ -3392,7 +3392,7 @@ pub fn sdk_account_information(
         return Ok(info);
     }
 
-    let config_dir = paths.claudex_home.clone();
+    let config_dir = paths.codeness_home.clone();
     let api_key = anthropic_api_key_with_source(bare, prefer_third_party, paths)?;
     if api_key.key.is_some() {
         info.api_key_source = Some(api_key.source.to_owned());
@@ -3498,7 +3498,7 @@ pub const NOT_LOGGED_IN_MESSAGE: &str = "Not logged in · Please run /login";
 /// answers legacy's `isAnthropicAuthEnabled` / `getAuthTokenSource` /
 /// `getAnthropicApiKeyWithSource` composition — not "did `Settings::load`
 /// resolve some key", because this port also reads two credential names legacy
-/// does not (`ANTHROPIC_API_KEY`, `CLAUDEX_API_KEY`). In the TUI audit's
+/// does not (`ANTHROPIC_API_KEY`, `CODENESS_API_KEY`). In the TUI audit's
 /// environment only those two were set, so Rust issued a request and painted a
 /// spinner while legacy refused the turn with [`NOT_LOGGED_IN_MESSAGE`] and
 /// opened no connection.
@@ -3515,7 +3515,7 @@ pub const NOT_LOGGED_IN_MESSAGE: &str = "Not logged in · Please run /login";
 ///    key, a configured `apiKeyHelper`, or the `/login` managed key
 ///    (`auth.ts:227-352`).
 ///
-/// Anything else — including `ANTHROPIC_API_KEY` or `CLAUDEX_API_KEY` alone —
+/// Anything else — including `ANTHROPIC_API_KEY` or `CODENESS_API_KEY` alone —
 /// is legacy's "not logged in": no request may be built. The CI/test branch's
 /// throw is folded into the same refusal, since neither legacy nor this port
 /// would reach the wire.
@@ -3644,7 +3644,7 @@ fn acquire_refresh_file_lock(
         Ok(file) => file,
         Err(error) => {
             eprintln!(
-                "claudex: could not open the OAuth refresh lock {}: {error}; continuing without it",
+                "codeness: could not open the OAuth refresh lock {}: {error}; continuing without it",
                 path.display()
             );
             return None;
@@ -3659,14 +3659,14 @@ fn acquire_refresh_file_lock(
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 eprintln!(
-                    "claudex: timed out waiting for the OAuth refresh lock {}; continuing without it",
+                    "codeness: timed out waiting for the OAuth refresh lock {}; continuing without it",
                     path.display()
                 );
                 return None;
             }
             Err(std::fs::TryLockError::Error(error)) => {
                 eprintln!(
-                    "claudex: could not lock the OAuth refresh lock {}: {error}; continuing without it",
+                    "codeness: could not lock the OAuth refresh lock {}: {error}; continuing without it",
                     path.display()
                 );
                 return None;
@@ -3863,7 +3863,7 @@ fn refresh_stored_oauth_with_wait(
                 Ok(()) => true,
                 Err(error) => {
                     eprintln!(
-                        "claudex: could not persist the refreshed OAuth credential: {error:#}; \
+                        "codeness: could not persist the refreshed OAuth credential: {error:#}; \
                          continuing with the in-memory token"
                     );
                     false
@@ -3887,7 +3887,7 @@ fn refresh_stored_oauth_with_wait(
                 Ok(fresh) => fresh,
                 Err(error) => {
                     eprintln!(
-                        "claudex: could not enrich the refreshed OAuth credential: {error:#}; \
+                        "codeness: could not enrich the refreshed OAuth credential: {error:#}; \
                          continuing with the token"
                     );
                     fresh
@@ -3916,7 +3916,7 @@ fn refresh_stored_oauth_with_wait(
                 }
                 if let Err(error) = persist_account_info(config_dir, &fresh) {
                     eprintln!(
-                        "claudex: could not persist the enriched OAuth credential: {error:#}; \
+                        "codeness: could not persist the enriched OAuth credential: {error:#}; \
                          continuing with the in-memory token"
                     );
                 }
@@ -3938,7 +3938,7 @@ fn refresh_stored_oauth_with_wait(
                         // text that can land in a captured stderr/log; scrub
                         // credential shapes before printing it.
                         eprintln!(
-                            "claudex: OAuth token refresh failed: {}",
+                            "codeness: OAuth token refresh failed: {}",
                             crate::error_log::redact_credentials(&format!("{error:#}"))
                         );
                         Ok(None)
@@ -3952,7 +3952,7 @@ fn refresh_stored_oauth_with_wait(
                     // text that can land in a captured stderr/log; scrub
                     // credential shapes before printing it.
                     eprintln!(
-                        "claudex: OAuth token refresh failed: {}",
+                        "codeness: OAuth token refresh failed: {}",
                         crate::error_log::redact_credentials(&format!("{error:#}"))
                     );
                     Ok(None)
@@ -4167,7 +4167,7 @@ fn store_primary_api_key(api_key: &str, paths: &crate::config::SettingsPaths) ->
     }
     let file = paths.legacy_global_config_file();
     let defaults = crate::config::default_global_config();
-    let backup_dir = paths.claudex_home.join("backups");
+    let backup_dir = paths.codeness_home.join("backups");
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
@@ -4387,7 +4387,7 @@ pub fn configured_api_key_helper(
     // (`rust/config.rs:2339-2351`), so a legacy-era `apiKeyHelper` reaches the
     // effective value whenever no native file overrides it. Executing it would
     // be exactly what CLAUDE.md promises not to happen — "the Rust CLI uses
-    // ~/.claudex and never reads old credentials automatically" — and a helper
+    // ~/.codeness and never reads old credentials automatically" — and a helper
     // is the one setting key that RUNS a command rather than supplying a value,
     // so the automatic read here is automatic execution. Parity says run it
     // (legacy's chain includes that file, and B12's merge made the port run it);
@@ -4395,8 +4395,8 @@ pub fn configured_api_key_helper(
     // lane-12 precedent in `docs/rust-rewrite/PROGRESS.md` ("Parity vs the
     // fork's credential contract could not both hold; guard wins").
     //
-    // What stays reachable: any native declaration — `~/.claudex/config.json`,
-    // `~/.claudex/settings.json`, `--settings` (bare or not), or managed policy
+    // What stays reachable: any native declaration — `~/.codeness/config.json`,
+    // `~/.codeness/settings.json`, `--settings` (bare or not), or managed policy
     // — plus the value repeated in a project/local file, which remains
     // ProjectOrLocal-provenanced and trust-gated as before. The comparison is
     // string equality on the effective value, the same deliberately loose rule
@@ -5300,7 +5300,7 @@ pub fn anthropic_api_key_with_source(
             || js_truthy_env("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR").is_some();
         if api_key_env.is_none() && !oauth_present {
             bail!(
-                "Authentication required: set DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'claudex auth login' to authenticate"
+                "Authentication required: set DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'codeness auth login' to authenticate"
             );
         }
         if let Some(key) = effective {
@@ -5368,7 +5368,7 @@ pub fn anthropic_api_key_with_source(
 }
 
 // ---------------------------------------------------------------------------
-// `claudex auth <verb>` — the commander 13.1.0 verb surface
+// `codeness auth <verb>` — the commander 13.1.0 verb surface
 //
 // Everything in this region decides the bytes on stdout/stderr and the exit code
 // for the `auth` command tree legacy builds at `src/main.tsx:4106-4141`. None of
@@ -5410,9 +5410,9 @@ pub fn anthropic_api_key_with_source(
 // ---------------------------------------------------------------------------
 
 /// The program token commander puts in front of every usage line. Legacy's is
-/// `claudex-legacy` (`src/main.tsx:974`); this CLI's is `claudex`, and that
+/// `codeness-legacy` (`src/main.tsx:974`); this CLI's is `codeness`, and that
 /// substitution is the ONLY byte difference allowed against the probe corpus.
-pub const AUTH_PROGRAM_NAME: &str = "claudex";
+pub const AUTH_PROGRAM_NAME: &str = "codeness";
 
 /// `Help.minWidthToWrap` (`help.js:15`) — below this width a description is left
 /// unwrapped.
@@ -6576,13 +6576,13 @@ mod tests {
 
     /// The parent listing, byte for byte. The probe records 338 bytes; the only
     /// difference is the program token, once, so the substituted form this CLI
-    /// must print is 331 — `claudex-legacy` → `claudex` costs exactly 7 bytes.
+    /// must print is 332 — `codeness-legacy` → `codeness` costs exactly 8 bytes.
     /// Golden text is generated from commander itself (`.loop/gen-golden.cjs`),
     /// never transcribed, so the padding widths cannot be quietly wrong.
     #[test]
     fn parent_help_bytes_match_legacy() {
         let parent: &str = concat!(
-            "Usage: claudex auth [options] [command]\n",
+            "Usage: codeness auth [options] [command]\n",
             "\n",
             "Manage authentication\n",
             "\n",
@@ -6595,15 +6595,15 @@ mod tests {
             "  logout            Log out from your Anthropic account\n",
             "  status [options]  Show authentication status\n",
         );
-        // commander writes 331 bytes for `--help`
-        assert_eq!(parent.len(), 331);
+        // commander writes 332 bytes for `--help`
+        assert_eq!(parent.len(), 332);
         assert_eq!(auth_parent_help(AUTH_PROGRAM_NAME), parent);
     }
 
     #[test]
     fn verb_help_bytes_match_legacy() {
         let status: &str = concat!(
-            "Usage: claudex auth status [options]\n",
+            "Usage: codeness auth status [options]\n",
             "\n",
             "Show authentication status\n",
             "\n",
@@ -6612,8 +6612,8 @@ mod tests {
             "  --json      Output as JSON (default)\n",
             "  --text      Output as human-readable text\n",
         );
-        // commander writes 197 bytes for `status --help`
-        assert_eq!(status.len(), 197);
+        // commander writes 198 bytes for `status --help`
+        assert_eq!(status.len(), 198);
         assert_eq!(
             AuthVerbSpec::find("status")
                 .unwrap()
@@ -6622,7 +6622,7 @@ mod tests {
         );
 
         let login: &str = concat!(
-            "Usage: claudex auth login [options]\n",
+            "Usage: codeness auth login [options]\n",
             "\n",
             "Sign in to your Anthropic account\n",
             "\n",
@@ -6634,8 +6634,8 @@ mod tests {
             "  -h, --help       Display help for command\n",
             "  --sso            Force SSO login flow\n",
         );
-        // commander writes 393 bytes for `login --help`
-        assert_eq!(login.len(), 393);
+        // commander writes 394 bytes for `login --help`
+        assert_eq!(login.len(), 394);
         assert_eq!(
             AuthVerbSpec::find("login")
                 .unwrap()
@@ -6644,15 +6644,15 @@ mod tests {
         );
 
         let logout: &str = concat!(
-            "Usage: claudex auth logout [options]\n",
+            "Usage: codeness auth logout [options]\n",
             "\n",
             "Log out from your Anthropic account\n",
             "\n",
             "Options:\n",
             "  -h, --help  Display help for command\n",
         );
-        // commander writes 123 bytes for `logout --help`
-        assert_eq!(logout.len(), 123);
+        // commander writes 124 bytes for `logout --help`
+        assert_eq!(logout.len(), 124);
         assert_eq!(
             AuthVerbSpec::find("logout")
                 .unwrap()
@@ -6782,7 +6782,7 @@ mod tests {
     }
 
     /// `auth badverb --help` (stdout, rc 0) and `auth help badverb --help`
-    /// (stderr, rc 1) print the SAME 331 bytes and differ only in stream and
+    /// (stderr, rc 1) print the SAME 332 bytes and differ only in stream and
     /// exit code. The recorded order is what this pins; a port that "fixes" the
     /// inconsistency by checking the help flag first makes both rc 0 and is wrong
     /// against legacy either way. The stream and the code themselves are checked
@@ -6875,7 +6875,7 @@ mod tests {
     /// there (`auth_with_no_verb_prints_the_parent_help_on_stderr_and_exits_1`,
     /// `auth_help_reaches_the_ported_verb_table`). Pinned in-process only that the
     /// two help-bound outcomes are DISTINCT variants, because collapsing
-    /// `NoVerb` into `Help(None)` would move 331 bytes from stderr to stdout and
+    /// `NoVerb` into `Help(None)` would move 332 bytes from stderr to stdout and
     /// flip rc 1 to 0 with no other test noticing.
     #[test]
     fn no_verb_is_not_the_same_outcome_as_help() {
@@ -6925,9 +6925,9 @@ mod tests {
     /// `CLAUDE_CONFIG_DIR` until this was enforced (2026-10-15, round 12
     /// "host-env leak").
     const AUTH_TEST_ENV: &[&str] = &[
-        "CLAUDEX_CONFIG_DIR",
+        "CODENESS_CONFIG_DIR",
         "CLAUDE_CONFIG_DIR",
-        "CLAUDEX_API_KEY",
+        "CODENESS_API_KEY",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "DOGE_API_KEY",
@@ -6953,8 +6953,8 @@ mod tests {
         "COO_RUNNING_ON_HOMESPACE",
         "CI",
         "NODE_ENV",
-        "CLAUDEX_TEST_AUTH_KEY",
-        "CLAUDEX_UNUSED_PROFILE_KEY",
+        "CODENESS_TEST_AUTH_KEY",
+        "CODENESS_UNUSED_PROFILE_KEY",
         // `auth status --text`'s property table
         // (`src/utils/status.tsx:240-353`).
         "CLAUDE_CODE_USE_BEDROCK",
@@ -7173,19 +7173,19 @@ mod tests {
         fs::create_dir_all(dir.path()).unwrap();
         fs::write(
             dir.path().join("config.json"),
-            r#"{"current_provider_id":"proxy","providers":[{"id":"proxy","api_format":"openai_responses","api_key_env":"CLAUDEX_TEST_AUTH_KEY"}]}"#,
+            r#"{"current_provider_id":"proxy","providers":[{"id":"proxy","api_format":"openai_responses","api_key_env":"CODENESS_TEST_AUTH_KEY"}]}"#,
         )
         .unwrap();
-        let old = env::var_os("CLAUDEX_TEST_AUTH_KEY");
-        unsafe { env::set_var("CLAUDEX_TEST_AUTH_KEY", "super-secret") };
+        let old = env::var_os("CODENESS_TEST_AUTH_KEY");
+        unsafe { env::set_var("CODENESS_TEST_AUTH_KEY", "super-secret") };
         let status = with_config_dir(dir.path(), inspect).unwrap();
-        restore_env("CLAUDEX_TEST_AUTH_KEY", old);
+        restore_env("CODENESS_TEST_AUTH_KEY", old);
         assert!(status.logged_in);
         assert_eq!(status.auth_method, "api_key");
         assert_eq!(status.api_provider, "openai_responses");
         assert_eq!(
             status.api_key_source.as_deref(),
-            Some("CLAUDEX_TEST_AUTH_KEY")
+            Some("CODENESS_TEST_AUTH_KEY")
         );
         let json = serde_json::to_string(&status).unwrap();
         assert!(!json.contains("super-secret"));
@@ -7926,10 +7926,10 @@ mod tests {
         });
         fs::write(dir.path().join("oauth.json"), record.to_string()).unwrap();
         // API-key session: legacy's isAnthropicAuthEnabled nulls the tier.
-        let old = env::var_os("CLAUDEX_API_KEY");
-        unsafe { env::set_var("CLAUDEX_API_KEY", "api-secret") };
+        let old = env::var_os("CODENESS_API_KEY");
+        unsafe { env::set_var("CODENESS_API_KEY", "api-secret") };
         let status = with_config_dir(dir.path(), inspect).unwrap();
-        restore_env("CLAUDEX_API_KEY", old);
+        restore_env("CODENESS_API_KEY", old);
         assert_eq!(status.auth_method, "api_key");
         assert_eq!(status.subscription_type, None);
         // Not logged in at all (expired record, nothing in env).
@@ -8309,7 +8309,7 @@ mod tests {
             lines,
             vec![
                 "Proxy: http://proxy.example.test:8080",
-                "Not logged in. Run 'claudex auth login' to authenticate.",
+                "Not logged in. Run 'codeness auth login' to authenticate.",
             ]
         );
     }
@@ -8614,7 +8614,7 @@ mod tests {
 
     #[test]
     fn capture_selection_prefers_explicit_code_then_manual_then_browser() {
-        // The browser flow is the *default*, which is what makes `claudex auth
+        // The browser flow is the *default*, which is what makes `codeness auth
         // login` with no arguments legacy's `/login` equivalent rather than a
         // refusal. An explicit code never opens a browser; `--manual` is the
         // only way to ask for the paste prompt.
@@ -8681,7 +8681,7 @@ mod tests {
                 &path,
                 MAX_STORED_OAUTH_BYTES,
                 "OAuth credentials",
-                "run `claudex auth login` to replace the file",
+                "run `codeness auth login` to replace the file",
             )
             .unwrap(),
             br#"{"access_token":"written-secret"}"#
@@ -8711,7 +8711,7 @@ mod tests {
             &path,
             MAX_STORED_OAUTH_BYTES,
             "OAuth credentials",
-            "run `claudex auth login` to replace the file",
+            "run `codeness auth login` to replace the file",
         )
         .unwrap();
         assert_eq!(plaintext, br#"{"access_token":"second"}"#);
@@ -8756,7 +8756,7 @@ mod tests {
                 &path,
                 MAX_STORED_OAUTH_BYTES,
                 "OAuth credentials",
-                "run `claudex auth login` to replace the file",
+                "run `codeness auth login` to replace the file",
             )
             .unwrap(),
             legacy,
@@ -8781,7 +8781,7 @@ mod tests {
                 &path,
                 MAX_STORED_OAUTH_BYTES,
                 "OAuth credentials",
-                "run `claudex auth login` to replace the file",
+                "run `codeness auth login` to replace the file",
             )
             .unwrap(),
             legacy
@@ -8804,7 +8804,7 @@ mod tests {
             &path,
             MAX_STORED_OAUTH_BYTES,
             "OAuth credentials",
-            "run `claudex auth login` to replace the file",
+            "run `codeness auth login` to replace the file",
         )
         .unwrap_err();
         assert!(
@@ -8820,7 +8820,7 @@ mod tests {
             &path,
             MAX_STORED_OAUTH_BYTES,
             "OAuth credentials",
-            "run `claudex auth login` to replace the file",
+            "run `codeness auth login` to replace the file",
         )
         .unwrap_err();
         assert!(
@@ -8838,7 +8838,7 @@ mod tests {
             &path,
             MAX_STORED_OAUTH_BYTES,
             "OAuth credentials",
-            "run `claudex auth login` to replace the file",
+            "run `codeness auth login` to replace the file",
         )
         .unwrap_err();
         assert!(error.to_string().contains("version 2"), "{error}");
@@ -9182,16 +9182,16 @@ mod tests {
 
     fn isolated_oauth_env(root: &Path) -> (PathBuf, PathBuf) {
         let legacy = root.join("legacy");
-        let claudex = root.join("claudex");
+        let codeness = root.join("codeness");
         fs::create_dir_all(&legacy).unwrap();
-        fs::create_dir_all(&claudex).unwrap();
+        fs::create_dir_all(&codeness).unwrap();
         // SAFETY: both mutations happen under `env_guard()` and `scrub_env()`
         // restores the host values on drop.
         unsafe {
             env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-            env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            env::set_var("CODENESS_CONFIG_DIR", &codeness);
         }
-        (legacy, claudex)
+        (legacy, codeness)
     }
 
     #[test]
@@ -9199,7 +9199,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (_legacy, _claudex) = isolated_oauth_env(root.path());
+        let (_legacy, _codeness) = isolated_oauth_env(root.path());
         let (base, server) = spawn_account_fixture(vec![
             ("POST /v1/oauth/token", "200 OK", CONSOLE_TOKEN),
             ("GET /api/oauth/profile", "200 OK", console_profile()),
@@ -9248,7 +9248,7 @@ mod tests {
         assert_eq!(resolved.key.as_deref(), Some("sk-ant-api03-created-key"));
         assert_eq!(resolved.source, "/login managed key");
 
-        let stored = read_stored_oauth(&paths.claudex_home).unwrap();
+        let stored = read_stored_oauth(&paths.codeness_home).unwrap();
         assert_eq!(stored.access_token, "console-access");
         assert_eq!(
             stored.account.unwrap().organization_uuid.as_deref(),
@@ -9261,7 +9261,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (legacy, claudex) = isolated_oauth_env(root.path());
+        let (legacy, codeness) = isolated_oauth_env(root.path());
         // `saveApiKey`'s config write targets `<legacy>/.claude.json`. A
         // directory at that path makes the atomic replace fail on every
         // platform, which is the "credential store unavailable" case.
@@ -9292,7 +9292,7 @@ mod tests {
         );
         server.join().unwrap();
         assert!(
-            !claudex.join("oauth.json").exists(),
+            !codeness.join("oauth.json").exists(),
             "a failed login must not persist the OAuth record"
         );
     }
@@ -9302,7 +9302,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (legacy, claudex) = isolated_oauth_env(root.path());
+        let (legacy, codeness) = isolated_oauth_env(root.path());
         let (base, server) = spawn_account_fixture(vec![
             ("POST /v1/oauth/token", "200 OK", CONSOLE_TOKEN),
             ("GET /api/oauth/profile", "200 OK", console_profile()),
@@ -9329,7 +9329,7 @@ mod tests {
         );
         server.join().unwrap();
         assert!(!legacy.join(".claude.json").exists());
-        assert!(!claudex.join("oauth.json").exists());
+        assert!(!codeness.join("oauth.json").exists());
     }
 
     #[test]
@@ -9337,7 +9337,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (_legacy, claudex) = isolated_oauth_env(root.path());
+        let (_legacy, codeness) = isolated_oauth_env(root.path());
         let stored = StoredOAuth {
             access_token: "startup-access".to_owned(),
             refresh_token: None,
@@ -9348,7 +9348,7 @@ mod tests {
             account: None,
         };
         fs::write(
-            claudex.join("oauth.json"),
+            codeness.join("oauth.json"),
             serde_json::to_vec(&stored).unwrap(),
         )
         .unwrap();
@@ -9362,7 +9362,7 @@ mod tests {
             "an incomplete subscriber record must be populated"
         );
         server.join().unwrap();
-        let updated = read_stored_oauth(&claudex).unwrap();
+        let updated = read_stored_oauth(&codeness).unwrap();
         assert_eq!(updated.subscription_type.as_deref(), Some("max"));
         assert_eq!(updated.rate_limit_tier.as_deref(), Some("default"));
         let account = updated.account.expect("account envelope persisted");
@@ -9384,7 +9384,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (_legacy, claudex) = isolated_oauth_env(root.path());
+        let (_legacy, codeness) = isolated_oauth_env(root.path());
         let stored = StoredOAuth {
             access_token: "env-access".to_owned(),
             refresh_token: None,
@@ -9398,7 +9398,7 @@ mod tests {
             account: None,
         };
         fs::write(
-            claudex.join("oauth.json"),
+            codeness.join("oauth.json"),
             serde_json::to_vec(&stored).unwrap(),
         )
         .unwrap();
@@ -9409,7 +9409,7 @@ mod tests {
         }
 
         assert!(populate_account_info_at_startup());
-        let updated = read_stored_oauth(&claudex).unwrap();
+        let updated = read_stored_oauth(&codeness).unwrap();
         let account = updated.account.expect("env account persisted");
         assert_eq!(account.account_uuid, "acc-env");
         assert_eq!(account.email_address, "env@example.test");
@@ -9425,7 +9425,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (_legacy, claudex) = isolated_oauth_env(root.path());
+        let (_legacy, codeness) = isolated_oauth_env(root.path());
         let stored = StoredOAuth {
             access_token: "failing-access".to_owned(),
             refresh_token: None,
@@ -9436,7 +9436,7 @@ mod tests {
             account: None,
         };
         let before = serde_json::to_vec(&stored).unwrap();
-        fs::write(claudex.join("oauth.json"), &before).unwrap();
+        fs::write(codeness.join("oauth.json"), &before).unwrap();
         let (base, server) = spawn_account_fixture(vec![(
             "GET /api/oauth/profile",
             "500 Internal Server Error",
@@ -9450,7 +9450,7 @@ mod tests {
         );
         server.join().unwrap();
         assert_eq!(
-            fs::read(claudex.join("oauth.json")).unwrap(),
+            fs::read(codeness.join("oauth.json")).unwrap(),
             before,
             "a failed populate must leave the credential record untouched"
         );
@@ -10098,7 +10098,7 @@ mod tests {
 
     #[test]
     fn automatic_capture_binds_localhost_and_rejects_a_bad_callback() {
-        // This is the branch plain `claudex auth login` takes (`CodeCapture::
+        // This is the branch plain `codeness auth login` takes (`CodeCapture::
         // Automatic`, :503-509), and until now it was the one covered path no
         // test had ever driven: `oauth_callback_listener_validates_state_and_code`
         // binds `127.0.0.1` and asserts only the accepting half, and
@@ -10247,7 +10247,7 @@ mod tests {
         fs::create_dir_all(dir.path()).unwrap();
         let credentials = dir.path().join(".credentials.json");
         let config = dir.path().join("config.json");
-        fs::write(&credentials, r#"{"claudex":"credential"}"#).unwrap();
+        fs::write(&credentials, r#"{"codeness":"credential"}"#).unwrap();
         fs::write(&config, r#"{"model":"keep"}"#).unwrap();
         with_config_dir(dir.path(), || {
             logout_command(&[]).unwrap();
@@ -10267,14 +10267,14 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let dir = tempfile::tempdir().unwrap();
-        let claudex = dir.path().join("claudex");
+        let codeness = dir.path().join("codeness");
         let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&claudex).unwrap();
+        fs::create_dir_all(&codeness).unwrap();
         fs::create_dir_all(&legacy).unwrap();
         // SAFETY: `env_guard` serializes the process-global environment; the
         // values are restored below and `scrub_env` restores the host's.
         unsafe {
-            env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            env::set_var("CODENESS_CONFIG_DIR", &codeness);
             env::set_var("CLAUDE_CONFIG_DIR", &legacy);
         }
         let remote = crate::remote_settings_sync::settings_path(&legacy);
@@ -10283,13 +10283,13 @@ mod tests {
         fs::write(&untouched, r#"{"model":"local"}"#).unwrap();
 
         let outcome = logout_command(&[]);
-        restore_env("CLAUDEX_CONFIG_DIR", None);
+        restore_env("CODENESS_CONFIG_DIR", None);
         restore_env("CLAUDE_CONFIG_DIR", None);
         outcome.unwrap();
 
         assert!(
             !remote.exists(),
-            "`claudex auth logout` must unlink the remote managed settings cache"
+            "`codeness auth logout` must unlink the remote managed settings cache"
         );
         assert!(
             untouched.exists(),
@@ -10307,14 +10307,14 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let dir = tempfile::tempdir().unwrap();
-        let claudex = dir.path().join("claudex");
+        let codeness = dir.path().join("codeness");
         let legacy = dir.path().join("legacy");
-        fs::create_dir_all(&claudex).unwrap();
+        fs::create_dir_all(&codeness).unwrap();
         fs::create_dir_all(&legacy).unwrap();
         // SAFETY: `env_guard` serializes the process-global environment; the
         // values are restored below and `scrub_env` restores the host's.
         unsafe {
-            env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            env::set_var("CODENESS_CONFIG_DIR", &codeness);
             env::set_var("CLAUDE_CONFIG_DIR", &legacy);
         }
         let policy = crate::policy_limits::cache_path(&legacy);
@@ -10327,13 +10327,13 @@ mod tests {
         fs::write(&untouched, r#"{"model":"local"}"#).unwrap();
 
         let outcome = logout_command(&[]);
-        restore_env("CLAUDEX_CONFIG_DIR", None);
+        restore_env("CODENESS_CONFIG_DIR", None);
         restore_env("CLAUDE_CONFIG_DIR", None);
         outcome.unwrap();
 
         assert!(
             !policy.exists(),
-            "`claudex auth logout` must unlink the policy-limits cache"
+            "`codeness auth logout` must unlink the policy-limits cache"
         );
         assert!(
             untouched.exists(),
@@ -10358,7 +10358,7 @@ mod tests {
     #[test]
     fn provider_without_current_id_is_not_treated_as_active() {
         // This test asserts api_key_source == None, which only holds when the
-        // built-in candidate names (CLAUDEX_API_KEY, ANTHROPIC_API_KEY,
+        // built-in candidate names (CODENESS_API_KEY, ANTHROPIC_API_KEY,
         // OPENAI_API_KEY) are absent — a host that exports them must not turn
         // this assertion red.
         let _guard = env_guard();
@@ -10366,13 +10366,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("config.json"),
-            r#"{"api_format":"anthropic","providers":[{"id":"proxy","api_format":"openai","api_key_env":"CLAUDEX_UNUSED_PROFILE_KEY"}]}"#,
+            r#"{"api_format":"anthropic","providers":[{"id":"proxy","api_format":"openai","api_key_env":"CODENESS_UNUSED_PROFILE_KEY"}]}"#,
         )
         .unwrap();
-        let old = env::var_os("CLAUDEX_UNUSED_PROFILE_KEY");
-        unsafe { env::set_var("CLAUDEX_UNUSED_PROFILE_KEY", "profile-secret") };
+        let old = env::var_os("CODENESS_UNUSED_PROFILE_KEY");
+        unsafe { env::set_var("CODENESS_UNUSED_PROFILE_KEY", "profile-secret") };
         let status = with_config_dir(dir.path(), inspect).unwrap();
-        restore_env("CLAUDEX_UNUSED_PROFILE_KEY", old);
+        restore_env("CODENESS_UNUSED_PROFILE_KEY", old);
         assert_eq!(status.api_provider, "anthropic");
         assert_eq!(status.api_key_source, None);
     }
@@ -10380,7 +10380,7 @@ mod tests {
     // ---- apiKeySource provenance port (auth.ts:227-352) -------------------
 
     struct ProvenanceDirs {
-        claudex: tempfile::TempDir,
+        codeness: tempfile::TempDir,
         legacy: tempfile::TempDir,
         cwd: tempfile::TempDir,
         managed: tempfile::TempDir,
@@ -10389,7 +10389,7 @@ mod tests {
     impl ProvenanceDirs {
         fn new() -> Self {
             Self {
-                claudex: tempfile::tempdir().unwrap(),
+                codeness: tempfile::tempdir().unwrap(),
                 legacy: tempfile::tempdir().unwrap(),
                 cwd: tempfile::tempdir().unwrap(),
                 managed: tempfile::tempdir().unwrap(),
@@ -10398,15 +10398,15 @@ mod tests {
 
         fn paths(&self) -> crate::config::SettingsPaths {
             crate::config::SettingsPaths::from_parts(
-                self.claudex.path(),
+                self.codeness.path(),
                 self.legacy.path(),
                 self.cwd.path(),
                 self.managed.path(),
             )
         }
 
-        fn with_claudex_settings(&self, contents: &str) {
-            fs::write(self.claudex.path().join("settings.json"), contents).unwrap();
+        fn with_codeness_settings(&self, contents: &str) {
+            fs::write(self.codeness.path().join("settings.json"), contents).unwrap();
         }
 
         fn with_legacy_global(&self, contents: &str) {
@@ -10443,7 +10443,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let dirs = ProvenanceDirs::new();
-        dirs.with_claudex_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
+        dirs.with_codeness_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
         unsafe { env::set_var("DOGE_API_KEY", "bare-env-key") };
         let result = provenance(&dirs, true, false);
         // Bare mode reads the helper from the flag source only (auth.ts:240,
@@ -10527,7 +10527,7 @@ mod tests {
         // process-global helper cache first.
         clear_api_key_helper_cache();
         let dirs = ProvenanceDirs::new();
-        dirs.with_claudex_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
+        dirs.with_codeness_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
         dirs.with_legacy_global(r#"{"primaryApiKey":"managed-login-key"}"#);
         let result = provenance(&dirs, false, false);
         assert_eq!(result.source, "apiKeyHelper");
@@ -10562,7 +10562,7 @@ mod tests {
             .expect_err("legacy throws in this branch");
         assert_eq!(
             error.to_string(),
-            "Authentication required: set DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'claudex auth login' to authenticate"
+            "Authentication required: set DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'codeness auth login' to authenticate"
         );
     }
 
@@ -10668,7 +10668,7 @@ mod tests {
     // Legacy refuses a turn with no usable credential BEFORE the provider is
     // called. The message is `INVALID_API_KEY_ERROR_MESSAGE`
     // (`src/services/api/errors.ts:156`); the finding's environment (fake
-    // `ANTHROPIC_API_KEY`/`CLAUDEX_API_KEY`, dead `ANTHROPIC_BASE_URL`) is a
+    // `ANTHROPIC_API_KEY`/`CODENESS_API_KEY`, dead `ANTHROPIC_BASE_URL`) is a
     // legacy credential of NONE, because the fork reads `DOGE_API_KEY`, not
     // `ANTHROPIC_API_KEY` (`src/utils/auth.ts:253-255`). `turn_has_credential`
     // is the gate the turn start consults; the main.rs wiring lives in the
@@ -10697,9 +10697,9 @@ mod tests {
             env::remove_var("NODE_ENV");
             env::remove_var("CI");
             env::set_var("ANTHROPIC_API_KEY", "sk-ant-fake-tui-parity");
-            env::set_var("CLAUDEX_API_KEY", "sk-ant-fake-tui-parity");
+            env::set_var("CODENESS_API_KEY", "sk-ant-fake-tui-parity");
         }
-        let allowed = turn_has_credential(false, false, &dirs.paths(), dirs.claudex.path(), false);
+        let allowed = turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
         restore_env("NODE_ENV", old_node);
         restore_env("CI", old_ci);
         assert!(!allowed, "Rust-only env keys are not a legacy credential");
@@ -10715,7 +10715,7 @@ mod tests {
             false,
             false,
             &dirs.paths(),
-            dirs.claudex.path(),
+            dirs.codeness.path(),
             false
         ));
     }
@@ -10730,7 +10730,7 @@ mod tests {
             false,
             false,
             &dirs.paths(),
-            dirs.claudex.path(),
+            dirs.codeness.path(),
             false
         ));
     }
@@ -10748,17 +10748,18 @@ mod tests {
             env::set_var("DOGE_API_KEY", "unapproved-doge-key");
         }
         // Interactive legacy consults the approval list (`auth.ts:303-313`).
-        let refused = turn_has_credential(false, false, &dirs.paths(), dirs.claudex.path(), false);
+        let refused = turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
         // Print mode's `preferThirdPartyAuthentication` short-circuits it
         // (`auth.ts:262-267`).
-        let printed = turn_has_credential(false, true, &dirs.paths(), dirs.claudex.path(), false);
+        let printed = turn_has_credential(false, true, &dirs.paths(), dirs.codeness.path(), false);
         assert!(!refused, "unapproved DOGE_API_KEY is not interactive auth");
         assert!(printed, "print mode accepts it without approval");
 
         dirs.with_legacy_global(
             r#"{"customApiKeyResponses":{"approved":["unapproved-doge-key"]}}"#,
         );
-        let approved = turn_has_credential(false, false, &dirs.paths(), dirs.claudex.path(), false);
+        let approved =
+            turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
         restore_env("NODE_ENV", old_node);
         restore_env("CI", old_ci);
         assert!(approved, "an approved DOGE_API_KEY is interactive auth");
@@ -10775,8 +10776,8 @@ mod tests {
             env::remove_var("NODE_ENV");
             env::remove_var("CI");
         }
-        dirs.with_claudex_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
-        let allowed = turn_has_credential(false, false, &dirs.paths(), dirs.claudex.path(), false);
+        dirs.with_codeness_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
+        let allowed = turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
         restore_env("NODE_ENV", old_node);
         restore_env("CI", old_ci);
         assert!(allowed);
@@ -10794,7 +10795,7 @@ mod tests {
             false,
             false,
             &dirs.paths(),
-            dirs.claudex.path(),
+            dirs.codeness.path(),
             true
         ));
     }
@@ -10818,7 +10819,7 @@ mod tests {
             env::set_var("ANTHROPIC_API_KEY", "sk-ant-fake");
             env::set_var("ANTHROPIC_BASE_URL", format!("http://{addr}"));
         }
-        let allowed = turn_has_credential(false, false, &dirs.paths(), dirs.claudex.path(), false);
+        let allowed = turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
         std::thread::sleep(std::time::Duration::from_millis(100));
         let accepted = listener.accept();
         restore_env("NODE_ENV", old_node);
@@ -11317,7 +11318,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (_legacy, _claudex) = isolated_oauth_env(root.path());
+        let (_legacy, _codeness) = isolated_oauth_env(root.path());
         // SAFETY: serialized by `env_guard()` and restored by `scrub_env()`'s
         // drop, which holds the host value for this process.
         unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL) };
@@ -11376,7 +11377,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (_legacy, _claudex) = isolated_oauth_env(root.path());
+        let (_legacy, _codeness) = isolated_oauth_env(root.path());
         // SAFETY: serialized by `env_guard()`; restored by `scrub_env`.
         unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL) };
         let pending = pending_paste_login(Some(SETUP_TOKEN_EXPIRES_IN_SECS));
@@ -11414,7 +11415,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (_legacy, _claudex) = isolated_oauth_env(root.path());
+        let (_legacy, _codeness) = isolated_oauth_env(root.path());
         // SAFETY: serialized by `env_guard()`; restored by `scrub_env`.
         unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL) };
         let pending = pending_paste_login(None);
@@ -11461,7 +11462,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (_legacy, _claudex) = isolated_oauth_env(root.path());
+        let (_legacy, _codeness) = isolated_oauth_env(root.path());
         // SAFETY: serialized by `env_guard()`; restored by `scrub_env`.
         unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL) };
         let pending = pending_paste_login(None);
@@ -11488,7 +11489,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (_legacy, _claudex) = isolated_oauth_env(root.path());
+        let (_legacy, _codeness) = isolated_oauth_env(root.path());
         // SAFETY: serialized by `env_guard()`; restored by `scrub_env`.
         unsafe { env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL) };
         let pending = pending_paste_login(None);
@@ -11529,7 +11530,7 @@ mod tests {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let root = tempfile::tempdir().unwrap();
-        let (_legacy, _claudex) = isolated_oauth_env(root.path());
+        let (_legacy, _codeness) = isolated_oauth_env(root.path());
         // SAFETY: serialized by `env_guard()`; restored by `scrub_env`.
         unsafe {
             env::set_var("CLAUDE_CODE_OAUTH_TOKEN_URL", PINNED_TOKEN_URL);

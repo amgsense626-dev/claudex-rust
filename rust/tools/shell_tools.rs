@@ -564,9 +564,9 @@ fn shell_config_path(shell: &Path) -> Option<PathBuf> {
 }
 
 fn snapshot_directory() -> Option<PathBuf> {
-    let config_home = env::var_os("CLAUDEX_CONFIG_DIR")
+    let config_home = env::var_os("CODENESS_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| crate::config::home_dir().map(|home| home.join(".claudex")))?;
+        .or_else(|| crate::config::home_dir().map(|home| home.join(".codeness")))?;
     Some(config_home.join("shell-snapshots"))
 }
 
@@ -1168,7 +1168,7 @@ fn session_id_from_environment() -> Option<String> {
     [
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_SESSION_ID",
-        "CLAUDEX_SESSION_ID",
+        "CODENESS_SESSION_ID",
     ]
     .into_iter()
     .find_map(|key| env::var_os(key).filter(|value| !value.is_empty()))
@@ -1250,7 +1250,7 @@ fn session_environment_text() -> Option<String> {
     if cfg!(windows) {
         return None;
     }
-    let config_home = crate::hooks::claudex_config_home()?;
+    let config_home = crate::hooks::codeness_config_home()?;
     let session_id = session_id_from_environment();
     session_environment_text_for(session_id.as_deref(), &config_home)
 }
@@ -1268,8 +1268,8 @@ fn session_environment_text() -> Option<String> {
 /// first and unconditionally.
 fn session_environment_text_for(session_id: Option<&str>, config_home: &Path) -> Option<String> {
     // `session_environment_in` documents `None` for a caller with no config home
-    // at all, and a process that can resolve neither `CLAUDEX_CONFIG_DIR` nor
-    // `~/.claudex` has no session directory to read either way.
+    // at all, and a process that can resolve neither `CODENESS_CONFIG_DIR` nor
+    // `~/.codeness` has no session directory to read either way.
     crate::hooks::session_environment_in(Some(config_home), session_id.unwrap_or_default())?.script
 }
 
@@ -1632,7 +1632,7 @@ fn sandbox_wrapper() -> Option<fn(&str) -> Result<Command>> {
 // `.loop/handoff/lane10-sandbox-wrapper.md`, telling the reader to apply the
 // `main.rs` insert and then delete the attributes. The insert landed; the note
 // and the attributes did not get removed with it (r72-deadcode). `cargo check
-// --bin claudex` stays silent with no annotation here, which is the proof.
+// --bin codeness` stays silent with no annotation here, which is the proof.
 
 /// What a session-start install resolved to. On the Windows-only build
 /// there is no sandbox runtime (the mac/linux-only `sandbox_wrap` module
@@ -2315,8 +2315,8 @@ fn build_child_with_environment(
 }
 
 /// Where this process keeps its Rust-native session data: `<home>/data`, with
-/// `home` from [`crate::config::claudex_home`] (`CLAUDEX_CONFIG_DIR`, else
-/// `~/.claudex`).
+/// `home` from [`crate::config::codeness_home`] (`CODENESS_CONFIG_DIR`, else
+/// `~/.codeness`).
 ///
 /// This is deliberately the same derivation `SettingsSource::DefaultDir` uses
 /// for `data_dir` (`rust/config.rs:1087`–`:1090`), so a run that resolves its
@@ -2326,9 +2326,9 @@ fn build_child_with_environment(
 /// `rust/tools/mod.rs`, which is not this module's file. The consequence is
 /// named in `crate::git_operation::session_transcript_path`: under
 /// `--settings <file>`, legacy's `data_dir` moves to
-/// `dirs::data_local_dir()/.claudex` while this stays on `claudex_home()`.
+/// `dirs::data_local_dir()/.codeness` while this stays on `codeness_home()`.
 fn session_data_dir() -> Option<std::path::PathBuf> {
-    crate::config::claudex_home().map(|home| home.join("data"))
+    crate::config::codeness_home().map(|home| home.join("data"))
 }
 
 /// Execute a `Bash` or `PowerShell` call.
@@ -2613,7 +2613,7 @@ fn prepare_shell(
     // `sandboxTmpDir`).
     let tracking_path = if !sandboxed && !run_in_background {
         let id = CWD_TRACKING_ID.fetch_add(1, Ordering::Relaxed);
-        Some(env::temp_dir().join(format!("claudex-{}-cwd-{id}", std::process::id())))
+        Some(env::temp_dir().join(format!("codeness-{}-cwd-{id}", std::process::id())))
     } else {
         None
     };
@@ -3982,7 +3982,7 @@ mod tests {
         let output = execute(
             &mut workspace.clone(),
             "Bash",
-            &json!({"command": "echo cwd-probe > claudex-cwd-probe.txt"}),
+            &json!({"command": "echo cwd-probe > codeness-cwd-probe.txt"}),
             &|| false,
         )
         .unwrap();
@@ -3991,7 +3991,7 @@ mod tests {
         // with no `exit code:`/`stdout:`/`stderr:` wrapper.
         assert_eq!(output, "", "{output}");
         assert_eq!(
-            fs::read_to_string(dir.path().join("claudex-cwd-probe.txt"))
+            fs::read_to_string(dir.path().join("codeness-cwd-probe.txt"))
                 .unwrap()
                 .trim(),
             "cwd-probe"
@@ -4062,7 +4062,7 @@ mod tests {
     #[test]
     fn snapshot_builder_preserves_profile_state_and_quotes_paths() {
         let shell = Path::new("/bin/bash");
-        let destination = Path::new("/tmp/claudex shell/snapshot.sh");
+        let destination = Path::new("/tmp/codeness shell/snapshot.sh");
         let integrations = alias_integration("rg");
         let script = snapshot_script(
             shell,
@@ -4078,7 +4078,7 @@ mod tests {
         assert!(script.contains("shopt -p | head -n 1000"));
         assert!(script.contains("alias | sed 's/^alias //g'"));
         assert!(script.contains("shopt -s expand_aliases"));
-        assert!(script.contains("'/tmp/claudex shell/snapshot.sh'"));
+        assert!(script.contains("'/tmp/codeness shell/snapshot.sh'"));
         let rg = script
             .find("# Check for rg availability")
             .expect("the rg guard is written by every snapshot");
@@ -4399,13 +4399,13 @@ child.wait()"#;
             args: vec!["--fixed".to_owned()],
         };
         assert_eq!(
-            snapshot_ripgrep_resolution(&config, false, Some(Path::new("/opt/claudex"))),
+            snapshot_ripgrep_resolution(&config, false, Some(Path::new("/opt/codeness"))),
             ("/opt/rg".to_owned(), vec!["--fixed".to_owned()], None)
         );
         assert_eq!(
-            snapshot_ripgrep_resolution(&config, true, Some(Path::new("/opt/claudex"))),
+            snapshot_ripgrep_resolution(&config, true, Some(Path::new("/opt/codeness"))),
             (
-                "/opt/claudex".to_owned(),
+                "/opt/codeness".to_owned(),
                 vec!["--no-config".to_owned()],
                 Some("rg".to_owned())
             )
@@ -4418,7 +4418,7 @@ child.wait()"#;
         assert_eq!(argv0.as_deref(), Some("rg"));
 
         let integrations = snapshot_integrations_with_ripgrep(
-            "/opt/claudex",
+            "/opt/codeness",
             &["--no-config".to_owned()],
             Some("rg"),
             None,
@@ -4427,7 +4427,7 @@ child.wait()"#;
             integrations.ripgrep,
             RipgrepShellIntegration::Function {
                 argv0: "rg".to_owned(),
-                binary: "/opt/claudex".to_owned(),
+                binary: "/opt/codeness".to_owned(),
             }
         );
         // The native binary has no Bun `embeddedFiles`; this is why production
@@ -4557,14 +4557,14 @@ child.wait()"#;
     #[test]
     fn find_grep_integration_matches_the_legacy_wrapper_shape() {
         let wrapper =
-            create_find_grep_shell_integration(Path::new(r"C:\Program Files\claudex.exe"));
+            create_find_grep_shell_integration(Path::new(r"C:\Program Files\codeness.exe"));
         let lines: Vec<&str> = wrapper.lines().collect();
         assert_eq!(lines[0], "unalias find 2>/dev/null || true");
         assert_eq!(lines[1], "unalias grep 2>/dev/null || true");
         assert!(wrapper.contains("function find {"), "{wrapper}");
         assert!(wrapper.contains("function grep {"), "{wrapper}");
 
-        let binary = r"'C:\Program Files\claudex.exe'";
+        let binary = r"'C:\Program Files\codeness.exe'";
         assert!(
             wrapper.contains(&format!(
                 "ARGV0=bfs {binary} -regextype findutils-default \"$@\""
@@ -4598,7 +4598,7 @@ child.wait()"#;
         let integrations = SnapshotIntegrations {
             ripgrep: RipgrepShellIntegration::Alias("rg".to_owned()),
             find_grep: Some(create_find_grep_shell_integration(Path::new(
-                "/opt/claudex",
+                "/opt/codeness",
             ))),
         };
         let content = claude_code_snapshot_content(&integrations);

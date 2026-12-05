@@ -830,14 +830,14 @@ impl WebSettings {
     }
 }
 
-/// `CLAUDEX_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS` — Rust-only seam for fixtures that
+/// `CODENESS_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS` — Rust-only seam for fixtures that
 /// serve plaintext HTTP on loopback. Only an explicit falsey value (`0`,
 /// `false`, `off`, `no`) disables legacy's upgrade; unset and every other value
 /// keep it on. This is not a legacy setting and is not part of the settings
 /// schema.
 pub fn upgrade_http_to_https_from_env() -> bool {
     upgrade_http_to_https_for(
-        std::env::var("CLAUDEX_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS")
+        std::env::var("CODENESS_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS")
             .ok()
             .as_deref(),
     )
@@ -877,7 +877,7 @@ impl Default for WebConfig {
     fn default() -> Self {
         Self {
             user_agent: format!(
-                "claudex/{}",
+                "codeness/{}",
                 option_env!("CARGO_PKG_VERSION").unwrap_or("0.0.0")
             ),
             fetch_timeout: FETCH_TIMEOUT,
@@ -887,7 +887,7 @@ impl Default for WebConfig {
             max_redirects: MAX_REDIRECTS,
             allow_private_networks: false,
             upgrade_http_to_https: true,
-            tool_results_dir: std::env::temp_dir().join("claudex-tool-results"),
+            tool_results_dir: std::env::temp_dir().join("codeness-tool-results"),
         }
     }
 }
@@ -1607,7 +1607,7 @@ mod tests {
             upgrade_http_to_https: false,
             allow_private_networks: true,
             tool_results_dir: std::env::temp_dir()
-                .join(format!("claudex-webfetch-test-{}", unique_token())),
+                .join(format!("codeness-webfetch-test-{}", unique_token())),
             ..WebConfig::default()
         }
     }

@@ -86,7 +86,7 @@ fn chat_exchange_expect(
         }
         requests
     });
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codeness"));
     cmd.env_clear();
     for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(key) {
@@ -104,7 +104,7 @@ fn chat_exchange_expect(
         cmd.env(key, dir.join("home"));
     }
     cmd.current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy"))
         .env("ANTHROPIC_BASE_URL", &url)
         .env("OPENAI_BASE_URL", &url)
@@ -115,7 +115,7 @@ fn chat_exchange_expect(
         .env("ALL_PROXY", "http://127.0.0.1:1")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("ENABLE_TOOL_SEARCH", "false")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env("API_TIMEOUT_MS", "10000")
         .env("LAB_TEST_KEY", "local-fixture")
         .envs(extra_env.iter().copied())
@@ -229,7 +229,7 @@ fn agent_controls_explicit_tier_uses_only_its_current_profile() {
     let requests = chat_exchange_with_settings(&[], &[], input, settings);
     assert_chat(&requests[1], "Lab/Balance.v3", true, None);
     let system = requests[1]["messages"][0]["content"].as_str().unwrap();
-    assert!(system.starts_with("You are a coding agent in Claudex."));
+    assert!(system.starts_with("You are a coding agent in CodeNess."));
     assert!(system.contains("Complete the task fully"));
 }
 
@@ -388,7 +388,7 @@ fn explicit_agent_aliases_outrank_family_migration_and_keep_policy_checks() {
         input["model"] = json!(reference);
         let requests = chat_exchange_with_settings(
             &[],
-            &[("CLAUDEX_LEGACY_MODEL_MIGRATION", migration)],
+            &[("CODENESS_LEGACY_MODEL_MIGRATION", migration)],
             input,
             settings.clone(),
         );
@@ -413,7 +413,7 @@ fn explicit_agent_aliases_outrank_family_migration_and_keep_policy_checks() {
     let direct = chat_exchange_with_settings(
         &[],
         &[
-            ("CLAUDEX_LEGACY_MODEL_MIGRATION", "1"),
+            ("CODENESS_LEGACY_MODEL_MIGRATION", "1"),
             ("CLAUDE_CODE_SUBAGENT_MODEL", "sonnet"),
         ],
         args("general-purpose"),

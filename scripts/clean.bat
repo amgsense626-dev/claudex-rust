@@ -4,7 +4,7 @@ REM Clean build artifacts and caches
 setlocal
 
 echo ========================================
-echo Cleaning Claudex Build
+echo Cleaning CodeNess Build
 echo ========================================
 echo.
 

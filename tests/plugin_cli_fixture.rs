@@ -1,9 +1,9 @@
 //! W2 / plugin lane — `plugin update` and the `--scope` verbs, black-box.
 //!
-//! Every case runs the real `claudex` binary against a temporary config home,
+//! Every case runs the real `codeness` binary against a temporary config home,
 //! a temporary working directory and a local `directory` marketplace. Nothing
-//! reads `~/.claudex`, `~/.doge`, `%USERPROFILE%` or the network: `HOME`,
-//! `USERPROFILE`, `CLAUDEX_CONFIG_DIR` and `CLAUDE_CONFIG_DIR` are all pinned
+//! reads `~/.codeness`, `~/.doge`, `%USERPROFILE%` or the network: `HOME`,
+//! `USERPROFILE`, `CODENESS_CONFIG_DIR` and `CLAUDE_CONFIG_DIR` are all pinned
 //! under `CARGO_TARGET_TMPDIR`, and the marketplace source is a directory the
 //! test wrote.
 //!
@@ -150,24 +150,24 @@ impl Fixture {
     /// (`USER_TYPE` and `CLAUDE_CODE_MANAGED_SETTINGS_PATH` are the only
     /// inputs a test cannot express as a file under the fixture root).
     fn run_with_env(&self, argv: &[&str], extra_env: &[(&str, &str)]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
         command
             .current_dir(&self.project)
-            .env("CLAUDEX_CONFIG_DIR", &self.home)
+            .env("CODENESS_CONFIG_DIR", &self.home)
             .env("CLAUDE_CONFIG_DIR", &self.legacy_home)
             .env("HOME", &self.root)
             .env("USERPROFILE", &self.root)
             .env_remove("CLAUDE_CODE_USE_COWORK_PLUGINS")
             .env_remove("CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE")
             .env_remove("CLAUDE_CODE_PLUGIN_CACHE_DIR")
-            .env_remove("CLAUDEX_PLUGIN_GIT_EXE")
+            .env_remove("CODENESS_PLUGIN_GIT_EXE")
             .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
             .env_remove("NODE_ENV")
             .args(argv);
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        command.output().expect("the claudex binary runs")
+        command.output().expect("the codeness binary runs")
     }
 
     /// Write the managed-settings file the policy chain reads when the run sets

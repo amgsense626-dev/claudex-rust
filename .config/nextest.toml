@@ -1,4 +1,4 @@
-# cargo-nextest configuration for Claudex.
+# cargo-nextest configuration for CodeNess.
 #
 # The default parallel lane is the fast feedback loop.  Groups that drive
 # process-global state (cwd/env, the background task registry, worktrees) or
@@ -8,7 +8,7 @@
 #
 # Local use:
 #   cargo nextest run --locked --all-features            # everything
-#   cargo nextest run --locked --all-features -E 'binary(claudex)'  # unit tests only
+#   cargo nextest run --locked --all-features -E 'binary(codeness)'  # unit tests only
 #   scripts\nextest.bat unit                             # clears host-env first
 #
 # CI uses the same profile from the "Nextest" job in .github/workflows/ci.yml.

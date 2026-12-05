@@ -122,7 +122,7 @@ fn sample(bytes: &[u8]) -> String {
 }
 
 fn binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_claudex"))
+    PathBuf::from(env!("CARGO_BIN_EXE_codeness"))
 }
 
 /// Scratch under the crate's own `target/`, never `%TEMP%`.
@@ -181,14 +181,14 @@ fn command_line(args: &[&str]) -> String {
 /// Every credential variable is REMOVED rather than blanked, so a saved key in
 /// the operator's own environment can never be inherited by this run; the
 /// config home and the home directory both point at the scratch dir, so nothing
-/// reads the real `~/.claudex`. `CLAUDE_*` experimental switches are dropped
+/// reads the real `~/.codeness`. `CLAUDE_*` experimental switches are dropped
 /// too; the only credentials the child gets are the fake key and the loopback
 /// endpoint pushed through `extra`.
 fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) -> Option<Vec<u16>> {
     let mut pairs: Vec<(String, String)> = std::env::vars()
         .filter(|(key, _)| {
             let key = key.to_ascii_uppercase();
-            !key.starts_with("CLAUDEX_")
+            !key.starts_with("CODENESS_")
                 && !key.starts_with("CLAUDE_")
                 && !key.starts_with("ANTHROPIC_")
                 && !matches!(
@@ -198,7 +198,7 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
         })
         .collect();
     pairs.push((
-        "CLAUDEX_CONFIG_DIR".into(),
+        "CODENESS_CONFIG_DIR".into(),
         config_home.to_string_lossy().into_owned(),
     ));
     pairs.push((
@@ -331,10 +331,10 @@ impl BusyTurn {
             &[
                 // A local fake credential, never a real key: the only endpoint
                 // it can authorise is the loopback mock below.
-                ("CLAUDEX_API_KEY", "sk-ant-fake-busy-turn"),
+                ("CODENESS_API_KEY", "sk-ant-fake-busy-turn"),
                 ("ANTHROPIC_BASE_URL", provider.address.as_str()),
-                ("CLAUDEX_BASE_URL", provider.address.as_str()),
-                ("CLAUDEX_MAX_RETRIES", "0"),
+                ("CODENESS_BASE_URL", provider.address.as_str()),
+                ("CODENESS_MAX_RETRIES", "0"),
             ],
         );
         let binary = binary();

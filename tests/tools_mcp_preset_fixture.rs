@@ -135,11 +135,11 @@ fn advertised_tools(
     let reply =
         json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}).to_string();
     let (url, requests, handle) = fixture(vec![reply]);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         // Pin both sides of the tool-search gate (`mcp.rs:8735-8761`): the
         // ambient environment may carry either variable, and which mode is in
         // effect decides which names are even observable.
@@ -228,7 +228,7 @@ fn long_description_fixture(dir: &Path) -> std::path::PathBuf {
         json!({"mcpServers":{"long":{"command":"python","args":[script]}}}).to_string(),
     )
     .unwrap();
-    let listed = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let listed = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "list", config.to_str().unwrap()])
         .output()
         .unwrap();
@@ -292,7 +292,7 @@ fn mcp_fixture(dir: &Path) -> std::path::PathBuf {
         json!({"mcpServers":{"test":{"command":"python","args":[script]}}}).to_string(),
     )
     .unwrap();
-    let listed = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let listed = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "list", config.to_str().unwrap()])
         .output()
         .unwrap();

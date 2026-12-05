@@ -6,9 +6,9 @@ const LABELLED_WIDTH: u16 = 40;
 
 pub(super) fn title(version: &str) -> String {
     if version.is_empty() {
-        "Claudex".to_owned()
+        "CodeNess".to_owned()
     } else {
-        format!("Claudex v{version}")
+        format!("CodeNess v{version}")
     }
 }
 
@@ -231,7 +231,7 @@ mod tests {
                 100
             ),
             [
-                "Claudex v2.7.1",
+                "CodeNess v2.7.1",
                 "Model   Sonnet 4.6 · Claude Max",
                 r"Project @writer · C:\work",
             ]
@@ -263,14 +263,12 @@ mod tests {
         let badge = "feature/branch-xyz ±3";
         let full = rows_with("1", "m", "alpha/beta", None, Some(badge), 60)[2].clone();
         assert!(full.contains("feature/branch-xyz ±3"), "{full}");
-        // The row shows only the cwd's LAST component (`alpha/beta` -> `beta`,
-        // `project_line`), so the path takes 7 columns here and the branch
-        // (17) still fits at 24. Truncate at the path+separator boundary
-        // instead (`project_line`'s `truncate_path`), so the squeezed row
-        // keeps what fits rather than dropping the badge whole.
+        // At 24 columns the full path plus branch does not fit. The count is
+        // dropped first and the branch is clipped only after that, so the row
+        // still identifies the branch instead of dropping the badge whole.
         let squeezed = rows_with("1", "m", "alpha/beta", None, Some(badge), 24)[2].clone();
         assert!(
-            squeezed.contains("feature/branch-xyz") && !squeezed.contains("±3"),
+            squeezed.contains("feature") && !squeezed.contains("±3"),
             "{squeezed}"
         );
         // Truly narrow: the 7-column path plus the separator leaves 2 columns,

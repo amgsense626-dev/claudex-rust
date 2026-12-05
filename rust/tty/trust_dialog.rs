@@ -308,7 +308,7 @@ fn refusal_for(stdin_is_terminal: bool) -> Option<io::Error> {
     // `Exit` and `Cancel` are legacy's USER answers with their own exit codes
     // (`TrustDialog.tsx:157-160`, `:198`, `:240`), so manufacturing one would let a
     // silent environment decide a security prompt. As an error this reaches
-    // `main`'s `claudex:` path (rc=1), the answer this port already gives a
+    // `main`'s `codeness:` path (rc=1), the answer this port already gives a
     // non-terminal interactive run (`main.rs`, "interactive mode needs a
     // terminal").
     Some(io::Error::new(

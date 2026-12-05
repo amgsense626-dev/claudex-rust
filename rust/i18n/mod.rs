@@ -117,7 +117,7 @@ pub struct LocaleResolution {
 ///
 /// * `flag` is `--locale`; an invalid value is an error because the user asked
 ///   for a specific locale and silently choosing another would hide the typo.
-/// * `env` is `CLAUDEX_LANG`/`CLAUDEX_LOCALE`; a malformed value is ignored so a
+/// * `env` is `CODENESS_LANG`/`CODENESS_LOCALE`; a malformed value is ignored so a
 ///   stray shell variable cannot stop startup.
 /// * `setting` is the persisted `uiLanguage` value.
 /// * `system` is `LANG`/`LC_ALL`/`LC_MESSAGES` plus platform detection.

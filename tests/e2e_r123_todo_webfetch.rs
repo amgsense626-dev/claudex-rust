@@ -141,10 +141,10 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn cli(work: &Path, config: &Path, base_url: &str, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work)
-        .env("CLAUDEX_CONFIG_DIR", config)
-        .env("CLAUDEX_API_KEY", "r123-e2e-fixture-key")
+        .env("CODENESS_CONFIG_DIR", config)
+        .env("CODENESS_API_KEY", "r123-e2e-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
@@ -153,8 +153,8 @@ fn cli(work: &Path, config: &Path, base_url: &str, args: &[&str]) -> std::proces
         // quartet and this fixture would be asserting about a tool that is not
         // advertised. Remove it rather than set it, so the default is measured.
         .env_remove("CLAUDE_CODE_ENABLE_TASKS")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_MAX_RETRIES", "0")
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .args([
             "--api-format",
@@ -167,7 +167,7 @@ fn cli(work: &Path, config: &Path, base_url: &str, args: &[&str]) -> std::proces
         ])
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 fn assistant(content: Value, stop_reason: &str) -> String {

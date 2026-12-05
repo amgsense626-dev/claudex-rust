@@ -391,7 +391,7 @@ impl CommandQueue {
             self.audit_dropped += excess as u64;
             if first_drop {
                 eprintln!(
-                    "claudex: queue audit buffer full (cap {MAX_QUEUED_AUDIT_OPS}); dropping oldest events"
+                    "codeness: queue audit buffer full (cap {MAX_QUEUED_AUDIT_OPS}); dropping oldest events"
                 );
             }
         }

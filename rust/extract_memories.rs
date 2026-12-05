@@ -25,7 +25,7 @@
 //!
 //! To keep the lifecycle exercisable end-to-end without changing that default,
 //! this port follows the repository's established stand-in pattern
-//! (`CLAUDEX_TEAM_MEMORY_DIR` for `TEAMMEM`, `CLAUDEX_ULTRAPLAN_ENABLED` for
+//! (`CODENESS_TEAM_MEMORY_DIR` for `TEAMMEM`, `CODENESS_ULTRAPLAN_ENABLED` for
 //! `ULTRAPLAN`): setting [`FEATURE_OPT_IN_ENV`] to a truthy value opts this
 //! build in explicitly. Unset, the cost is one `env::var_os` call per turn and
 //! zero filesystem work. The environment is read in [`feature_opted_in`], not
@@ -89,7 +89,7 @@ pub const EXTRACT_MEMORIES_FEATURE_ON: bool = false;
 
 /// This restore's explicit opt-in for the closed bundle flag. See the module
 /// docs; unset means the legacy-faithful closed posture.
-pub const FEATURE_OPT_IN_ENV: &str = "CLAUDEX_EXTRACT_MEMORIES";
+pub const FEATURE_OPT_IN_ENV: &str = "CODENESS_EXTRACT_MEMORIES";
 
 /// `tengu_passport_quail` (`extractMemories.ts:536`, `paths.ts:70`).
 pub const PASSPORT_QUAIL_GATE: &str = "tengu_passport_quail";

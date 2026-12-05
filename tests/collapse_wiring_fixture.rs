@@ -4,7 +4,7 @@
 //! ## Why the assertions here are structural, and where the behaviour lives
 //!
 //! `Cargo.toml` declares a `[[bin]]` with no `[lib]`, so an integration test in
-//! `tests/` cannot `use claudex::collapse_read_search::…` to drive the renderer
+//! `tests/` cannot `use codeness::collapse_read_search::…` to drive the renderer
 //! — the same structural fact `tests/memory_file_wiring_fixture.rs:6` records
 //! for its own subject. Two consequences, each tested where it is testable:
 //!

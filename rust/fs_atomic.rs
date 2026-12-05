@@ -129,7 +129,7 @@ mod tests {
 
     fn scratch_dir(tag: &str) -> tempfile::TempDir {
         tempfile::Builder::new()
-            .prefix(&format!("claudex-fs-atomic-{tag}-"))
+            .prefix(&format!("codeness-fs-atomic-{tag}-"))
             .tempdir()
             .unwrap()
     }

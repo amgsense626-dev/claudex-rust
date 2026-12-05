@@ -13,7 +13,7 @@
 //! | `:55-57` | `event: ping` | `continue` — `sse.data` is never read, so a body that even LOOKS like an error is still a keep-alive |
 //!
 //! Both are wire-level here: each test serves real SSE bytes on a loopback
-//! socket to the real `claudex` binary, so the decoder, the transport loop, the
+//! socket to the real `codeness` binary, so the decoder, the transport loop, the
 //! seam and `RichStream` are all the shipped code (`rust/main.rs` calls
 //! `stream_rich`). The same rules are pinned at the parser level by in-crate
 //! tests in `rust/api.rs` and `rust/providers.rs`.
@@ -169,27 +169,27 @@ fn read_request(socket: &mut std::net::TcpStream) -> String {
 // ---------------------------------------------------------------------------
 
 fn run_streaming(fixture: &Fixture, base_url: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(fixture.work())
-        .env("CLAUDEX_CONFIG_DIR", fixture.config())
+        .env("CODENESS_CONFIG_DIR", fixture.config())
         .env("CLAUDE_CONFIG_DIR", fixture.root.join("legacy"))
         .env("HOME", fixture.home())
         .env("USERPROFILE", fixture.home())
         .env("LOCALAPPDATA", fixture.home())
         .env("APPDATA", fixture.home())
-        .env("CLAUDEX_API_KEY", "lane-sse-r85-fixture-key")
+        .env("CODENESS_API_KEY", "lane-sse-r85-fixture-key")
         .env("ANTHROPIC_API_KEY", "lane-sse-r85-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
         // Containment: every base-URL name any provider reads is pinned to the
         // loopback fixture. Unsetting one would NOT disable a provider.
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .env("OPENAI_BASE_URL", base_url)
         .env("GEMINI_BASE_URL", base_url)
         // One attempt, so a retry cannot blur which attempt produced the result.
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
         .args([
             "--api-format",
@@ -204,7 +204,7 @@ fn run_streaming(fixture: &Fixture, base_url: &str) -> Output {
             "ping",
         ])
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 /// The assistant text the run reported, reassembled from the `stream-json`

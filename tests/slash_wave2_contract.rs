@@ -1,5 +1,5 @@
 //! Black-box coverage for the slash-2 wave browser commands, driven against
-//! the real `claudex` binary.
+//! the real `codeness` binary.
 //!
 //! `/feedback`, `/brief` and `/desktop` either draw a dialog or hand control to
 //! a browser/desktop window in an interactive session. Every assertion here
@@ -7,8 +7,8 @@
 //! so the commands refuse before any window logic is reached, and nothing in
 //! this file can observe a launched application.
 //!
-//! Environment: every run gets a tempdir home — `CLAUDEX_CONFIG_DIR` pins the
-//! `~/.claudex` chain and `CLAUDE_CONFIG_DIR` pins the legacy `~/.doge` chain,
+//! Environment: every run gets a tempdir home — `CODENESS_CONFIG_DIR` pins the
+//! `~/.codeness` chain and `CLAUDE_CONFIG_DIR` pins the legacy `~/.doge` chain,
 //! so no real user settings leak in.
 
 use std::process::{Command, Output};
@@ -18,13 +18,13 @@ use std::process::{Command, Output};
 /// these commands must exit before any request.
 fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
     std::fs::create_dir_all(dir.join("home")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-doge"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .args([
             "--api-format",
             "openai",

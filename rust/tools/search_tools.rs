@@ -215,7 +215,7 @@ fn vendored_location_text() -> String {
 /// place the resolver actually consults, so this message does.
 fn ripgrep_not_found(config: &crate::ripgrep::Config) -> anyhow::Error {
     anyhow::anyhow!(
-        "ripgrep (rg) not found: looked for the vendored binary at {}, then `rg` on PATH; the resolver chose `{}`. Install ripgrep or set CLAUDEX_RIPGREP_PATH.",
+        "ripgrep (rg) not found: looked for the vendored binary at {}, then `rg` on PATH; the resolver chose `{}`. Install ripgrep or set CODENESS_RIPGREP_PATH.",
         vendored_location_text(),
         config.command
     )
@@ -1469,7 +1469,7 @@ mod tests {
         );
     }
 
-    /// A checkout-shaped tree: `<root>/target/debug/claudex[.exe]` beside
+    /// A checkout-shaped tree: `<root>/target/debug/codeness[.exe]` beside
     /// `<root>/src/utils/vendor/ripgrep/<tag>/rg[.exe]`. Built under
     /// `crate::test_support`'s non-repository scratch root so the resolver's
     /// ancestor walk cannot reach THIS checkout's vendored tree and answer for
@@ -1488,9 +1488,9 @@ mod tests {
         let bin_dir = root.join("target").join("debug");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let exe = bin_dir.join(if cfg!(windows) {
-            "claudex.exe"
+            "codeness.exe"
         } else {
-            "claudex"
+            "codeness"
         });
         std::fs::write(&exe, b"stub").unwrap();
         (exe, binary)
@@ -1578,7 +1578,7 @@ mod tests {
             "the message must name the PATH fallback: {message}"
         );
         // And the override, which is the one fix a user can apply directly.
-        assert!(message.contains("CLAUDEX_RIPGREP_PATH"), "{message}");
+        assert!(message.contains("CODENESS_RIPGREP_PATH"), "{message}");
 
         // The clean-host case the vendored binary exists for: nothing on PATH,
         // but the static binary passes the same probe.

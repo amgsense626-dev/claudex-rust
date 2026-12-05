@@ -56,8 +56,8 @@
 //!
 //! ## Isolation
 //!
-//! Every case spawns the real binary (`CARGO_BIN_EXE_claudex`) in a temp cwd
-//! with `CLAUDEX_CONFIG_DIR`/`CLAUDE_CONFIG_DIR` inside it, stdin null and the
+//! Every case spawns the real binary (`CARGO_BIN_EXE_codeness`) in a temp cwd
+//! with `CODENESS_CONFIG_DIR`/`CLAUDE_CONFIG_DIR` inside it, stdin null and the
 //! provider variables removed. The argv is a refusal, so no session, provider,
 //! git write or formatter is reachable. The colour ladder's own inputs
 //! (`FORCE_COLOR`, `TERM`, the CI vendor keys, `TMUX`, …) are popped as well,
@@ -83,7 +83,7 @@ fn run(force_color: Option<&str>, args: &[&str]) -> (Observed, tempfile::TempDir
 
 /// [`run`] with `PATH` replaced by `path` when one is supplied.
 ///
-/// The binary is launched by its absolute `CARGO_BIN_EXE_claudex` path, so an
+/// The binary is launched by its absolute `CARGO_BIN_EXE_codeness` path, so an
 /// empty `PATH` still starts it; what changes is that no `tmux` (or anything
 /// else) can be resolved by name. That is how the tmux-not-installed cases
 /// below make "no tmux on this host" true without trusting the operator's
@@ -94,10 +94,10 @@ fn run_with_path(
     args: &[&str],
 ) -> (Observed, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-config"))
         // Detector inputs. `TF_BUILD`+`AGENT_NAME` would otherwise force level 1
         // on a pipe (the Azure branch runs BEFORE the `!is_tty` rule), and a
@@ -115,11 +115,11 @@ fn run_with_path(
         .env_remove("TF_BUILD")
         .env_remove("AGENT_NAME")
         // Never let a case reach a provider even if the refusal path moves.
-        .env_remove("CLAUDEX_API_KEY")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("NODE_ENV")
         .stdin(std::process::Stdio::null())
@@ -135,7 +135,7 @@ fn run_with_path(
     }
     let output = command
         .output()
-        .expect("the claudex binary under test runs");
+        .expect("the codeness binary under test runs");
     (
         Observed {
             code: output.status.code(),

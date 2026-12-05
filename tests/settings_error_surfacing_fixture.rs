@@ -3,7 +3,7 @@
 //! ## The defect this file exists for
 //!
 //! `{"permissions":{"deny":["Read"],"defaultMode":"bogus"}}` passed to
-//! `--settings` used to leave `claudex permissions` reporting
+//! `--settings` used to leave `codeness permissions` reporting
 //! `denied rules: 0` / `Read: allow` with exit 0 and **zero bytes on stderr**.
 //! Two halves made that shape (both measured, both pinned by
 //! `tests/permission_mode_fixture.rs::an_invalid_default_mode_silently_disables_its_own_sibling_deny_rule`):
@@ -36,7 +36,7 @@
 //!     always-on notification "Found N settings issues · /doctor for details"
 //!     (`src/hooks/notifs/useSettingsErrors.tsx:37-45`), and — the closest
 //!     analogue to a read-only status report, which is exactly what
-//!     `claudex permissions` is — `/status`'s health diagnostics,
+//!     `codeness permissions` is — `/status`'s health diagnostics,
 //!     `src/utils/status.tsx:185-188`:
 //!     `Found invalid settings files: ${fileList}. They will be ignored.`
 //!   * Legacy does not abort on these errors automatically. Its hard startup
@@ -53,13 +53,13 @@
 //! gated on a TUI (`main.tsx:2331`, `!isNonInteractiveSession`), and
 //! `src/cli/print.ts` reads settings errors nowhere — so legacy's headless mode
 //! is silent about them too. This file therefore pins surfacing at
-//! `claudex permissions`, which is a human reading a report about their own
+//! `codeness permissions`, which is a human reading a report about their own
 //! permissions, and NOT at `-p`, which is legacy's silent mode and is pinned
 //! silent by `tests/api_key_helper_trust_fixture.rs`,
 //! `a_corrupt_arm_is_indistinguishable_from_no_settings_at_all` (`:1037-1086`, comparison at
 //! `:1053-1083`).
 //!
-//! `claudex permissions` is the Rust surface where legacy's guard fires —
+//! `codeness permissions` is the Rust surface where legacy's guard fires —
 //! `/permissions` is an interactive slash command, so reaching it in legacy
 //! means the session already started and already showed the dialog. The Rust
 //! verb answers the same question outside a TUI, where a dialog is not on
@@ -88,22 +88,22 @@ const SKIPPED_NOTICE: &str =
 
 /// Run the binary with both config scopes pointed at fresh empty directories.
 ///
-/// `SettingsPaths::resolve` reads `CLAUDEX_CONFIG_DIR` for the user scope and
+/// `SettingsPaths::resolve` reads `CODENESS_CONFIG_DIR` for the user scope and
 /// `CLAUDE_CONFIG_DIR` for the legacy scope, so an inherited value would silently
 /// add the developer's own rules — and, worse, their own validation errors — to
 /// every arm below. `NODE_ENV` is removed for the same reason.
 fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("claudex-home"))
+        .env("CODENESS_CONFIG_DIR", dir.join("codeness-home"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-home"))
         .env_remove("NODE_ENV")
         .args(args);
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
-/// stdout of a successful `claudex permissions` run, with stderr kept for the
+/// stdout of a successful `codeness permissions` run, with stderr kept for the
 /// caller to assert on. `asserts success` deliberately: the contract is that a
 /// refused document is a warning, not a failure, so a move to rc 1 must turn
 /// THIS helper red on every test in the file rather than quietly re-tint one
@@ -191,7 +191,7 @@ fn a_refused_document_names_the_document_the_field_and_the_scope_of_the_loss() {
     assert!(
         !report.contains(SKIPPED_NOTICE),
         "the refusal belongs on stderr, not in the report's own output: a script \
-         parsing `claudex permissions` stdout must keep parsing the same bytes"
+         parsing `codeness permissions` stdout must keep parsing the same bytes"
     );
 }
 
@@ -277,9 +277,9 @@ fn an_unknown_top_level_key_still_merges_and_still_earns_no_complaint() {
 #[test]
 fn one_poisoned_file_does_not_disarm_a_valid_one() {
     let dir = with_project_settings(BOGUS_INLINE);
-    std::fs::create_dir_all(dir.path().join("claudex-home")).expect("user scope dir");
+    std::fs::create_dir_all(dir.path().join("codeness-home")).expect("user scope dir");
     std::fs::write(
-        dir.path().join("claudex-home/settings.json"),
+        dir.path().join("codeness-home/settings.json"),
         r#"{"permissions":{"deny":["Edit"]}}"#,
     )
     .expect("write user settings");

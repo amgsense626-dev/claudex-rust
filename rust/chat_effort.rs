@@ -169,14 +169,14 @@ pub(super) fn chat_effort_wire(kind: ProviderKind, host: Option<&str>) -> Result
         return Ok((false, false));
     }
     Ok(
-        match std::env::var("CLAUDEX_CHAT_EFFORT_MODE")
+        match std::env::var("CODENESS_CHAT_EFFORT_MODE")
             .unwrap_or_default()
             .trim()
         {
             "" | "auto" => (host == Some("api.openai.com"), false),
             "standard" => (true, false),
             "toggle-only" => (false, true),
-            _ => bail!("CLAUDEX_CHAT_EFFORT_MODE must be auto, standard or toggle-only"),
+            _ => bail!("CODENESS_CHAT_EFFORT_MODE must be auto, standard or toggle-only"),
         },
     )
 }
@@ -475,7 +475,7 @@ pub(super) fn limit_generated_budget(
             // can raise `max_tokens` instead of wondering where thinking went.
             None => {
                 eprintln!(
-                    "[claudex] thinking budget dropped: max_tokens cap ({}) is too low to hold a budget of at least {minimum} tokens; degrading to the provider default. Raise max_tokens to keep explicit thinking.",
+                    "[codeness] thinking budget dropped: max_tokens cap ({}) is too low to hold a budget of at least {minimum} tokens; degrading to the provider default. Raise max_tokens to keep explicit thinking.",
                     wire["max_tokens"].as_u64().unwrap_or(0)
                 );
                 let fields = wire
@@ -680,7 +680,7 @@ mod tests {
         use crate::api::{ApiClient, RichMessage};
         use crate::provider_types::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"),
             ("CLAUDE_CODE_EXTRA_BODY", "{}"),
@@ -753,7 +753,7 @@ mod tests {
         use crate::api::{ApiClient, RichMessage};
         use crate::provider_types::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_EXTRA_BODY", "{}"),
@@ -820,7 +820,7 @@ mod tests {
         use crate::api::{ApiClient, RichMessage};
         use crate::provider_types::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "standard"),
+            ("CODENESS_CHAT_EFFORT_MODE", "standard"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_EXTRA_BODY", "{}"),
@@ -912,7 +912,7 @@ mod tests {
         use crate::provider_types::ApiFormat;
 
         let _env = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_EXTRA_BODY", r#"{"model":"gpt-5.1"}"#),
         ]);
@@ -952,7 +952,7 @@ mod tests {
         use crate::api::{ApiClient, RichMessage};
         use crate::provider_types::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
@@ -1030,7 +1030,7 @@ mod tests {
         use crate::api::{ApiClient, RichMessage};
         use crate::provider_types::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_EXTRA_BODY", "{}"),
@@ -1095,7 +1095,7 @@ mod tests {
         use std::sync::Arc;
 
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
@@ -1573,7 +1573,7 @@ mod tests {
         use std::sync::Arc;
 
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),

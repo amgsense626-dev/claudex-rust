@@ -11,7 +11,7 @@
 //! NOT A PARITY CONTRACT. Legacy TypeScript has no Rust-native session concept
 //! and no import-on-resume path, so there is no `src/` behaviour being copied
 //! here — this is a Rust-side data-safety disclosure. Do not re-file it as a
-//! migrated behaviour. The `claudex: migration warning:` PREFIX is shared with
+//! migrated behaviour. The `codeness: migration warning:` PREFIX is shared with
 //! `--migrate-session` on purpose so the CLI has exactly one format for this
 //! message. The warning TEXT is not shared, and cannot be: `--migrate-session`
 //! runs the text-only `convert` reader while the resume path runs the
@@ -33,11 +33,11 @@ use serde_json::{Value, json};
 /// tail of the line is the parser's own reason text, which this file does not
 /// own, so the stable prefix (plus a reason substring) is what is pinned.
 const IMPORT_QUARANTINE_WARNING_PREFIX: &str =
-    "claudex: migration warning: legacy JSONL line 2 was quarantined and not imported:";
+    "codeness: migration warning: legacy JSONL line 2 was quarantined and not imported:";
 
 /// What `--migrate-session`'s text-only `convert` reader says about a `system`
 /// line. The pre-existing output, byte for byte.
-const MIGRATE_WARNING_LINE: &str = "claudex: migration warning: legacy JSONL line 2 system metadata was not imported as a conversation message";
+const MIGRATE_WARNING_LINE: &str = "codeness: migration warning: legacy JSONL line 2 system metadata was not imported as a conversation message";
 
 /// A transcript the resume-path `import` reader damages: line 2 is not valid
 /// JSON, so it is quarantined and the conversation is silently shorter.
@@ -164,7 +164,7 @@ fn sanitized_project_name(cwd: &Path) -> String {
 
 /// The two config homes a run needs.
 ///
-/// The Rust-native store is `CLAUDEX_CONFIG_DIR/data/sessions` and the legacy
+/// The Rust-native store is `CODENESS_CONFIG_DIR/data/sessions` and the legacy
 /// read is `CLAUDE_CONFIG_DIR`. The two MUST differ: `rust/session.rs` documents
 /// that pointing one implementation at the other's home collides on the session
 /// lock file.
@@ -234,11 +234,11 @@ struct Run {
 
 /// A `--resume`/`--continue` run against the mock provider.
 fn resume_run(dir: &Path, homes: &Homes, url: &str, args: &[&str]) -> Run {
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", &homes.rust)
+        .env("CODENESS_CONFIG_DIR", &homes.rust)
         .env("CLAUDE_CONFIG_DIR", &homes.legacy)
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .args([
             "--api-format",
             "openai",
@@ -260,9 +260,9 @@ fn resume_run(dir: &Path, homes: &Homes, url: &str, args: &[&str]) -> Run {
 /// `--migrate-session` is a standalone verb: `rust/validation.rs` rejects it
 /// alongside `--print`, a prompt, OR any provider option, so this passes none.
 fn migrate_run(dir: &Path, homes: &Homes, source: &Path) -> Run {
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", &homes.rust)
+        .env("CODENESS_CONFIG_DIR", &homes.rust)
         .env("CLAUDE_CONFIG_DIR", &homes.legacy)
         .arg("--migrate-session")
         .arg(source)
@@ -278,7 +278,7 @@ fn migrate_run(dir: &Path, homes: &Homes, source: &Path) -> Run {
 fn warning_lines(stderr: &str) -> Vec<&str> {
     stderr
         .lines()
-        .filter(|line| line.starts_with("claudex: migration warning:"))
+        .filter(|line| line.starts_with("codeness: migration warning:"))
         .collect()
 }
 

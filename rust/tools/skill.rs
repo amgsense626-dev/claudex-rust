@@ -1464,7 +1464,7 @@ mod tests {
     }
 
     /// The tool must not keep its own copy of the root list. Before this was
-    /// unified, `default_for` hardcoded `.claudex|.claude|.doge/skills` plus two
+    /// unified, `default_for` hardcoded `.codeness|.claude|.doge/skills` plus two
     /// home roots while `/` saw only two — so a skill the model could name was
     /// invisible to `slash.rs`, and the two lists drifted independently.
     #[test]
@@ -1476,7 +1476,7 @@ mod tests {
             crate::skills::skill_roots(dir.path()).as_slice(),
             "`default_for` must derive from `skills::skill_roots`, not a second list"
         );
-        // Both project generations are present, `.claudex` first, and nothing
+        // Both project generations are present, `.codeness` first, and nothing
         // else is read out of the project tree — which also proves the
         // project-level `.doge` generation stayed out. Legacy reads project
         // skills only from `<ancestor>/.claude/skills`
@@ -1492,7 +1492,7 @@ mod tests {
         assert_eq!(
             project_roots,
             vec![
-                &dir.path().join(".claudex").join("skills"),
+                &dir.path().join(".codeness").join("skills"),
                 &dir.path().join(".claude").join("skills"),
             ]
         );

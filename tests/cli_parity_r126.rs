@@ -1,7 +1,7 @@
 //! Round-126 CLI parity fixtures — the argv shapes recorded in
 //! `docs/rust-rewrite/GATE_R124.md` §4 and `docs/rust-rewrite/lanes/r124/gate.md`.
 //!
-//! Every test spawns the real `claudex` binary (`CARGO_BIN_EXE_claudex`), never
+//! Every test spawns the real `codeness` binary (`CARGO_BIN_EXE_codeness`), never
 //! the parser in-process, because two of the three divergences live between
 //! clap's `try_parse_from` and `main()`'s error rendering.
 //!
@@ -19,7 +19,7 @@
 //!   script sees them in some invocations.
 //!
 //! The bytes quoted beside each case were measured that way on 2026-11-11.
-//! The historical help capture keeps legacy's program name (`claudex-legacy`).
+//! The historical help capture keeps legacy's program name (`codeness-legacy`).
 //! `support/native_help.rs` applies the explicit native differences for comparison.
 //!
 //! ## The three recorded divergences
@@ -27,9 +27,9 @@
 //! 1. `--bogus --help` and friends: legacy prints the top-level help at rc 0
 //!    because commander's deferred `_outputHelpIfRequested` runs before the
 //!    unknown-option refusal; clap validates the whole argv first.
-//! 2. Failed value parsers print their reason twice (`claudex: {error:#}`
+//! 2. Failed value parsers print their reason twice (`codeness: {error:#}`
 //!    walks anyhow's source chain); legacy prints one diagnostic. A later round
-//!    dropped the `claudex:` prefix, so the remaining gap in that line is
+//!    dropped the `codeness:` prefix, so the remaining gap in that line is
 //!    clap's wording and its tip/usage trailer, not the prefix.
 //! 3. `mcp -- --help` (rc 0/help in the port vs rc 1/unknown command in
 //!    legacy), `mcp help --help` (32-byte error vs the parent page on stderr),
@@ -73,7 +73,7 @@ impl Observed {
 
 /// Run the real binary in an isolated temp cwd with an isolated config home and
 /// no credential-like environment, so no case can reach a provider or the
-/// developer's `~/.claudex`. stdin is `/dev/null` so nothing blocks on a TTY.
+/// developer's `~/.codeness`. stdin is `/dev/null` so nothing blocks on a TTY.
 fn run(args: &[&str]) -> (Observed, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     let observed = run_in(dir.path(), args);
@@ -81,15 +81,15 @@ fn run(args: &[&str]) -> (Observed, tempfile::TempDir) {
 }
 
 fn run_in(cwd: &std::path::Path, args: &[&str]) -> Observed {
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(cwd)
-        .env("CLAUDEX_CONFIG_DIR", cwd.join("config"))
+        .env("CODENESS_CONFIG_DIR", cwd.join("config"))
         .env("CLAUDE_CONFIG_DIR", cwd.join("legacy-config"))
-        .env_remove("CLAUDEX_API_KEY")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
@@ -97,7 +97,7 @@ fn run_in(cwd: &std::path::Path, args: &[&str]) -> Observed {
         .stdin(Stdio::null())
         .args(args)
         .output()
-        .expect("the claudex binary under test runs");
+        .expect("the codeness binary under test runs");
     Observed {
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -196,7 +196,7 @@ fn help_request_wins_over_an_unrecognised_token() {
 /// `error:` — commander's refusal carries no program prefix, and this port's
 /// clap arm no longer adds one. Before this round the port's generic arm printed
 /// clap's text and then appended the value parser's reason again
-/// (`claudex: {error:#}` over anyhow's chain). The REMAINING divergence inside
+/// (`codeness: {error:#}` over anyhow's chain). The REMAINING divergence inside
 /// the line is the wording (`invalid value … for …` vs commander's
 /// `option '…' argument '…' is invalid`) and clap's tip/usage trailer.
 #[test]
@@ -351,7 +351,7 @@ fn mcp_verb_double_dash_is_not_a_parent_operand_list() {
 /// Legacy (rc / stdout / stderr), measured:
 ///
 /// ```text
-/// mcp help --help   1 / empty / parent help, 1,790 B (claudex-legacy name)
+/// mcp help --help   1 / empty / parent help, 1,790 B (codeness-legacy name)
 /// mcp help bogus    1 / empty / parent help
 /// mcp help help     1 / empty / parent help
 /// mcp help -h       1 / empty / parent help
@@ -538,7 +538,7 @@ fn mcp_help_keeps_its_own_page() {
     );
     assert!(
         page.stdout
-            .contains("Usage: claudex mcp [options] [command]"),
+            .contains("Usage: codeness mcp [options] [command]"),
         "mcp --help printed the wrong page: {:?}",
         page.stdout
     );
@@ -559,7 +559,7 @@ fn help_wins_over_the_version_fast_path() {
     let (version, _dir) = run(&["-V"]);
     assert_eq!(version.code, Some(0));
     assert!(
-        version.stdout.ends_with("(Claudex Legacy)\n"),
+        version.stdout.ends_with("(CodeNess Legacy)\n"),
         "control -V: {:?}",
         version.stdout
     );

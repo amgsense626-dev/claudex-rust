@@ -3,7 +3,7 @@
 {"kind":"parse","name":"open-single-colon-no-action","uri":"claude-cli:","ok":false,"error":"Unknown deep link action: \"\""}
 {"kind":"parse","name":"open-double-colon","uri":"claude-cli:claude-cli:open","ok":false,"error":"Invalid deep link URL: \"claude-cli:claude-cli:open\""}
 {"kind":"parse","name":"wrong-scheme-http","uri":"http://open","ok":false,"error":"Invalid deep link: expected claude-cli:// scheme, got \"http://open\""}
-{"kind":"parse","name":"wrong-scheme-claudex","uri":"claudex-cli://open","ok":false,"error":"Invalid deep link: expected claude-cli:// scheme, got \"claudex-cli://open\""}
+{"kind":"parse","name":"wrong-scheme-codeness","uri":"codeness-cli://open","ok":false,"error":"Invalid deep link: expected claude-cli:// scheme, got \"codeness-cli://open\""}
 {"kind":"parse","name":"wrong-scheme-case","uri":"CLAUDE-CLI://open","ok":false,"error":"Invalid deep link: expected claude-cli:// scheme, got \"CLAUDE-CLI://open\""}
 {"kind":"parse","name":"missing-colon","uri":"claude-cli","ok":false,"error":"Invalid deep link: expected claude-cli:// scheme, got \"claude-cli\""}
 {"kind":"parse","name":"empty-uri","uri":"","ok":false,"error":"Invalid deep link: expected claude-cli:// scheme, got \"\""}

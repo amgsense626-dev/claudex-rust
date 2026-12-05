@@ -356,11 +356,11 @@ fn read_oauth_document(config_dir: &Path) -> anyhow::Result<Value> {
         &path,
         MAX_STORED_OAUTH_BYTES,
         "OAuth credentials",
-        "run `claudex auth login` to replace the file",
+        "run `codeness auth login` to replace the file",
     )?;
     serde_json::from_slice(&contents).map_err(|error| {
         anyhow::anyhow!(
-            "invalid OAuth credentials {}; run `claudex auth login` to replace the file: {error}",
+            "invalid OAuth credentials {}; run `codeness auth login` to replace the file: {error}",
             path.display()
         )
     })
@@ -395,10 +395,11 @@ fn oauth_metadata(
             Some(None),
         );
     }
-    let Some((token, scopes)) = crate::auth::settings_sync_oauth_tokens(&paths.claudex_home) else {
+    let Some((token, scopes)) = crate::auth::settings_sync_oauth_tokens(&paths.codeness_home)
+    else {
         return (None, Vec::new(), None);
     };
-    let subscription_type = stored_subscription_type(&paths.claudex_home);
+    let subscription_type = stored_subscription_type(&paths.codeness_home);
     (Some(token), scopes, subscription_type)
 }
 
@@ -1181,7 +1182,7 @@ mod tests {
 
     fn settings_paths(root: &Path) -> crate::config::SettingsPaths {
         crate::config::SettingsPaths::from_parts(
-            root.join("claudex"),
+            root.join("codeness"),
             root.join("legacy"),
             root.join("project"),
             root.join("managed"),

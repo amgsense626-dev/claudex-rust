@@ -161,7 +161,7 @@ fn cli(dir: &Path, url: &str, session: &str) -> Output {
 }
 
 fn cli_with_args(dir: &Path, url: &str, session: &str, extra: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(name) {
@@ -170,13 +170,13 @@ fn cli_with_args(dir: &Path, url: &str, session: &str, extra: &[&str]) -> Output
     }
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.join("doge"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
         .env("LOCALAPPDATA", dir.join("home"))
         .env("APPDATA", dir.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_API_KEY", "fixture")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")

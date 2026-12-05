@@ -1,4 +1,4 @@
-Usage: claudex mcp [options] [command]
+Usage: codeness mcp [options] [command]
 
 Configure and manage MCP servers
 

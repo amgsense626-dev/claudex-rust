@@ -140,8 +140,8 @@ impl ModelRuntime {
             .current()
             .and_then(|entry| entry.model.clone())
             .filter(|model| !model.trim().is_empty());
-        // Only preserve CLAUDEX_MODEL when SettingsResolver chose it over the other sources.
-        let native_env_model = env::var("CLAUDEX_MODEL")
+        // Only preserve CODENESS_MODEL when SettingsResolver chose it over the other sources.
+        let native_env_model = env::var("CODENESS_MODEL")
             .ok()
             .filter(|model| {
                 !kind.is_anthropic_messages()
@@ -162,7 +162,7 @@ impl ModelRuntime {
                                 .unwrap_or_else(|| ProviderKind::from_format(settings.api_format)),
                             &merged,
                             &ModelEnvironment::read(),
-                            &paths.claudex_home,
+                            &paths.codeness_home,
                         ),
                     )
             })
@@ -242,7 +242,7 @@ impl ModelRuntime {
             client.provider(),
             &settings,
             &environment,
-            &self.paths.claudex_home,
+            &self.paths.codeness_home,
         );
         let effort_kind = providers
             .current()
@@ -493,7 +493,7 @@ impl ModelRuntime {
             client.provider(),
             &merged,
             &environment,
-            &self.paths.claudex_home,
+            &self.paths.codeness_home,
         );
         if let Some(id) = selection.provider_id.as_deref() {
             providers
@@ -691,7 +691,7 @@ impl ModelRuntime {
             client.provider(),
             &merged,
             &environment,
-            &self.paths.claudex_home,
+            &self.paths.codeness_home,
         );
         let model = match self.selected_model.as_deref() {
             Some(model) => defaults.resolve_profile_model(model, providers.current())?,
@@ -801,7 +801,7 @@ impl ModelRuntime {
 /// picker catalog.
 ///
 /// Legacy's `getModelOptions()` reads process-global settings and takes no CLI
-/// options; the Rust resolver does, so this helper parses a bare `claudex`
+/// options; the Rust resolver does, so this helper parses a bare `codeness`
 /// argv to recover the same process defaults when no `Options` is in scope
 /// (the SDK `initialize` callback lives on the socket loop). A caller that HAS
 /// the parsed options should use [`sdk_model_infos_with_options`], which keeps
@@ -809,7 +809,7 @@ impl ModelRuntime {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sdk_model_infos(client: &ApiClient) -> Result<Vec<crate::structured_io::SdkModelInfo>> {
     use clap::{CommandFactory, FromArgMatches};
-    let matches = Options::command().try_get_matches_from(["claudex"])?;
+    let matches = Options::command().try_get_matches_from(["codeness"])?;
     let options = Options::from_arg_matches(&matches)?;
     sdk_model_infos_with_options(client, &options)
 }
@@ -947,20 +947,20 @@ fn bind_catalog_to_provider(catalog: &mut ProviderCatalog, kind: ProviderKind, b
 }
 
 /// [`ModelDefaults`] with the account tier attached from this CLI's own
-/// credential store (`$CLAUDEX_CONFIG_DIR/oauth.json`).
+/// credential store (`$CODENESS_CONFIG_DIR/oauth.json`).
 fn account_defaults(
     kind: ProviderKind,
     settings: &Value,
     env: &ModelEnvironment,
-    claudex_home: &Path,
+    codeness_home: &Path,
 ) -> ModelDefaults {
     let defaults = ModelDefaults::new(kind, settings, env);
-    let (subscription_type, rate_limit_tier) = stored_account_tier(claudex_home);
+    let (subscription_type, rate_limit_tier) = stored_account_tier(codeness_home);
     // `isClaudeAISubscriber()` (`auth.ts:1568-1574`) = auth enabled + a token
     // carrying the inference scope. An `oauth.json` with an access token IS such
     // a session here — the same file `config.rs:681` turns into a bearer — so
     // the guard exists for a record with a token and no `subscriptionType`.
-    let claude_ai_session = subscription_type.is_some() || oauth_file_has_token(claudex_home);
+    let claude_ai_session = subscription_type.is_some() || oauth_file_has_token(codeness_home);
     let tier = AccountTier::from_env(kind, env).with_account(
         subscription_type,
         rate_limit_tier,
@@ -977,18 +977,18 @@ fn read_oauth_document(config_dir: &Path) -> Result<Value> {
         &path,
         MAX_STORED_OAUTH_BYTES,
         "OAuth credentials",
-        "run `claudex auth login` to replace the file",
+        "run `codeness auth login` to replace the file",
     )?;
     serde_json::from_slice(&contents).with_context(|| {
         format!(
-            "invalid OAuth credentials {}; run `claudex auth login` to replace the file",
+            "invalid OAuth credentials {}; run `codeness auth login` to replace the file",
             path.display()
         )
     })
 }
 
-fn oauth_file_has_token(claudex_home: &Path) -> bool {
-    read_oauth_document(claudex_home)
+fn oauth_file_has_token(codeness_home: &Path) -> bool {
+    read_oauth_document(codeness_home)
         .ok()
         .and_then(|value| {
             value
@@ -1007,10 +1007,10 @@ fn oauth_file_has_token(claudex_home: &Path) -> bool {
 pub(crate) fn default_model_for(
     kind: ProviderKind,
     settings: &Value,
-    claudex_home: &Path,
+    codeness_home: &Path,
 ) -> String {
     let environment = ModelEnvironment::read();
-    account_defaults(kind, settings, &environment, claudex_home).default_model()
+    account_defaults(kind, settings, &environment, codeness_home).default_model()
 }
 
 /// The concrete first-party deployment for one capability tier. Command
@@ -1019,14 +1019,14 @@ pub(crate) fn default_model_for(
 pub(crate) fn tier_default_model(
     tier: crate::model_tiers::ModelTier,
     settings: &Value,
-    claudex_home: &Path,
+    codeness_home: &Path,
 ) -> String {
     let environment = ModelEnvironment::read();
     account_defaults(
         ProviderKind::Anthropic,
         settings,
         &environment,
-        claudex_home,
+        codeness_home,
     )
     .default_for_tier(tier)
     .clone()
@@ -1062,14 +1062,14 @@ pub(crate) fn user_model_allowed(
     model: &str,
     settings: &Value,
     kind: ProviderKind,
-    claudex_home: &Path,
+    codeness_home: &Path,
 ) -> bool {
     if configured_allowlist(settings).is_none() {
         // No allowlist at all: everything is allowed; no defaults are needed.
         return true;
     }
     let environment = ModelEnvironment::read();
-    let defaults = account_defaults(kind, settings, &environment, claudex_home);
+    let defaults = account_defaults(kind, settings, &environment, codeness_home);
     model_allowed(model, settings, &defaults)
 }
 
@@ -1480,9 +1480,9 @@ impl ModelEnvironment {
     pub(crate) fn read() -> Self {
         let names = [
             "ANTHROPIC_MODEL",
-            "CLAUDEX_MODEL_FAST",
-            "CLAUDEX_MODEL_BALANCE",
-            "CLAUDEX_MODEL_QUALITY",
+            "CODENESS_MODEL_FAST",
+            "CODENESS_MODEL_BALANCE",
+            "CODENESS_MODEL_QUALITY",
             // `getDefaultMainLoopModelSetting`'s ant branch and the ant-model
             // alias resolution both test `process.env.USER_TYPE === 'ant'`
             // (`model.ts:197`, `antModels.ts:35`), so the identity has to be
@@ -1747,36 +1747,37 @@ impl ModelDefaults {
     fn new(kind: ProviderKind, settings: &Value, env: &ModelEnvironment) -> Self {
         // Capability defaults. The deployment IDs live in the model catalog,
         // not in this module: `modelSelection` and the generic
-        // `CLAUDEX_MODEL_{FAST,BALANCE,QUALITY}` variables are the supported
+        // `CODENESS_MODEL_{FAST,BALANCE,QUALITY}` variables are the supported
         // inputs. The retired ANTHROPIC_DEFAULT_*_MODEL names are read only by
         // the explicit migration boundary below.
         let capability = |tier: ModelTier| {
             let tier_name = tier.as_str();
-            env.get(&format!("CLAUDEX_MODEL_{}", tier_name.to_ascii_uppercase()))
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    let entry = &settings["modelSelection"][tier_name];
-                    entry
-                        .as_str()
-                        .or_else(|| entry.get("model").and_then(Value::as_str))
-                        .filter(|value| !value.trim().is_empty())
-                        .map(str::to_owned)
-                })
-                .or_else(|| {
-                    let canonical = crate::model_catalog::builtin_id_for_tier(kind, tier)?;
-                    settings["modelOverrides"]
-                        .get(canonical)
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            Some(
-                                crate::model_catalog::provider_model_id(kind, canonical).to_owned(),
-                            )
-                        })
-                })
-                .unwrap_or_default()
+            env.get(&format!(
+                "CODENESS_MODEL_{}",
+                tier_name.to_ascii_uppercase()
+            ))
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let entry = &settings["modelSelection"][tier_name];
+                entry
+                    .as_str()
+                    .or_else(|| entry.get("model").and_then(Value::as_str))
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                let canonical = crate::model_catalog::builtin_id_for_tier(kind, tier)?;
+                settings["modelOverrides"]
+                    .get(canonical)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        Some(crate::model_catalog::provider_model_id(kind, canonical).to_owned())
+                    })
+            })
+            .unwrap_or_default()
         };
         let balance_canonical =
             crate::model_catalog::builtin_id_for_tier(kind, ModelTier::Balance).unwrap_or_default();
@@ -1797,7 +1798,7 @@ impl ModelDefaults {
     }
 
     /// The single migration boundary for the retired `ANTHROPIC_DEFAULT_*`
-    /// variables. Only reached when `CLAUDEX_LEGACY_MODEL_MIGRATION` is on.
+    /// variables. Only reached when `CODENESS_LEGACY_MODEL_MIGRATION` is on.
     fn with_legacy_model_env(
         mut self,
         kind: ProviderKind,
@@ -1854,7 +1855,7 @@ impl ModelDefaults {
     /// deployment.
     fn default_model_setting(&self) -> String {
         // Capability names, never a vendor family. The paid-plan ladder picks a
-        // tier; `modelSelection` or `CLAUDEX_MODEL_*` decides the deployment.
+        // tier; `modelSelection` or `CODENESS_MODEL_*` decides the deployment.
         if self.tier.ant {
             return format!("{}[1m]", ModelTier::Quality.as_str());
         }
@@ -2397,7 +2398,7 @@ fn effort_caps(
 
 // `effortLevel: "none"` invalidates the entire legacy settings document.
 // Keep this Rust-only level distinct from both auto and the global thinking switch.
-const EFFORT_DISABLED: &str = "claudexEffortDisabled";
+const EFFORT_DISABLED: &str = "codenessEffortDisabled";
 
 fn configured_effort(
     paths: &SettingsPaths,
@@ -2577,7 +2578,7 @@ fn read_original(path: &Path) -> Result<Option<Vec<u8>>> {
 /// contributes no settings but is NOT a thrown error.
 ///
 /// This used to be a plain `serde_json::from_str` on read, so a corrupt
-/// `~/.claudex/settings.json` aborted the whole run with
+/// `~/.codeness/settings.json` aborted the whole run with
 /// `invalid settings JSON <path>: key must be a string` — exit 1, no request, on
 /// a file legacy quietly ignores and reports through its settings-error
 /// surfaces. Measured on the shipped binary (`.tmp-cfg-r80/probe2.exe`, a
@@ -2642,8 +2643,8 @@ mod tests {
         fn install() -> Self {
             let mut previous = Vec::new();
             for (name, value) in [
-                ("CLAUDEX_RUNTIME_FIXTURE_A_KEY", "fake-runtime-a"),
-                ("CLAUDEX_RUNTIME_FIXTURE_B_KEY", "fake-runtime-b"),
+                ("CODENESS_RUNTIME_FIXTURE_A_KEY", "fake-runtime-a"),
+                ("CODENESS_RUNTIME_FIXTURE_B_KEY", "fake-runtime-b"),
             ] {
                 previous.push((name, env::var_os(name)));
                 unsafe {
@@ -2735,9 +2736,9 @@ mod tests {
         fs::write(&path, json!({
             "current_provider_id":"a", "providers":[
                 {"id":"a","name":"First","api_format":"openai","base_url":a,"model":"shared",
-                 "api_key_env":"CLAUDEX_RUNTIME_FIXTURE_A_KEY"},
+                 "api_key_env":"CODENESS_RUNTIME_FIXTURE_A_KEY"},
                 {"id":"b","name":"Second","api_format":"openai","base_url":b,"model":if duplicate {"shared"} else {"second"},
-                 "saved_models":["saved-second"],"api_key_env":"CLAUDEX_RUNTIME_FIXTURE_B_KEY"}
+                 "saved_models":["saved-second"],"api_key_env":"CODENESS_RUNTIME_FIXTURE_B_KEY"}
             ]
         }).to_string()).unwrap();
         path
@@ -2902,7 +2903,7 @@ mod tests {
         let (url_b, server_b) = server();
         let file = provider_file(root.path(), &url_a, &url_b, false);
         let mut options =
-            Options::try_parse_from(["claudex", "--settings", file.to_str().unwrap()]).unwrap();
+            Options::try_parse_from(["codeness", "--settings", file.to_str().unwrap()]).unwrap();
         let initial = settings(root.path(), &url_a, "shared");
         let paths = paths(root.path());
         write_document(
@@ -2961,11 +2962,11 @@ mod tests {
             let profile = json!({
                 "current_provider_id":"local", "providers":[{
                     "id":"local", "api_format":"openai", "base_url":url, "model":"opus",
-                    "saved_models":["sonnet"], "api_key_env":"CLAUDEX_RUNTIME_FIXTURE_A_KEY"
+                    "saved_models":["sonnet"], "api_key_env":"CODENESS_RUNTIME_FIXTURE_A_KEY"
                 }], "modelSelection":{"quality":"Other/Quality", "balance":"Other/Balance"}
             });
             write_document(&file, &profile).unwrap();
-            let mut args = vec!["claudex", "--settings", file.to_str().unwrap()];
+            let mut args = vec!["codeness", "--settings", file.to_str().unwrap()];
             if let Some(model) = flag {
                 args.extend(["--model", model]);
             }
@@ -2993,7 +2994,7 @@ mod tests {
     fn compat_env_model_is_not_replaced_by_an_account_default_on_the_wire() {
         let _lock = FIXTURE_ENV.lock().unwrap();
         let _keys = FakeKeys::install();
-        let _model = crate::env_guard::EnvGuard::set("CLAUDEX_MODEL", "Lab/EnvChosen");
+        let _model = crate::env_guard::EnvGuard::set("CODENESS_MODEL", "Lab/EnvChosen");
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("providers.json");
         let (url, received) = server();
@@ -3001,12 +3002,12 @@ mod tests {
             &file,
             &json!({"current_provider_id":"local", "providers":[{
                 "id":"local", "api_format":"openai", "base_url":url,
-                "api_key_env":"CLAUDEX_RUNTIME_FIXTURE_A_KEY"
+                "api_key_env":"CODENESS_RUNTIME_FIXTURE_A_KEY"
             }]}),
         )
         .unwrap();
         let options =
-            Options::try_parse_from(["claudex", "--settings", file.to_str().unwrap()]).unwrap();
+            Options::try_parse_from(["codeness", "--settings", file.to_str().unwrap()]).unwrap();
         let initial = Settings::load(&options).unwrap();
         assert_eq!(initial.model, "Lab/EnvChosen");
         let mut runtime = ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
@@ -3026,7 +3027,7 @@ mod tests {
 
     #[test]
     fn compat_deployment_policy_does_not_expand_a_literal_id_to_an_allowed_alias_target() {
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         let settings =
             json!({"availableModels":["Lab/Allowed"], "modelSelection":{"quality":"Lab/Allowed"}});
         let defaults = ModelDefaults::new(
@@ -3068,7 +3069,7 @@ mod tests {
             false,
         );
         let options =
-            Options::try_parse_from(["claudex", "--settings", file.to_str().unwrap()]).unwrap();
+            Options::try_parse_from(["codeness", "--settings", file.to_str().unwrap()]).unwrap();
         let runtime_paths = paths(root.path());
         write_document(
             &runtime_paths.user_settings_file(),
@@ -3205,7 +3206,7 @@ mod tests {
         let url_a = format!("http://{}", unused.local_addr().unwrap());
         let file = provider_file(root.path(), &url_a, &url_b, true);
         let mut options =
-            Options::try_parse_from(["claudex", "--settings", file.to_str().unwrap()]).unwrap();
+            Options::try_parse_from(["codeness", "--settings", file.to_str().unwrap()]).unwrap();
         let initial = settings(root.path(), &url_a, "shared");
         let mut runtime = ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
         let mut client = ApiClient::new(initial).unwrap();
@@ -3252,7 +3253,7 @@ mod tests {
         let file = root.path().join("config.json");
         fs::write(&file, json!({"model":"configured-default"}).to_string()).unwrap();
         let mut options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--settings",
             file.to_str().unwrap(),
             "--model",
@@ -3307,7 +3308,7 @@ mod tests {
         )
         .unwrap();
         let mut options =
-            Options::try_parse_from(["claudex", "--settings", file.to_str().unwrap()]).unwrap();
+            Options::try_parse_from(["codeness", "--settings", file.to_str().unwrap()]).unwrap();
         let initial = settings(root.path(), "http://127.0.0.1:1", "claude-3-5-haiku");
         let mut runtime = ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
         let mut client = ApiClient::new(initial).unwrap();
@@ -3344,7 +3345,7 @@ mod tests {
     #[test]
     fn same_scope_model_change_retains_oauth_refresher_without_reading_home_credentials() {
         let root = tempfile::tempdir().unwrap();
-        let options = Options::try_parse_from(["claudex", "--settings", "{}"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--settings", "{}"]).unwrap();
         let mut initial = settings(root.path(), "http://127.0.0.1:1", "initial");
         initial.api_format = config::ApiFormat::Anthropic;
         initial.bearer_auth = true;
@@ -3375,14 +3376,14 @@ mod tests {
     fn failed_provider_selection_restores_user_bytes_and_live_runtime_state() {
         let root = tempfile::tempdir().unwrap();
         let mut options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--settings",
             r#"{"providers":[{"id":"b","model":"provider-default"}]}"#,
         ])
         .unwrap();
         let initial = settings(root.path(), "http://127.0.0.1:1", "initial");
         let paths = paths(root.path());
-        fs::create_dir_all(&paths.claudex_home).unwrap();
+        fs::create_dir_all(&paths.codeness_home).unwrap();
         let original = b"{ \"model\":\"old\", \"effortLevel\":\"low\", \"future\": true }\n";
         fs::write(paths.user_settings_file(), original).unwrap();
         let mut runtime = ModelRuntime::with_paths(&options, &initial, paths.clone()).unwrap();
@@ -3401,7 +3402,7 @@ mod tests {
     fn effort_options(extra: &[&str]) -> Options {
         Options::try_parse_from(
             [
-                "claudex",
+                "codeness",
                 "--settings",
                 "{}",
                 "--setting-sources",
@@ -3805,7 +3806,7 @@ mod tests {
     #[test]
     fn picker_max_support_matches_the_wire() {
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_EXTRA_BODY", "{}"),
@@ -4043,7 +4044,7 @@ mod tests {
 
     #[test]
     fn tier_alias_cycles_fall_back_and_context_suffix_is_carried() {
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         let settings = json!({"modelSelection":{"balance":{"model":"opus","providerId":"b"},"quality":"sonnet"}});
         let defaults = ModelDefaults::new(
             ProviderKind::Anthropic,
@@ -4073,7 +4074,7 @@ mod tests {
     /// would pass the first leg and silently break this one.
     #[test]
     fn empty_default_model_variables_fall_through_like_js_truthiness() {
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         let settings = json!({});
         let empty = ModelEnvironment(
             [
@@ -4155,7 +4156,7 @@ mod tests {
     /// happens before the one-token probe, with legacy's exact strings.
     #[test]
     fn validate_model_locally_pins_the_empty_and_allowlist_messages() {
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         let env = ModelEnvironment::default();
         assert_eq!(
             validate_model_locally("", &json!({}), ProviderKind::Anthropic, &env, false, false),
@@ -4233,7 +4234,7 @@ mod tests {
     /// and cache all short-circuit ahead of the probe.
     #[test]
     fn validate_model_locally_matches_every_pre_probe_acceptance() {
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         let env = ModelEnvironment(BTreeMap::from([(
             "ANTHROPIC_CUSTOM_MODEL_OPTION".to_owned(),
             "prevalidated-model".to_owned(),
@@ -4314,7 +4315,7 @@ mod tests {
     /// `aliases.ts:3-18` and `context.ts:43-80`.
     #[test]
     fn is_model_alias_matches_the_legacy_list_and_disabled_context_rule() {
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         for alias in [
             "sonnet",
             "opus",
@@ -4344,7 +4345,7 @@ mod tests {
 
     #[test]
     fn retired_family_aliases_are_not_aliases_without_migration() {
-        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
         for alias in ["sonnet", "opus", "haiku", "fable", "sonnet[1m]", "opus[1m]"] {
             assert!(
                 !is_model_alias(alias, false),
@@ -4549,7 +4550,7 @@ mod tests {
     /// normalization rules `resolve_inner` previously missed.
     #[test]
     fn alias_resolution_drops_best_context_and_remaps_legacy_first_party_opus() {
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         let env = ModelEnvironment::default();
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
         assert_eq!(defaults.resolve("sonnet[1m]"), "claude-sonnet-4-6[1m]");

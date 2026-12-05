@@ -4,7 +4,7 @@
 // Every `(token, value)` below is a byte legacy's own `getTheme(name)` printed for
 // that theme, in `Object.keys(...).sort()` order; the `ANSI_SGR` numbers are what
 // chalk emits for each name at level 1. Re-verify with
-// `cargo test --bin claudex theme::tests::test_palette_table_matches_legacy_capture`.
+// `cargo test --bin codeness theme::tests::test_palette_table_matches_legacy_capture`.
 
 pub const TOKEN_COUNT: usize = 69;
 

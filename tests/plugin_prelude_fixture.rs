@@ -10,10 +10,10 @@
 //! printed: a failed install must still show the prelude, and it must leave no
 //! `installed_plugins.json` record and no `enabledPlugins` key behind.
 //!
-//! Every case runs the real `claudex` binary against a temporary config home,
+//! Every case runs the real `codeness` binary against a temporary config home,
 //! a temporary working directory and a local `directory` marketplace, with the
 //! same environment pinning as `tests/plugin_cli_fixture.rs`. Nothing reads
-//! `~/.claudex`, `~/.doge`, `%USERPROFILE%` or the network.
+//! `~/.codeness`, `~/.doge`, `%USERPROFILE%` or the network.
 
 use std::{
     fs,
@@ -98,21 +98,21 @@ impl Fixture {
     }
 
     fn run(&self, argv: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
         command
             .current_dir(&self.project)
-            .env("CLAUDEX_CONFIG_DIR", &self.home)
+            .env("CODENESS_CONFIG_DIR", &self.home)
             .env("CLAUDE_CONFIG_DIR", &self.legacy_home)
             .env("HOME", &self.root)
             .env("USERPROFILE", &self.root)
             .env_remove("CLAUDE_CODE_USE_COWORK_PLUGINS")
             .env_remove("CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE")
             .env_remove("CLAUDE_CODE_PLUGIN_CACHE_DIR")
-            .env_remove("CLAUDEX_PLUGIN_GIT_EXE")
+            .env_remove("CODENESS_PLUGIN_GIT_EXE")
             .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
             .env_remove("NODE_ENV")
             .args(argv);
-        command.output().expect("the claudex binary runs")
+        command.output().expect("the codeness binary runs")
     }
 
     fn config(&self) -> Value {

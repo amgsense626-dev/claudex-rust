@@ -11,8 +11,8 @@ REM   scripts\tui_snapshots.bat check [binary] [extra python args...]
 REM   scripts\tui_snapshots.bat generate [binary] [extra python args...]
 REM   scripts\tui_snapshots.bat help
 REM
-REM `binary` defaults to target\release\claudex.exe, then
-REM target\debug\claudex.exe. Release is the intended capture target.
+REM `binary` defaults to target\release\codeness.exe, then
+REM target\debug\codeness.exe. Release is the intended capture target.
 
 setlocal EnableExtensions DisableDelayedExpansion
 pushd "%~dp0.." || exit /b 1
@@ -28,14 +28,14 @@ goto invalid
 :resolve_bin
 set "BIN=%~2"
 if not "%BIN%"=="" goto bin_ready
-if exist "target\release\claudex.exe" set "BIN=target\release\claudex.exe"
-if not defined BIN if exist "target\debug\claudex.exe" set "BIN=target\debug\claudex.exe"
+if exist "target\release\codeness.exe" set "BIN=target\release\codeness.exe"
+if not defined BIN if exist "target\debug\codeness.exe" set "BIN=target\debug\codeness.exe"
 if not defined BIN goto no_bin
 
 :bin_ready
 if not exist "%BIN%" (
     >&2 echo Binary not found: %BIN%
-    >&2 echo Build it first: cargo build --release --bin claudex
+    >&2 echo Build it first: cargo build --release --bin codeness
     set "rc=2"
     goto finish
 )
@@ -75,13 +75,13 @@ for %%V in (
     ANTHROPIC_VERTEX_PROJECT_ID
     ANTHROPIC_FOUNDRY_BASE_URL
     ANTHROPIC_FOUNDRY_RESOURCE
-    CLAUDEX_API_KEY
-    CLAUDEX_API_FORMAT
-    CLAUDEX_BASE_URL
-    CLAUDEX_MODEL
-    CLAUDEX_CONFIG_DIR
-    CLAUDEX_BEDROCK_BEARER_TOKEN
-    CLAUDEX_VERTEX_ACCESS_TOKEN
+    CODENESS_API_KEY
+    CODENESS_API_FORMAT
+    CODENESS_BASE_URL
+    CODENESS_MODEL
+    CODENESS_CONFIG_DIR
+    CODENESS_BEDROCK_BEARER_TOKEN
+    CODENESS_VERTEX_ACCESS_TOKEN
     DOGE_API_KEY
     DOGE_BASE_URL
     MAX_THINKING_TOKENS
@@ -96,8 +96,8 @@ set "rc=%errorlevel%"
 goto finish
 
 :no_bin
->&2 echo No claudex.exe found in target\release or target\debug.
->&2 echo Build one first: cargo build --release --bin claudex
+>&2 echo No codeness.exe found in target\release or target\debug.
+>&2 echo Build one first: cargo build --release --bin codeness
 set "rc=2"
 goto finish
 
@@ -109,7 +109,7 @@ echo   check      Capture and compare against tests\golden\fast100 (default)
 echo   generate   Capture and overwrite the goldens
 echo   help       Show this text
 echo.
-echo Requirements: Windows ConPTY, Python 3.8+, and a built claudex.exe.
+echo Requirements: Windows ConPTY, Python 3.8+, and a built codeness.exe.
 echo Goldens: tests\golden\fast100\tui_^<screen^>_^<cols^>x^<rows^>.txt + tui_snapshots.json
 echo check exits 0 on a match, 1 on mismatch or missing golden, 2 on a bad
 echo binary/argument. It writes fresh captures to target\fast100-tui\actual\.
@@ -118,8 +118,8 @@ echo before committing and never hand-edit a frame.
 echo.
 echo Examples:
 echo   scripts\tui_snapshots.bat check
-echo   scripts\tui_snapshots.bat generate target\release\claudex.exe
-echo   scripts\tui_snapshots.bat check target\debug\claudex.exe --screen model --cols 80
+echo   scripts\tui_snapshots.bat generate target\release\codeness.exe
+echo   scripts\tui_snapshots.bat check target\debug\codeness.exe --screen model --cols 80
 echo.
 echo The Python driver is tests\fast100_tui_snapshots.py (Windows ConPTY only).
 set "rc=0"

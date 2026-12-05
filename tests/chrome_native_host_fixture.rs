@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn chrome_native_host_entrypoint_binds_and_exits_on_eof() {
-    let unique = format!("claudex-test-{}", std::process::id());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let unique = format!("codeness-test-{}", std::process::id());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .arg("--chrome-native-host")
         .env("USER", &unique)
         .env("USERNAME", &unique)
@@ -19,7 +19,7 @@ fn chrome_native_host_entrypoint_binds_and_exits_on_eof() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn claudex --chrome-native-host");
+        .expect("spawn codeness --chrome-native-host");
 
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

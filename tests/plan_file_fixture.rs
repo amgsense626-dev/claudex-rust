@@ -2,14 +2,14 @@
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so an integration target
 //! cannot call `rust/plan_file.rs` directly. This file therefore drives the
-//! real `claudex` binary against a pinned config/home and a real native session
+//! real `codeness` binary against a pinned config/home and a real native session
 //! file — the same three seams legacy uses: argv, `config/plans/<slug>.md`, and
 //! the Rust session's `metadata.plan_slug`.
 //!
 //! No test may open a real editor. The one `/plan open` arm that reaches an
 //! editor sets both record mechanisms:
 //!
-//! * `CLAUDEX_PLAN_OPEN_RECORD` is the seam in `rust/plan_file.rs` (used once
+//! * `CODENESS_PLAN_OPEN_RECORD` is the seam in `rust/plan_file.rs` (used once
 //!   the orchestrator wires that module into `main.rs`);
 //! * `$VISUAL` points at a `.cmd` recorder, which is the existing
 //!   `commands::open_file_in_external_editor` path and records the argv it was
@@ -134,25 +134,25 @@ impl Fixture {
         open_seam: bool,
         visual: Option<&str>,
     ) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
         command
             .current_dir(self.work())
-            .env("CLAUDEX_CONFIG_DIR", self.config())
+            .env("CODENESS_CONFIG_DIR", self.config())
             .env("CLAUDE_CONFIG_DIR", self.legacy_home())
             .env("HOME", self.home())
             .env("USERPROFILE", self.home())
-            .env("CLAUDEX_API_KEY", "plan-file-fixture-key")
+            .env("CODENESS_API_KEY", "plan-file-fixture-key")
             // No test may reach a provider. Every prompt is a slash action that
             // returns before the turn loop; the URLs are still pinned so a
             // regression fails fast instead of talking to a real backend.
-            .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+            .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
             .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
             .env("OPENAI_BASE_URL", "http://127.0.0.1:9")
             .env("GEMINI_BASE_URL", "http://127.0.0.1:9")
-            .env("CLAUDEX_MAX_RETRIES", "0")
+            .env("CODENESS_MAX_RETRIES", "0")
             .env_remove("VISUAL")
             .env_remove("EDITOR")
-            .env_remove("CLAUDEX_PLAN_OPEN_RECORD")
+            .env_remove("CODENESS_PLAN_OPEN_RECORD")
             .args(["--tools", "", "--model", "fixture"])
             .args(args)
             .args(["-p", prompt]);
@@ -164,10 +164,10 @@ impl Fixture {
             // through the existing editor launcher when not. Neither is a real
             // editor.
             command
-                .env("CLAUDEX_PLAN_OPEN_RECORD", self.open_record())
+                .env("CODENESS_PLAN_OPEN_RECORD", self.open_record())
                 .env("VISUAL", self.recorder_script());
         }
-        command.output().expect("the claudex binary runs")
+        command.output().expect("the codeness binary runs")
     }
 }
 

@@ -6,7 +6,7 @@
 //! Run with:
 //!
 //! ```text
-//! cargo test --bin claudex --features hot-path-probes perf::hot_paths -- --nocapture
+//! cargo test --bin codeness --features hot-path-probes perf::hot_paths -- --nocapture
 //! ```
 //!
 //! Each probe builds its fixture before timing, warms once, then prints the
@@ -58,7 +58,7 @@ fn tool_result(id: String, content: &str) -> ContentBlock {
 #[test]
 fn bench_cli_startup_parse() {
     let argv = vec![
-        "claudex".to_owned(),
+        "codeness".to_owned(),
         "-p".to_owned(),
         "synthetic startup probe".to_owned(),
         "--model".to_owned(),

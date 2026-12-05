@@ -172,7 +172,7 @@ impl Gs {
             env.push((name.into(), home.to_string_lossy().into_owned()));
         }
         env.push((
-            "CLAUDEX_CONFIG_DIR".into(),
+            "CODENESS_CONFIG_DIR".into(),
             config.to_string_lossy().into_owned(),
         ));
         env.push((
@@ -180,19 +180,19 @@ impl Gs {
             config.join("legacy").to_string_lossy().into_owned(),
         ));
         for (name, value) in [
-            ("CLAUDEX_API_KEY", "sk-ant-fake-gs-pty"),
-            ("CLAUDEX_MAX_RETRIES", "0"),
-            ("CLAUDEX_BASE_URL", DEAD_URL),
+            ("CODENESS_API_KEY", "sk-ant-fake-gs-pty"),
+            ("CODENESS_MAX_RETRIES", "0"),
+            ("CODENESS_BASE_URL", DEAD_URL),
             ("ANTHROPIC_BASE_URL", DEAD_URL),
-            ("CLAUDEX_KEYBINDING_CUSTOMIZATION", "1"),
+            ("CODENESS_KEYBINDING_CUSTOMIZATION", "1"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ] {
             env.push((name.into(), value.into()));
         }
         let env = pty::build_env_block(&env).expect("isolated Windows environment");
-        let binary = std::env::var_os("CLAUDEX_PTY_TEST_BINARY")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_claudex").into());
+        let binary = std::env::var_os("CODENESS_PTY_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_codeness").into());
         let binary = std::fs::canonicalize(binary).unwrap();
         let command = [
             binary.to_str().unwrap(),

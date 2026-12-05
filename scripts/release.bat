@@ -11,7 +11,7 @@ if not "%~2"=="" goto usage
 pushd "%~dp0.." || exit /b 1
 
 if defined PRINT_TARGET_DIR goto release
-choice /c YN /n /m "Build the Claudex release binary? [Y/N] "
+choice /c YN /n /m "Build the CodeNess release binary? [Y/N] "
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="2" goto cancelled
 if not "%RC%"=="1" goto finish
@@ -23,13 +23,13 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -Command ^
   "$targetDir = ($json | ConvertFrom-Json).target_directory; if ([string]::IsNullOrWhiteSpace($targetDir)) { throw 'Missing target_directory in Cargo metadata.' };" ^
   "if ($env:PRINT_TARGET_DIR) { [Console]::WriteLine($targetDir); exit 0 };" ^
   "Write-Host ('Cargo target directory: ' + $targetDir); $artifact = $null;" ^
-  "& cargo build --locked --release --bin claudex --target-dir $targetDir --message-format=json-render-diagnostics | ForEach-Object {" ^
+  "& cargo build --locked --release --bin codeness --target-dir $targetDir --message-format=json-render-diagnostics | ForEach-Object {" ^
   "    $message = $_ | ConvertFrom-Json;" ^
-  "    if ($message.reason -eq 'compiler-artifact' -and $message.target.name -eq 'claudex' -and $message.target.kind -contains 'bin' -and $message.executable) {" ^
+  "    if ($message.reason -eq 'compiler-artifact' -and $message.target.name -eq 'codeness' -and $message.target.kind -contains 'bin' -and $message.executable) {" ^
   "        $artifact = $message.executable" ^
   "    }" ^
   "}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE };" ^
-  "if (-not $artifact -or -not (Test-Path -LiteralPath $artifact -PathType Leaf)) { throw 'Cargo did not report an existing claudex executable.' };" ^
+  "if (-not $artifact -or -not (Test-Path -LiteralPath $artifact -PathType Leaf)) { throw 'Cargo did not report an existing codeness executable.' };" ^
   "& $artifact --version; if ($LASTEXITCODE -ne 0) { throw 'Release binary --version smoke test failed.' };" ^
   "Write-Host ('Built: ' + $artifact)"
 set "RC=%ERRORLEVEL%"

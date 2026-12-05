@@ -1,6 +1,6 @@
 """PreToolUse hook fixture: deny one tool and record the payload it received.
 
-Used by `tests/hook_deny_e2e.rs`, which drives the real `claudex` binary with a
+Used by `tests/hook_deny_e2e.rs`, which drives the real `codeness` binary with a
 temp project whose `settings.json` declares both a `permissions.ask` rule and
 this hook. The hook's job is only to answer `deny` with a fixed, recognisable
 `permissionDecisionReason`; the test asserts that reason - not the settings ask

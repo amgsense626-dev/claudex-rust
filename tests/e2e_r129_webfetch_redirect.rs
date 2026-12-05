@@ -5,8 +5,8 @@
 //! against 127.0.0.1"): a cross-host hop needs a second hostname, and the
 //! preflight/upgrade gates blocked plaintext loopback in any case. Round 124
 //! closed those gates (`skipWebFetchPreflight` is honoured,
-//! `CLAUDEX_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS=0` is a Rust-only test seam), and
-//! this file drives the real binary (`env!("CARGO_BIN_EXE_claudex")`) through
+//! `CODENESS_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS=0` is a Rust-only test seam), and
+//! this file drives the real binary (`env!("CARGO_BIN_EXE_codeness")`) through
 //! the redirect matrix on ephemeral loopback ports.
 //!
 //! Legacy rules pinned here (`src/tools/WebFetchTool/utils.ts`,
@@ -457,7 +457,7 @@ fn write_http(socket: &mut TcpStream, content_type: &str, payload: &[u8]) {
 
 fn scratch(tag: &str) -> PathBuf {
     let path = std::env::temp_dir()
-        .join("claudex-e2e-r129-webfetch")
+        .join("codeness-e2e-r129-webfetch")
         .join(tag);
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).expect("scratch under the temp dir");
@@ -479,21 +479,21 @@ fn cli(
     if let Some(settings) = settings {
         std::fs::write(config.join("settings.json"), settings).unwrap();
     }
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work)
-        .env("CLAUDEX_CONFIG_DIR", config)
+        .env("CODENESS_CONFIG_DIR", config)
         .env("CLAUDE_CONFIG_DIR", legacy_config)
-        .env("CLAUDEX_API_KEY", "r129-e2e-fixture-key")
+        .env("CODENESS_API_KEY", "r129-e2e-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_MAX_RETRIES", "0")
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         // Rust-only plaintext-loopback seam (not a legacy setting).
         .env(
-            "CLAUDEX_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS",
+            "CODENESS_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS",
             upgrade_http_to_https,
         )
         // A preflight regression must fail on loopback, never on the internet.
@@ -520,7 +520,7 @@ fn cli(
             "-p",
             prompt,
         ]);
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 fn assistant(content: Value, stop_reason: &str) -> Value {

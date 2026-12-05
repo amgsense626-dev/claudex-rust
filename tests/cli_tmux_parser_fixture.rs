@@ -3,7 +3,7 @@
 //! `--tmux` is declared BOOLEAN (`rust/cli_args.rs:1299-1300`, legacy
 //! `src/main.tsx:3818`), so only the `--tmux=<value>` spellings are parser
 //! (clap) rejections. `main.rs:341-347` prints a clap error BARE — no
-//! `claudex:` prefix, no SGR — because commander's parser refusals start at
+//! `codeness:` prefix, no SGR — because commander's parser refusals start at
 //! `error:` itself (`commander/lib/command.js:2095`), and
 //! `cli_args::legacy_unknown_option_for_a_valued_tmux` reshapes clap's
 //! TooManyValues into commander's `unknown option '<token>'` sentence.
@@ -51,10 +51,10 @@ struct Observed {
 /// must be removed rather than blanked); `Some("1")` forces the level>0 arm.
 fn run(force_color: Option<&str>, args: &[&str]) -> (Observed, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-config"))
         // Colour-ladder inputs: the CI vendor keys force level 1 before the
         // pipe rule, and an inherited `FORCE_COLOR` would defeat the plain case.
@@ -73,11 +73,11 @@ fn run(force_color: Option<&str>, args: &[&str]) -> (Observed, tempfile::TempDir
         .env_remove("AGENT_NAME")
         // A regression that skipped the refusal must fail on a transport error,
         // not on a real provider.
-        .env_remove("CLAUDEX_API_KEY")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("NODE_ENV")
         .stdin(std::process::Stdio::null())
@@ -87,7 +87,7 @@ fn run(force_color: Option<&str>, args: &[&str]) -> (Observed, tempfile::TempDir
     }
     let output = command
         .output()
-        .expect("the claudex binary under test runs");
+        .expect("the codeness binary under test runs");
     (
         Observed {
             code: output.status.code(),
@@ -126,7 +126,7 @@ fn assert_rejection(argv: &[&str], head: &str, painted: bool, plain: &str, force
         observed.stderr
     );
     assert!(
-        !observed.stderr.starts_with("claudex:"),
+        !observed.stderr.starts_with("codeness:"),
         "{argv:?} is a refusal, not a run error: {:?}",
         observed.stderr
     );

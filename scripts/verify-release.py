@@ -10,10 +10,10 @@ import tomllib
 from pathlib import Path
 
 
-PACKAGE_LAUNCHER = "./bin/claudex.cjs"
-PACKAGE_BINARY = "target/release/claudex.exe"
+PACKAGE_LAUNCHER = "./bin/codeness.cjs"
+PACKAGE_BINARY = "target/release/codeness.exe"
 PACKAGE_FILES = {
-    "bin/claudex.cjs",
+    "bin/codeness.cjs",
     PACKAGE_BINARY,
     "README.md",
     "LICENSE",
@@ -57,15 +57,15 @@ def verify_package(root: Path, version: str, package: dict) -> None:
     match = re.match(r">=\s*([0-9]+)", str(node_range))
     if not match or int(match.group(1)) < 24:
         fail("package.json must require Node 24 or newer")
-    if (package.get("bin") or {}).get("claudex") != PACKAGE_LAUNCHER:
-        fail(f"package.json bin.claudex must point at {PACKAGE_LAUNCHER}")
+    if (package.get("bin") or {}).get("codeness") != PACKAGE_LAUNCHER:
+        fail(f"package.json bin.codeness must point at {PACKAGE_LAUNCHER}")
 
     files = package.get("files")
     if not isinstance(files, list):
         fail("package.json files must be an explicit array")
     normalized = [str(entry).replace("\\", "/") for entry in files]
-    if "bin/claudex.cjs" not in normalized or PACKAGE_BINARY not in normalized:
-        fail(f"package.json files must include bin/claudex.cjs and {PACKAGE_BINARY}")
+    if "bin/codeness.cjs" not in normalized or PACKAGE_BINARY not in normalized:
+        fail(f"package.json files must include bin/codeness.cjs and {PACKAGE_BINARY}")
     unexpected = sorted(set(normalized) - PACKAGE_FILES)
     if unexpected:
         fail(f"unexpected package payload entries: {', '.join(unexpected)}")
@@ -79,11 +79,11 @@ def verify_package(root: Path, version: str, package: dict) -> None:
     if broad_target:
         fail(f"broad Cargo target output is excluded from the package: {broad_target}")
 
-    launcher = (root / "bin" / "claudex.cjs").read_bytes()
+    launcher = (root / "bin" / "codeness.cjs").read_bytes()
     if b"\r" in launcher:
-        fail("bin/claudex.cjs contains CR bytes; npm pack must ship LF-only source")
+        fail("bin/codeness.cjs contains CR bytes; npm pack must ship LF-only source")
     if not launcher.startswith(b"#!/usr/bin/env node\n"):
-        fail("bin/claudex.cjs must start with a bare-LF node shebang")
+        fail("bin/codeness.cjs must start with a bare-LF node shebang")
 
     attributes = {
         line.strip()
@@ -115,7 +115,7 @@ def main() -> None:
     if args.tag:
         verify_tag(args.tag, version)
 
-    asset = f"claudex-{version}-windows-x64.exe"
+    asset = f"codeness-{version}-windows-x64.exe"
     if args.expected_asset and args.expected_asset != asset:
         fail(f"expected asset {args.expected_asset!r} does not match {asset!r}")
 

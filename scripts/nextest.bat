@@ -7,7 +7,7 @@ REM It never retries: a flaky test fails the lane.
 REM
 REM Usage:
 REM   scripts\nextest.bat            Run the whole suite
-REM   scripts\nextest.bat unit       Run the claudex binary's unit tests only
+REM   scripts\nextest.bat unit       Run the codeness binary's unit tests only
 REM   scripts\nextest.bat clean      Remove capture scratch and exit
 REM   scripts\nextest.bat help       Show this text
 
@@ -36,12 +36,12 @@ if errorlevel 1 (
 call :clear_host_env
 call :clean_scratch
 
-REM The unit tests, including the shell-background group, live in the claudex
+REM The unit tests, including the shell-background group, live in the codeness
 REM binary target; integration harnesses run in the cargo lanes.
 if /i "%mode%"=="all" (
     cargo nextest run --locked --all-features
 ) else (
-    cargo nextest run --locked --all-features -E "binary(claudex)"
+    cargo nextest run --locked --all-features -E "binary(codeness)"
 )
 set "rc=%errorlevel%"
 goto finish
@@ -75,13 +75,13 @@ for %%V in (
     ANTHROPIC_VERTEX_PROJECT_ID
     ANTHROPIC_FOUNDRY_BASE_URL
     ANTHROPIC_FOUNDRY_RESOURCE
-    CLAUDEX_API_KEY
-    CLAUDEX_API_FORMAT
-    CLAUDEX_BASE_URL
-    CLAUDEX_MODEL
-    CLAUDEX_CONFIG_DIR
-    CLAUDEX_BEDROCK_BEARER_TOKEN
-    CLAUDEX_VERTEX_ACCESS_TOKEN
+    CODENESS_API_KEY
+    CODENESS_API_FORMAT
+    CODENESS_BASE_URL
+    CODENESS_MODEL
+    CODENESS_CONFIG_DIR
+    CODENESS_BEDROCK_BEARER_TOKEN
+    CODENESS_VERTEX_ACCESS_TOKEN
     DOGE_API_KEY
     DOGE_BASE_URL
     MAX_THINKING_TOKENS
@@ -104,7 +104,7 @@ echo Run the cargo-nextest suite with a clean environment.
 echo.
 echo Usage: nextest.bat [mode]
 echo   all    Run every test target (default)
-echo   unit   Run only the claudex binary's unit tests
+echo   unit   Run only the codeness binary's unit tests
 echo   clean  Remove ConPTY capture scratch and exit
 echo   help   Show this text
 echo.

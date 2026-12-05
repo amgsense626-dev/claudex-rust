@@ -29,9 +29,9 @@
 //! ## The seam
 //!
 //! There is no lib target, so this drives the shipped binary
-//! (`CARGO_BIN_EXE_claudex`) over the same loopback shape
+//! (`CARGO_BIN_EXE_codeness`) over the same loopback shape
 //! `tests/legacy_import_warning_fixture.rs` uses: a native session written to
-//! `$CLAUDEX_CONFIG_DIR/data/sessions/<id>.json` whose last flat message is
+//! `$CODENESS_CONFIG_DIR/data/sessions/<id>.json` whose last flat message is
 //! `INTERRUPT_MESSAGE` (`rust/bridge_init.rs:72`), plus a one-URL HTTP mock
 //! that reports every request body. Nothing leaves loopback; the config home,
 //! `CLAUDE_CONFIG_DIR` and `HOME` all point inside the scratch tree, and every
@@ -77,7 +77,7 @@ const FOLLOWUP: &str = "PINWIRING_RESUME_FOLLOWUP_PROMPT";
 /// `rust/bridge_init.rs:72` (`INTERRUPT_MESSAGE`): the marker whose presence in
 /// the last flat message makes the load classify as `InterruptedPrompt`.
 const INTERRUPT_MARKER: &str = "[Request interrupted by user]";
-/// The native session's file stem (`$CLAUDEX_CONFIG_DIR/data/sessions/<id>.json`).
+/// The native session's file stem (`$CODENESS_CONFIG_DIR/data/sessions/<id>.json`).
 const SESSION_ID: &str = "pinwiring-resume";
 /// `rust/cli_args.rs:2004` (`RESUME_INTERRUPTED_TURN_ENV`).
 const GATE_ENV: &str = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN";
@@ -329,12 +329,12 @@ struct Run {
 /// credential it gets is the local fake, and the only endpoint it can use is
 /// the loopback mock below.
 fn run(cwd: &Path, homes: &Homes, url: &str, gate: bool) -> Run {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     for name in [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
-        "CLAUDEX_BASE_URL",
+        "CODENESS_BASE_URL",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "OPENAI_API_KEY",
         "DOGE_API_KEY",
@@ -346,11 +346,11 @@ fn run(cwd: &Path, homes: &Homes, url: &str, gate: bool) -> Run {
     command.env_remove(GATE_ENV);
     command
         .current_dir(cwd)
-        .env("CLAUDEX_CONFIG_DIR", &homes.rust)
+        .env("CODENESS_CONFIG_DIR", &homes.rust)
         .env("CLAUDE_CONFIG_DIR", &homes.legacy)
         .env("HOME", &homes.home)
         .env("USERPROFILE", &homes.home)
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         // One canned reply per request: without this the streaming→
         // non-streaming fallback could re-issue a stream into a mock that
         // answers every connection identically, turning one turn into two.
@@ -372,7 +372,7 @@ fn run(cwd: &Path, homes: &Homes, url: &str, gate: bool) -> Run {
     }
     let output = command
         .output()
-        .expect("the claudex binary under test runs");
+        .expect("the codeness binary under test runs");
     Run {
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

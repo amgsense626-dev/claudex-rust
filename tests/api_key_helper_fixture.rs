@@ -7,13 +7,13 @@
 //!
 //! ## Containment
 //!
-//! - Both base-URL names are pinned to a loopback mock (`CLAUDEX_BASE_URL` and
+//! - Both base-URL names are pinned to a loopback mock (`CODENESS_BASE_URL` and
 //!   `ANTHROPIC_BASE_URL`), because `applyPersistedCustomApiEndpointEnv`
 //!   (`src/utils/managedEnv.ts:204-214`, ported at `rust/config.rs:1738`) DELETES
 //!   `ANTHROPIC_BASE_URL` before provider resolution, so the legacy name alone is
 //!   not a guard — the same hazard `tests/api_protocol_verification.rs:286-296`
 //!   records, mirrored deliberately.
-//! - `CLAUDEX_CONFIG_DIR` points at a fresh temp home, so the run reads no
+//! - `CODENESS_CONFIG_DIR` points at a fresh temp home, so the run reads no
 //!   operator settings and — because the persisted trust store is `config.json`
 //!   inside that same home — finds no trust entry either. `CLAUDE_CONFIG_DIR`
 //!   points at a path that does not exist, so the legacy `~/.doge` leg of the
@@ -219,7 +219,7 @@ impl Fixture {
         self.work.path().join(Self::MARKER_NAME)
     }
 
-    /// The native user settings file (`$CLAUDEX_CONFIG_DIR/settings.json`) —
+    /// The native user settings file (`$CODENESS_CONFIG_DIR/settings.json`) —
     /// legacy's `userSettings` source, which the gate never restricts.
     fn write_user_settings(&self, settings: &Value) {
         std::fs::write(self.home.path().join("settings.json"), settings.to_string())
@@ -300,19 +300,19 @@ impl Fixture {
     }
 
     fn run_with_env(&self, base_url: &str, extra_env: &[(&str, &str)], extra_args: &[&str]) -> Run {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
         command
             .current_dir(self.work.path())
-            .env("CLAUDEX_CONFIG_DIR", self.home.path())
+            .env("CODENESS_CONFIG_DIR", self.home.path())
             .env("CLAUDE_CONFIG_DIR", self.home.path().join("no-legacy-home"))
-            .env("CLAUDEX_BASE_URL", base_url)
+            .env("CODENESS_BASE_URL", base_url)
             .env("ANTHROPIC_BASE_URL", base_url)
             .env("DISABLE_PROMPT_CACHING", "0")
-            .env("CLAUDEX_MAX_RETRIES", "0")
+            .env("CODENESS_MAX_RETRIES", "0")
             .env_remove("NODE_ENV")
             .env_remove("CI")
             .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
-            .env_remove("CLAUDEX_API_KEY")
+            .env_remove("CODENESS_API_KEY")
             .env_remove("DOGE_API_KEY")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("ANTHROPIC_AUTH_TOKEN")
@@ -335,7 +335,7 @@ impl Fixture {
             command.env(name, value);
         }
         let started = Instant::now();
-        let output = command.output().expect("the claudex binary runs");
+        let output = command.output().expect("the codeness binary runs");
         Run {
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
@@ -474,7 +474,7 @@ fn a_failing_helper_ends_in_the_startup_bail_with_no_request_and_no_invented_key
     );
     assert!(
         text.contains(
-            "set CLAUDEX_API_KEY, a provider API key, or an Anthropic OAuth bearer token"
+            "set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth bearer token"
         ),
         "the missing-credential bail was not reported; output was {text}"
     );
@@ -486,7 +486,7 @@ fn a_failing_helper_ends_in_the_startup_bail_with_no_request_and_no_invented_key
     // Legacy's failure sentinel is a single space (`auth.ts:533`); it must never
     // be laundered into a credential.
     assert!(
-        !text.contains("Bearer  ") && !text.contains("claudex: \n"),
+        !text.contains("Bearer  ") && !text.contains("codeness: \n"),
         "the single-space failure sentinel leaked into the output"
     );
 }
@@ -561,7 +561,7 @@ fn bare_mode_ignores_a_user_scope_helper() {
         "bare mode executed a user-scope helper, which auth.ts:360-362 forbids"
     );
     assert!(
-        run.both().contains("set CLAUDEX_API_KEY"),
+        run.both().contains("set CODENESS_API_KEY"),
         "bare mode with no credential should report the missing credential; got {}",
         run.both()
     );
@@ -619,7 +619,7 @@ fn an_environment_credential_short_circuits_the_helper() {
     fixture
         .write_user_settings(&json!({"apiKeyHelper": fixture.helper_command("b12-must-not-run")}));
     let (url, stop, rx, handle) = endpoint(Reply::ok_message("pong"));
-    let run = fixture.run_with_env(&url, &[("CLAUDEX_API_KEY", KEY)], &["-p", "ping"]);
+    let run = fixture.run_with_env(&url, &[("CODENESS_API_KEY", KEY)], &["-p", "ping"]);
     drop(stop);
     let requests = take_requests(rx);
     let _ = handle.join();
@@ -687,7 +687,7 @@ fn a_run_with_no_helper_configured_is_unaffected() {
     let fixture = Fixture::new();
     fixture.write_user_settings(&json!({"apiKeyHelper": ""}));
     let (url, stop, rx, handle) = endpoint(Reply::ok_message("pong"));
-    let run = fixture.run_with_env(&url, &[("CLAUDEX_API_KEY", KEY)], &["-p", "ping"]);
+    let run = fixture.run_with_env(&url, &[("CODENESS_API_KEY", KEY)], &["-p", "ping"]);
     drop(stop);
     let requests = take_requests(rx);
     let _ = handle.join();
@@ -708,7 +708,7 @@ fn a_run_with_no_helper_configured_is_unaffected() {
 // (g) the fork's own contract: a helper declared ONLY in the legacy home never runs
 // --------------------------------------------------------------------------------
 
-/// CLAUDE.md states the Rust CLI "uses `~/.claudex` and never reads old
+/// CLAUDE.md states the Rust CLI "uses `~/.codeness` and never reads old
 /// credentials automatically". Legacy's settings chain DOES include the legacy
 /// home's user file, so plain parity would execute a helper declared there — and
 /// the B12 merge (4388/0/2 gate) did exactly that, which its report escalated as
@@ -744,7 +744,7 @@ fn a_helper_declared_only_in_the_legacy_home_does_not_execute() {
         run.stderr.trim()
     );
     assert!(
-        run.stderr.contains("set CLAUDEX_API_KEY"),
+        run.stderr.contains("set CODENESS_API_KEY"),
         "expected the documented startup bail, got: {}",
         run.stderr.trim()
     );

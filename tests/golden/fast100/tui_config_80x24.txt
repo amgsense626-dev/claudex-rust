@@ -1,7 +1,7 @@
 # fast100 TUI snapshot
 screen: config
 size: 80x24
-binary: E:\agent\tmp\standalone\claudex.exe
+binary: E:\agent\tmp\standalone\codeness.exe
 exit: 124 (124 = deadline kill, expected for an interactive screen)
 raw_bytes: 8973
 raw: E:\agent\doge-code-main\target\fast100-tui\config_80x24.bin

@@ -79,11 +79,11 @@ fn read_oauth_document(config_dir: &std::path::Path) -> anyhow::Result<serde_jso
         &path,
         MAX_STORED_OAUTH_BYTES,
         "OAuth credentials",
-        "run `claudex auth login` to replace the file",
+        "run `codeness auth login` to replace the file",
     )?;
     serde_json::from_slice(&contents).map_err(|error| {
         anyhow::anyhow!(
-            "invalid OAuth credentials {}; run `claudex auth login` to replace the file: {error}",
+            "invalid OAuth credentials {}; run `codeness auth login` to replace the file: {error}",
             path.display()
         )
     })
@@ -2923,7 +2923,7 @@ mod tests {
     fn production_trusted_device_provider_reads_the_gate_and_plaintext_store() {
         let dir = tempfile::tempdir().unwrap();
         let paths = crate::config::SettingsPaths::from_parts(
-            dir.path().join("claudex"),
+            dir.path().join("codeness"),
             dir.path().join("legacy"),
             dir.path().join("cwd"),
             dir.path().join("managed"),
@@ -2960,7 +2960,7 @@ mod tests {
         // Gate off in the global config suppresses the stored token.
         let off_dir = tempfile::tempdir().unwrap();
         let off_paths = crate::config::SettingsPaths::from_parts(
-            off_dir.path().join("claudex"),
+            off_dir.path().join("codeness"),
             off_dir.path().join("legacy"),
             off_dir.path().join("cwd"),
             off_dir.path().join("managed"),
@@ -3012,7 +3012,7 @@ mod tests {
     fn production_trusted_device_provider_decrypts_encrypted_store() {
         let dir = tempfile::tempdir().unwrap();
         let paths = crate::config::SettingsPaths::from_parts(
-            dir.path().join("claudex"),
+            dir.path().join("codeness"),
             dir.path().join("legacy"),
             dir.path().join("cwd"),
             dir.path().join("managed"),
@@ -3039,7 +3039,7 @@ mod tests {
         std::fs::write(&credential_path, "{corrupt").unwrap();
         let provider = trusted_device_token_provider_from_paths(
             Some(crate::config::SettingsPaths::from_parts(
-                dir.path().join("claudex"),
+                dir.path().join("codeness"),
                 dir.path().join("legacy"),
                 dir.path().join("cwd"),
                 dir.path().join("managed"),

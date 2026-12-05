@@ -30,11 +30,11 @@
 //!
 //! ## The seam
 //!
-//! No lib target, so this drives the shipped binary (`CARGO_BIN_EXE_claudex`)
+//! No lib target, so this drives the shipped binary (`CARGO_BIN_EXE_codeness`)
 //! with an isolated config home, an isolated `HOME`, and a loopback Chat
 //! Completions mock that reports the request bodies. The only skill this
 //! fixture puts on disk is one project skill —
-//! `<cwd>/.claudex/skills/<name>/SKILL.md`, a root `rust/skills.rs:2116-2126`
+//! `<cwd>/.codeness/skills/<name>/SKILL.md`, a root `rust/skills.rs:2116-2126`
 //! walks for `SkillSource::ProjectSettings` — so that entry can only come from
 //! `skill_tool_commands`' own discovery walk. (The build's compiled-in skills
 //! are always present, which is why the control below asserts the entry rather
@@ -48,7 +48,7 @@
 //!   `The following skills are available for use with the Skill tool:`) and the
 //!   discovery-driven entry line
 //!   (`rust/skills.rs:3544`: `- <name>: <description>`), which can only come
-//!   from `skills::skill_tool_commands` walking `<cwd>/.claudex/skills`.
+//!   from `skills::skill_tool_commands` walking `<cwd>/.codeness/skills`.
 //! * `without_a_fixture_skill_the_listing_does_not_name_it` — the control: the
 //!   run with no fixture skill on disk must carry no `- pinwiring-listing`
 //!   entry. The header itself survives that run, because this build always has
@@ -273,7 +273,7 @@ fn homes(root: &Path) -> Homes {
 /// `tests/tool_search_fixture.rs:259-262` uses; `loadedFrom` is `skills` here,
 /// so the listing filter (`rust/skills.rs:3104-3126`) keeps it unconditionally.
 fn write_project_skill(cwd: &Path) {
-    let folder = cwd.join(".claudex/skills").join(SKILL_NAME);
+    let folder = cwd.join(".codeness/skills").join(SKILL_NAME);
     std::fs::create_dir_all(&folder).expect("skill directory");
     std::fs::write(
         folder.join("SKILL.md"),
@@ -291,7 +291,7 @@ struct Run {
 }
 
 fn run(cwd: &Path, homes: &Homes, url: &str) -> Run {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in [
         "PATH",
@@ -316,17 +316,17 @@ fn run(cwd: &Path, homes: &Homes, url: &str) -> Run {
         .env("TMP", &temp)
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("CLAUDE_CODE_DISABLE_POLICY_SKILLS", "1")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("ALL_PROXY", "http://127.0.0.1:1")
         .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("CLAUDEX_CONFIG_DIR", &homes.rust)
+        .env("CODENESS_CONFIG_DIR", &homes.rust)
         .env("CLAUDE_CONFIG_DIR", &homes.legacy)
         .env("HOME", &homes.home)
         .env("USERPROFILE", &homes.home)
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1")
         .args([
             "--api-format",
@@ -341,7 +341,7 @@ fn run(cwd: &Path, homes: &Homes, url: &str) -> Run {
         ]);
     let output = command
         .output()
-        .expect("the claudex binary under test runs");
+        .expect("the codeness binary under test runs");
     Run {
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -406,7 +406,7 @@ fn a_home_junction_does_not_expose_higher_ancestor_skills_or_commands() {
     std::fs::create_dir(root.path().join(".git")).unwrap();
     write_project_skill(&project);
     for (folder, marker) in [
-        (root.path().join(".claudex/skills"), "outside-home-skill"),
+        (root.path().join(".codeness/skills"), "outside-home-skill"),
         (homes.rust.join("skills"), "explicit-user-skill"),
     ] {
         let skill = folder.join(marker);
@@ -421,7 +421,7 @@ fn a_home_junction_does_not_expose_higher_ancestor_skills_or_commands() {
         (root.path(), "outside-home-command"),
         (&project, "inside-project-command"),
     ] {
-        let commands = base.join(".claudex/commands");
+        let commands = base.join(".codeness/commands");
         std::fs::create_dir_all(&commands).unwrap();
         std::fs::write(
             commands.join(format!("{name}.md")),

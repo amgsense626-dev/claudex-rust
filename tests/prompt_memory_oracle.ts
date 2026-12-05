@@ -43,12 +43,12 @@ const builders = evaluate(builderSource, {
   buildSearchingPastContextSection: () => [],
 }, '{buildMemoryLines, truncateEntrypointContent, DIR_EXISTS_GUIDANCE}')
 const fullLines: string[] = builders.buildMemoryLines(
-  '__CLAUDEX_MEMORY_DISPLAY_NAME__', '__CLAUDEX_MEMORY_DIRECTORY__',
-  ['__CLAUDEX_MEMORY_EXTRA_GUIDELINES__'],
+  '__CODENESS_MEMORY_DISPLAY_NAME__', '__CODENESS_MEMORY_DIRECTORY__',
+  ['__CODENESS_MEMORY_EXTRA_GUIDELINES__'],
 )
 const skipLines: string[] = builders.buildMemoryLines(
-  '__CLAUDEX_MEMORY_DISPLAY_NAME__', '__CLAUDEX_MEMORY_DIRECTORY__',
-  ['__CLAUDEX_MEMORY_EXTRA_GUIDELINES__'], true,
+  '__CODENESS_MEMORY_DISPLAY_NAME__', '__CODENESS_MEMORY_DIRECTORY__',
+  ['__CODENESS_MEMORY_EXTRA_GUIDELINES__'], true,
 )
 const section = (lines: string[]) => lines.slice(
   lines.indexOf('## How to save memories'), lines.indexOf('## When to access memories'),

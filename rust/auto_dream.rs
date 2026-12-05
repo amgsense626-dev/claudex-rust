@@ -465,7 +465,7 @@ pub fn rollback_consolidation_lock(memory_dir: &Path, prior_mtime: i64) {
     if let Err(error) = result {
         // Legacy only logs (`:104-107`): "next trigger delayed to minHours".
         eprintln!(
-            "claudex: [autoDream] rollback failed: {error} — next trigger delayed to minHours"
+            "codeness: [autoDream] rollback failed: {error} — next trigger delayed to minHours"
         );
     }
 }
@@ -1779,11 +1779,11 @@ mod tests {
             ),
             (
                 "win",
-                "C:\\Users\\x\\.claudex\\memory",
-                "C:\\Users\\x\\.claudex\\projects\\p",
-                2920,
-                2952,
-                "eadbb66f1993ad6",
+                "C:\\Users\\x\\.codeness\\memory",
+                "C:\\Users\\x\\.codeness\\projects\\p",
+                2923,
+                2955,
+                "1000e60e0a12bd60",
             ),
             ("empty", "", "", 2783, 2815, "5c0d3a7a00252009"),
             ("ws", "m", "t", 2788, 2820, "a8ebc34c3ab6326a"),

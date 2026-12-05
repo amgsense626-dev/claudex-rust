@@ -1,9 +1,9 @@
 # Performance Monitoring System
 
-Real-time performance monitoring for claudex with metrics collection, visualization, alerting, and diagnostics.
+Real-time performance monitoring for codeness with metrics collection, visualization, alerting, and diagnostics.
 
-These examples describe code inside the `claudex` binary. The package has no
-library target, so use `crate::perf::{...}`; external `use claudex::perf::{...}`
+These examples describe code inside the `codeness` binary. The package has no
+library target, so use `crate::perf::{...}`; external `use codeness::perf::{...}`
 code does not compile against this checkout.
 
 ## Architecture
@@ -160,7 +160,7 @@ attachment recent-tool scan, and bounded file-state cache have synthetic
 network-free probes in `hot_paths.rs`:
 
 ```bash
-cargo test --bin claudex perf::hot_paths -- --nocapture
+cargo test --bin codeness perf::hot_paths -- --nocapture
 ```
 
 The probes build their fixtures before timing, warm once, print median/min/max
@@ -171,7 +171,7 @@ network, credentials, paid calls, or provider fixtures.
 
 ```
 ╔═══════════════════════════════════════════════════════════════════════════════╗
-║               CLAUDEX PERFORMANCE MONITORING DASHBOARD                        ║
+║               CODENESS PERFORMANCE MONITORING DASHBOARD                        ║
 ╠═══════════════════════════════════════════════════════════════════════════════╣
 ║  CURRENT METRICS                                                              ║
 ║  ────────────────────────────────────────────────────────────────────────────  ║

@@ -607,7 +607,7 @@ pub fn mcp_servers_with_tools(advertised_tool_names: &[String]) -> Vec<String> {
 }
 
 /// Load the roster `Agent` resolves `subagent_type` against, from the same
-/// default setting sources `claudex agents` lists, plus installed plugin agents.
+/// default setting sources `codeness agents` lists, plus installed plugin agents.
 /// Plugin directories are resolved from the enabled-plugin state here rather
 /// than taken from a session, so listing and resolution cannot disagree.
 pub fn default_roster() -> Vec<AgentDefinition> {
@@ -2909,7 +2909,7 @@ mod resume_dispatch_tests {
 
     fn fixture_root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "claudex-send-resume-{tag}-{}-{}",
+            "codeness-send-resume-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

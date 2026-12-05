@@ -338,7 +338,7 @@ mod tests {
     impl Tree {
         fn new(tag: &str, files: &[&str]) -> Self {
             let root = std::env::temp_dir().join(format!(
-                "claudex-file-suggestions-{tag}-{}-{:?}",
+                "codeness-file-suggestions-{tag}-{}-{:?}",
                 std::process::id(),
                 std::thread::current().id()
             ));
@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_missing_root_is_empty_rather_than_a_panic() {
-        let missing = std::env::temp_dir().join("claudex-file-suggestions-does-not-exist");
+        let missing = std::env::temp_dir().join("codeness-file-suggestions-does-not-exist");
         let _ = std::fs::remove_dir_all(&missing);
         assert!(candidates(&missing, "x", MAX_SUGGESTIONS).is_empty());
     }

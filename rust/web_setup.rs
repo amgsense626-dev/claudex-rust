@@ -55,7 +55,7 @@
 //! false) && isPolicyAllowed('allow_remote_sessions')` (`index.ts:13-16`) and
 //! `isHidden` is `!isPolicyAllowed('allow_remote_sessions')` (`index.ts:17-19`).
 //! The Rust CLI has no GrowthBook reader and no `policyLimits` subsystem, so
-//! both legs fold into the documented local stand-in `CLAUDEX_WEB_SETUP_ALLOWED`
+//! both legs fold into the documented local stand-in `CODENESS_WEB_SETUP_ALLOWED`
 //! (`commands.rs` [`SlashGates`]), default closed — the operator-facing
 //! contract the `/advisor` and `/voice` stand-ins already established.
 

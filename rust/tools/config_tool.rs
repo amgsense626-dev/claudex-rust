@@ -10,10 +10,10 @@
 //! * `source: 'settings'` → the merged settings stack, written back to
 //!   `<user settings root>/settings.json` by `updateSettingsForSource('userSettings', …)`
 //!
-//! Claudex's global file is `config.json` and it is a *provider* profile, not a
+//! CodeNess's global file is `config.json` and it is a *provider* profile, not a
 //! flat bag of UI keys, so it is not a safe target for `theme` or `verbose`.
 //! Both sources therefore live in a dedicated, human-editable
-//! `<claudex home>/config-tool.json` (override with `CLAUDEX_CONFIG_TOOL_FILE`).
+//! `<codeness home>/config-tool.json` (override with `CODENESS_CONFIG_TOOL_FILE`).
 //! A global key is written at the top level; a settings key is written under
 //! `settings`, mirroring the nesting legacy uses (`permissions.defaultMode` →
 //! `{"permissions":{"defaultMode":…}}`), so the file stays mergeable into real
@@ -237,21 +237,21 @@ pub struct ConfigStore {
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl ConfigStore {
-    /// `~/.claudex/config-tool.json` unless `CLAUDEX_CONFIG_TOOL_FILE` says
+    /// `~/.codeness/config-tool.json` unless `CODENESS_CONFIG_TOOL_FILE` says
     /// otherwise. A missing home directory is an error at the call site, matching
     /// the rest of the config resolution.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn resolve() -> Result<Self> {
-        if let Some(explicit) = std::env::var_os("CLAUDEX_CONFIG_TOOL_FILE") {
+        if let Some(explicit) = std::env::var_os("CODENESS_CONFIG_TOOL_FILE") {
             let path = PathBuf::from(explicit);
             if path.as_os_str().is_empty() {
-                bail!("CLAUDEX_CONFIG_TOOL_FILE must be a path");
+                bail!("CODENESS_CONFIG_TOOL_FILE must be a path");
             }
             return Ok(Self { path });
         }
         let home = crate::config::home_dir().context("cannot locate the home directory")?;
         Ok(Self {
-            path: home.join(".claudex").join("config-tool.json"),
+            path: home.join(".codeness").join("config-tool.json"),
         })
     }
 

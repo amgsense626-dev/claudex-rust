@@ -1,6 +1,6 @@
 Rust-native CLI with optional tools and incremental stream output
 
-Usage: claudex.exe [OPTIONS] [PROMPT]... [COMMAND]
+Usage: codeness.exe [OPTIONS] [PROMPT]... [COMMAND]
 
 Commands:
   mcp             
@@ -45,7 +45,7 @@ Arguments:
           
           `num_args = 0..=1` matches the same probe's other half: two bare words (`hello there`, and `-p hello there`) are rejected by legacy with `error: too many arguments. Expected 1 argument but got 2.`, so a prompt is at most one argv element -- a multi-word prompt arrives quoted as one argument, which is what every fixture in `tests/` already does.
           
-          This used to read `num_args = 1`, with the same claim attached, and the claim was false: on a `Vec` positional clap applies `num_args` PER OCCURRENCE, so two bare words appended two elements and `claudex hello there` booted the TUI where legacy exits 1. Measured against the real legacy binary and reproduced on this one on 2026-10-23 (`.audit-reports/cli-surface-audit-r50.md`, gap 2). Pinned by `a_second_bare_word_is_rejected_rather_than_becoming_the_prompt`.
+          This used to read `num_args = 1`, with the same claim attached, and the claim was false: on a `Vec` positional clap applies `num_args` PER OCCURRENCE, so two bare words appended two elements and `codeness hello there` booted the TUI where legacy exits 1. Measured against the real legacy binary and reproduced on this one on 2026-10-23 (`.audit-reports/cli-surface-audit-r50.md`, gap 2). Pinned by `a_second_bare_word_is_rejected_rather_than_becoming_the_prompt`.
 
 Options:
   -p, --print
@@ -263,12 +263,12 @@ Options:
           
 
       --import-legacy-providers
-          `--import-legacy-providers` (BLOCKERS B5, Option B): explicitly copy provider profiles from the legacy `~/.doge` home (or `--from <dir>`) into `~/.claudex/config.json` and provider keys into `~/.claudex/.credentials.json` (0600). Legacy files are never touched. `apiKeyHelper` and `primaryApiKey` are never imported (B12 guard-wins). This is a Rust-invented surface: legacy has no such flag — its only provider surface is `/provider [info|use|add|rename|remove]` (`src/commands/provider/provider.ts:128`).
+          `--import-legacy-providers` (BLOCKERS B5, Option B): explicitly copy provider profiles from the legacy `~/.doge` home (or `--from <dir>`) into `~/.codeness/config.json` and provider keys into `~/.codeness/.credentials.json` (0600). Legacy files are never touched. `apiKeyHelper` and `primaryApiKey` are never imported (B12 guard-wins). This is a Rust-invented surface: legacy has no such flag — its only provider surface is `/provider [info|use|add|rename|remove]` (`src/commands/provider/provider.ts:128`).
           
-          Refused when `CLAUDEX_CONFIG_DIR` is pinned (isolated home) unless `--from <legacy-dir>` is also given, matching the isolated-home guard in `config.rs::doge_root`.
+          Refused when `CODENESS_CONFIG_DIR` is pinned (isolated home) unless `--from <legacy-dir>` is also given, matching the isolated-home guard in `config.rs::doge_root`.
 
       --from <DIR>
-          Explicit legacy source directory for `--import-legacy-providers` (the `--from` path). Also the only form allowed when `CLAUDEX_CONFIG_DIR` is pinned
+          Explicit legacy source directory for `--import-legacy-providers` (the `--from` path). Also the only form allowed when `CODENESS_CONFIG_DIR` is pinned
 
       --yes
           Skip the interactive confirmation for `--import-legacy-providers` (for scripts)
@@ -317,7 +317,7 @@ Options:
           
           This REPLACES clap's auto `--version` flag (see `disable_version_flag` on the struct) so the short is legacy's lowercase `-v` and NOT clap's uppercase `-V`: measured against commander 13.1.0 with legacy's exact declaration, `-v -p hi` prints the version and `-V -p hi` dies with `error: unknown option '-V'`, which is the reverse of what this CLI did before (`-v` rejected, `-V` accepted and printing). Declared as `Option<bool>` rather than `bool` on purpose: a `bool` field with `ArgAction::Version` is treated as required by clap and every unrelated argv then fails with `the following required argument was not provided: version_flag` (probed in an isolated crate before touching this one).
           
-          The bare-argv form (`claudex -v`, `claudex --version`, `claudex -V`) never reaches clap at all: `bootstrap::classify` short-circuits it to `bootstrap::version_line()`, mirroring legacy's zero-import fast path at `src/entrypoints/cli.tsx:40` — which is also why legacy's two version labels differ from each other (`(Claudex Legacy)` bare, `(Claude Code)` with any other argv).
+          The bare-argv form (`codeness -v`, `codeness --version`, `codeness -V`) never reaches clap at all: `bootstrap::classify` short-circuits it to `bootstrap::version_line()`, mirroring legacy's zero-import fast path at `src/entrypoints/cli.tsx:40` — which is also why legacy's two version labels differ from each other (`(CodeNess Legacy)` bare, `(Claude Code)` with any other argv).
 
   -h, --help
           Print help (see a summary with '-h')

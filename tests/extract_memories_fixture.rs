@@ -1,6 +1,6 @@
 //! Loopback evidence for the turn-end memory extraction lifecycle.
 //!
-//! The fixture drives the real `claudex` binary against an Anthropic-format
+//! The fixture drives the real `codeness` binary against an Anthropic-format
 //! loopback provider and asserts the **second** provider request — the forked
 //! extraction child — rather than a string built in the test:
 //!
@@ -24,8 +24,8 @@
 //! `feature('EXTRACT_MEMORIES')` measures FALSE in this restored tree
 //! (`.tmp-vim-probe/feature-all-gates.json`, 87/87 literals falsy), so the
 //! shipped default is closed exactly as legacy's build is. The port exposes
-//! `CLAUDEX_EXTRACT_MEMORIES` as the explicit stand-in, the same device
-//! `CLAUDEX_TEAM_MEMORY_DIR` uses for `TEAMMEM`. Unset, the first assertion in
+//! `CODENESS_EXTRACT_MEMORIES` as the explicit stand-in, the same device
+//! `CODENESS_TEAM_MEMORY_DIR` uses for `TEAMMEM`. Unset, the first assertion in
 //! this file would fail because no second request would ever be made.
 //!
 //! ## Gate fixtures
@@ -200,7 +200,7 @@ fn reply<'a>(stream: bool, reply: Reply<'a>) -> (&'static str, String) {
 }
 
 fn run_cli(dir: &Path, url: &str) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(name) {
@@ -209,16 +209,16 @@ fn run_cli(dir: &Path, url: &str) -> Output {
     }
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.join("doge"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
         .env("LOCALAPPDATA", dir.join("home"))
         .env("APPDATA", dir.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_API_KEY", "fixture")
         .env("ENABLE_TOOL_SEARCH", "false")
         .env("API_TIMEOUT_MS", "15000")
-        .env("CLAUDEX_EXTRACT_MEMORIES", "1")
+        .env("CODENESS_EXTRACT_MEMORIES", "1")
         .args([
             "--api-format",
             "anthropic",
@@ -245,7 +245,7 @@ fn run_cli(dir: &Path, url: &str) -> Output {
             child.kill().unwrap();
             let output = child.wait_with_output().unwrap();
             panic!(
-                "claudex timed out;\nstdout={}\nstderr={}",
+                "codeness timed out;\nstdout={}\nstderr={}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );

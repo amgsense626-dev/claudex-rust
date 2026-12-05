@@ -4,7 +4,7 @@ REM Watch mode for development - auto-rebuild on file changes
 setlocal
 
 echo ========================================
-echo Claudex Watch Mode
+echo CodeNess Watch Mode
 echo ========================================
 echo.
 

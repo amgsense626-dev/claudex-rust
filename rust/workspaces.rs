@@ -666,13 +666,13 @@ fn read_json_map_or_recover<T: DeserializeOwned>(
             let backup = path.with_extension(format!("json.corrupt.{stamp}"));
             match fs::rename(path, &backup) {
                 Ok(()) => eprintln!(
-                    "claudex: could not parse workspace {label} file {}: {error}; \
+                    "codeness: could not parse workspace {label} file {}: {error}; \
                      the corrupt file was preserved at {}",
                     path.display(),
                     backup.display()
                 ),
                 Err(rename_error) => eprintln!(
-                    "claudex: could not parse workspace {label} file {}: {error}; \
+                    "codeness: could not parse workspace {label} file {}: {error}; \
                      it could not be moved aside ({rename_error})",
                     path.display()
                 ),

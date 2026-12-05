@@ -3,7 +3,7 @@
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so the only honest seams
 //! from an integration target are argv, stdin, stdout, exit status and the
 //! request body (see the header of `tests/api_protocol_verification.rs`). This
-//! file spawns the real `claudex` binary against a loopback Messages endpoint
+//! file spawns the real `codeness` binary against a loopback Messages endpoint
 //! that answers with a `tool_use` block for `Bash`, and asserts on the SECOND
 //! request body — the one the model reads.
 //!
@@ -22,7 +22,7 @@
 //!   parameter, `buildSystemPromptBlocks`).
 //!
 //! Loopback only, fake credentials only, no network egress: both
-//! `CLAUDEX_BASE_URL` and `ANTHROPIC_BASE_URL` point at the mock, because
+//! `CODENESS_BASE_URL` and `ANTHROPIC_BASE_URL` point at the mock, because
 //! `applyPersistedCustomApiEndpointEnv` (`src/utils/managedEnv.ts:204-214`)
 //! deletes the latter out of the process env before provider resolution.
 
@@ -200,16 +200,16 @@ fn scratch(tag: &str) -> PathBuf {
 
 /// Run the real binary against `base_url`.
 fn cli(work: &Path, config: &Path, base_url: &str, args: &[&str]) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work)
-        .env("CLAUDEX_CONFIG_DIR", config)
-        .env("CLAUDEX_API_KEY", "r123-e2e-fixture-key")
+        .env("CODENESS_CONFIG_DIR", config)
+        .env("CODENESS_API_KEY", "r123-e2e-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_MAX_RETRIES", "0")
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .args([
             "--api-format",
@@ -221,7 +221,7 @@ fn cli(work: &Path, config: &Path, base_url: &str, args: &[&str]) -> std::proces
             "--no-session-persistence",
         ])
         .args(args);
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 fn assistant(content: Value, stop_reason: &str) -> Value {

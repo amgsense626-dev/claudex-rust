@@ -192,7 +192,7 @@ fn full_message(text: &str) -> Value {
 }
 
 fn isolated_command(dir: &std::path::Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(key) {
@@ -211,7 +211,7 @@ fn isolated_command(dir: &std::path::Path) -> Command {
     }
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy"))
         .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
         .env("OPENAI_BASE_URL", "http://127.0.0.1:1")
@@ -223,7 +223,7 @@ fn isolated_command(dir: &std::path::Path) -> Command {
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .env("ENABLE_TOOL_SEARCH", "false")
         .env("API_TIMEOUT_MS", "5000")
-        .env("CLAUDEX_MAX_RETRIES", "0");
+        .env("CODENESS_MAX_RETRIES", "0");
     command
 }
 
@@ -235,9 +235,9 @@ fn run(
 ) -> std::process::Output {
     isolated_command(dir)
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .envs(extra_env.iter().copied())
         .args(flags)
         .args([
@@ -563,7 +563,7 @@ fn custom_endpoint_prefers_exact_deployments_then_its_fast_tier_then_the_live_pa
     chat_round_trip(
         fast,
         &[
-            ("CLAUDEX_TOOL_USE_SUMMARY_MODEL", "opus"),
+            ("CODENESS_TOOL_USE_SUMMARY_MODEL", "opus"),
             ("ANTHROPIC_SMALL_FAST_MODEL", "older-override"),
         ],
         Some("opus"),
@@ -593,7 +593,7 @@ fn foreign_or_disallowed_summary_is_skipped_and_provider_failure_does_not_abort_
     );
     chat_round_trip(
         json!({"availableModels":[MAIN_DEPLOYMENT,"Lab/Allowed"],"modelSelection":{"fast":"Lab/Allowed"}}),
-        &[("CLAUDEX_TOOL_USE_SUMMARY_MODEL", "No/Access")],
+        &[("CODENESS_TOOL_USE_SUMMARY_MODEL", "No/Access")],
         None,
         false,
     );

@@ -285,7 +285,7 @@ fn sample(bytes: &[u8]) -> String {
 }
 
 fn binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_claudex"))
+    PathBuf::from(env!("CARGO_BIN_EXE_codeness"))
 }
 
 /// Scratch under the crate's own `target/`, never `%TEMP%`.
@@ -341,7 +341,7 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
         .filter(|(key, _)| {
             !matches!(
                 key.as_str(),
-                "CLAUDEX_API_KEY"
+                "CODENESS_API_KEY"
                     | "ANTHROPIC_API_KEY"
                     | "ANTHROPIC_AUTH_TOKEN"
                     | "ANTHROPIC_BASE_URL"
@@ -356,7 +356,7 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
         })
         .collect();
     pairs.push((
-        "CLAUDEX_CONFIG_DIR".into(),
+        "CODENESS_CONFIG_DIR".into(),
         config_home.to_string_lossy().into_owned(),
     ));
     pairs.push((
@@ -408,8 +408,8 @@ fn spawn_tui(cwd: &Path, config: &Path) -> PtySession {
         config,
         cwd,
         &[
-            ("CLAUDEX_API_KEY", "sk-ant-fake-lane-pty3"),
-            ("CLAUDEX_MAX_RETRIES", "0"),
+            ("CODENESS_API_KEY", "sk-ant-fake-lane-pty3"),
+            ("CODENESS_MAX_RETRIES", "0"),
         ],
     );
     let binary = binary();

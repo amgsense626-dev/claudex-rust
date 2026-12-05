@@ -1,7 +1,7 @@
 //! Lane r81 ATTACH: do the prompt-attachment producers actually reach the
 //! outbound request?
 //!
-//! Every test here drives the REAL `claudex` binary against a loopback HTTP mock
+//! Every test here drives the REAL `codeness` binary against a loopback HTTP mock
 //! that records request bodies, so "reached" means "the bytes are in the body the
 //! provider would have received" — not "the function exists". The four producers
 //! this lane was briefed on measure very differently, and the difference is the
@@ -191,18 +191,18 @@ fn stop_reply() -> String {
 /// flag is what this CLI actually reads, but every env spelling is pinned too so
 /// a run that falls back to the environment still lands on the mock.
 const BASE_URL_ENVS: [&str; 4] = [
-    "CLAUDEX_BASE_URL",
+    "CODENESS_BASE_URL",
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
     "GEMINI_BASE_URL",
 ];
 
 fn cli(dir: &Path, url: &str, args: &[&str]) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "lane-r81-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "lane-r81-key")
         // The default-on non-streaming fallback would re-issue a failed stream
         // into these one-reply mocks; opt out through legacy's switch. The hard
         // deadline below turns a hung CLI into a diagnostic instead of an

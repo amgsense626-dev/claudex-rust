@@ -30,7 +30,7 @@
 //!    every tool batch (`query.ts:1585-1595`).
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so `tests/` cannot
-//! `use claudex::…`; the source scan is the same pattern
+//! `use codeness::…`; the source scan is the same pattern
 //! `tests/hookasync_arms_wiring_fixture.rs` uses.
 
 use std::path::{Path, PathBuf};

@@ -5,14 +5,14 @@
 //! writer, `SessionLocator::migrate_jsonl`, and the `/color` slash dispatch. The
 //! module-level reachability probe is satisfied by any of those, but round 121's
 //! remainder was phrased as "`session_jsonl::` has `main=0`", so this file
-//! removes the inference: it runs `env!("CARGO_BIN_EXE_claudex")`, the real
+//! removes the inference: it runs `env!("CARGO_BIN_EXE_codeness")`, the real
 //! executable, and asserts the observable result of the chain
 //!
 //!   `main.rs:752 --migrate-session` -> `migrate_session` (`main.rs:12711`)
 //!   -> `SessionLocator::migrate_jsonl` (`session.rs:1993`)
 //!   -> `session_jsonl::convert` (`session_jsonl.rs:3117`)
 //!
-//! with real JSONL fixtures. Every run gets an isolated `CLAUDEX_CONFIG_DIR`
+//! with real JSONL fixtures. Every run gets an isolated `CODENESS_CONFIG_DIR`
 //! and `CLAUDE_CONFIG_DIR`, stdin is null, and credential-like environment is
 //! removed, so neither the operator's config nor a network path is involved.
 
@@ -60,22 +60,22 @@ fn isolated() -> Run {
 /// Run the binary with the isolated home from [`isolated`]. Only environment
 /// and cwd are controlled; argv is passed through unchanged.
 fn run_in(probe: Run, args: &[&Path]) -> Run {
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(probe.dir.path())
-        .env("CLAUDEX_CONFIG_DIR", probe.dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", probe.dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", probe.dir.path().join("legacy-config"))
-        .env_remove("CLAUDEX_API_KEY")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
         .env_remove("CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP")
         .stdin(std::process::Stdio::null())
         .args(args)
         .output()
-        .expect("the claudex binary under test runs");
+        .expect("the codeness binary under test runs");
     Run {
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

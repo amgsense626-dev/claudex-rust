@@ -46,13 +46,13 @@ fn failed_output_cut_does_not_leak_reasoning_or_break_the_next_tui_turn() {
         "api_format": "openai",
         "model": MODEL,
         "base_url": provider.address.clone(),
-        "api_key_env": "CLAUDEX_FIXTURE_KEY"
+        "api_key_env": "CODENESS_FIXTURE_KEY"
     }]);
     std::fs::write(&config_path, serde_json::to_vec(&config_json).unwrap()).unwrap();
 
     let extra_env = [
-        ("CLAUDEX_FIXTURE_KEY", "sk-local-only"),
-        ("CLAUDEX_MAX_RETRIES", "0"),
+        ("CODENESS_FIXTURE_KEY", "sk-local-only"),
+        ("CODENESS_MAX_RETRIES", "0"),
         ("CLAUDE_CODE_MAX_RETRIES", "0"),
         ("CLAUDE_CODE_MAX_RETRIES", "0"),
         ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),

@@ -2,7 +2,7 @@
 //!
 //! `rust/mcp.rs`'s unit tests pin `normalize_resource_contents` and
 //! `transform_result_content` directly. This file pins the same behaviour through
-//! the REAL `claudex` binary: a stdio MCP server over a loopback transport, a
+//! the REAL `codeness` binary: a stdio MCP server over a loopback transport, a
 //! loopback mock of the Anthropic HTTP surface, and assertions on the
 //! `tool_result` block that actually reaches the wire.
 //!
@@ -38,7 +38,7 @@
 //! The binary is driven the way `mcp_content_normalization_fixture.rs` and
 //! `mcp_large_output_fixture.rs` drive it: `NODE_ENV` removed
 //! (`rust/context.rs` suppresses meta context under it), the API base contained
-//! under both names, and `CLAUDEX_MCP_OUTPUT_DIR` pointed inside the fixture so
+//! under both names, and `CODENESS_MCP_OUTPUT_DIR` pointed inside the fixture so
 //! nothing touches a real home.
 
 use std::{
@@ -254,16 +254,16 @@ struct Homes {
 }
 
 fn cli(work: &Path, homes: &Homes, api: &str, mcp: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work)
         .env("CLAUDE_CONFIG_DIR", &homes.legacy)
-        .env("CLAUDEX_CONFIG_DIR", &homes.native)
-        .env("CLAUDEX_API_KEY", "res-fixture-key")
-        .env("CLAUDEX_MCP_OUTPUT_DIR", &homes.blobs)
+        .env("CODENESS_CONFIG_DIR", &homes.native)
+        .env("CODENESS_API_KEY", "res-fixture-key")
+        .env("CODENESS_MCP_OUTPUT_DIR", &homes.blobs)
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env("CLAUDEX_BASE_URL", api)
+        .env("CODENESS_MAX_RETRIES", "0")
+        .env("CODENESS_BASE_URL", api)
         .env("ANTHROPIC_BASE_URL", api)
         .args([
             "--api-format",
@@ -284,13 +284,13 @@ fn cli(work: &Path, homes: &Homes, api: &str, mcp: &Path) -> std::process::Outpu
             TOOL,
         ])
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 /// Run one resource-read turn and return the `tool_result` block the model saw.
 fn run(dir: &Path) -> Value {
     let homes = Homes {
-        native: dir.join("claudex-home"),
+        native: dir.join("codeness-home"),
         legacy: dir.join("legacy-home"),
         blobs: dir.join("blobs"),
     };

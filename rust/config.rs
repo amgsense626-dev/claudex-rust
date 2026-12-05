@@ -66,7 +66,7 @@ fn home_dir_from(
 ///
 /// ```
 /// use std::path::Path;
-/// use claudex::config::normalize_path_nfc;
+/// use codeness::config::normalize_path_nfc;
 ///
 /// let path = Path::new("/Users/café");
 /// let normalized = normalize_path_nfc(path);
@@ -165,16 +165,16 @@ impl std::fmt::Debug for OAuthFile {
 ///
 /// Settings are resolved in this priority (highest to lowest):
 /// 1. CLI arguments (`--model`, `--base-url`, etc.)
-/// 2. `CLAUDEX_*` environment variables
+/// 2. `CODENESS_*` environment variables
 /// 3. Explicit config file (`--settings`)
-/// 4. Default config (`~/.claudex/config.json`)
+/// 4. Default config (`~/.codeness/config.json`)
 /// 5. Legacy Doge config (read-through, no writes)
 ///
 /// # Examples
 ///
 /// ```no_run
-/// use claudex::config::{SettingsResolver, Settings};
-/// use claudex::cli_args::Options;
+/// use codeness::config::{SettingsResolver, Settings};
+/// use codeness::cli_args::Options;
 ///
 /// let options = Options::default();
 /// let resolver = SettingsResolver::new(&options);
@@ -207,11 +207,11 @@ pub struct Settings {
     ///
     /// Never write runtime state (`oauth.json`, `file-history/`, `plans/`) at
     /// this path: for `--settings /tmp/x.json` it is `/tmp` and for an inline
-    /// document it is the process cwd, both outside the claudex home. Use
+    /// document it is the process cwd, both outside the codeness home. Use
     /// [`Settings::state_dir`] for that. See its doc comment for the split.
     pub config_dir: PathBuf,
-    /// The WRITABLE STATE root — always [`claudex_home`] (`$CLAUDEX_CONFIG_DIR`,
-    /// else `~/.claudex`), never derived from `--settings`. Legacy's OAuth
+    /// The WRITABLE STATE root — always [`codeness_home`] (`$CODENESS_CONFIG_DIR`,
+    /// else `~/.codeness`), never derived from `--settings`. Legacy's OAuth
     /// record, file-history backups and plan files all live under
     /// `getClaudeConfigHomeDir()` (`src/utils/auth.ts:1327`,
     /// `src/utils/fileHistory.ts:922`, `src/utils/plans.ts:79`), and no flag
@@ -228,7 +228,7 @@ impl Settings {
     /// The root OAuth refresh, file-history snapshots and plan files write to.
     ///
     /// `config_dir` is the settings DOCUMENT root and may be `/tmp` or the cwd
-    /// for a `--settings` run; `state_dir` is the canonical claudex home. This
+    /// for a `--settings` run; `state_dir` is the canonical codeness home. This
     /// accessor names the WRITE half explicitly so a call site that persists
     /// cannot accidentally pick up the document root.
     pub fn state_dir(&self) -> &Path {
@@ -280,11 +280,11 @@ impl ProviderCatalog {
     pub(crate) fn stored_api_key(&self, id: &str) -> Option<String> {
         let root = match self.backend {
             ProviderCatalogBackend::Doge => doge_custom_provider_root()?,
-            ProviderCatalogBackend::Native => env::var_os("CLAUDEX_CONFIG_DIR")
+            ProviderCatalogBackend::Native => env::var_os("CODENESS_CONFIG_DIR")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .map(|value| normalize_path_nfc(&value))
-                .or_else(|| home_dir().map(|home| normalize_path_nfc(&home.join(".claudex"))))?,
+                .or_else(|| home_dir().map(|home| normalize_path_nfc(&home.join(".codeness"))))?,
         };
         doge_config::read_stored_api_key(&root, id)
     }
@@ -389,13 +389,13 @@ impl<'a> SettingsResolver<'a> {
         let source = SettingsSource::from_options(self.options)?;
         // Two roots, one resolution. `config_dir` is the settings DOCUMENT root
         // (the `--settings` file's parent, or the cwd for an inline document),
-        // and only reads anchor at it. `state_dir` is the writable claudex home
+        // and only reads anchor at it. `state_dir` is the writable codeness home
         // and is what OAuth refresh, file-history and plans persist under; it
         // never follows `--settings`. See `Settings::config_dir` /
         // `Settings::state_dir` for the full rationale.
         let config_dir = source.config_dir()?;
-        let state_dir = claudex_home().context(
-            "cannot locate the claudex home directory for writable state; set CLAUDEX_CONFIG_DIR",
+        let state_dir = codeness_home().context(
+            "cannot locate the codeness home directory for writable state; set CODENESS_CONFIG_DIR",
         )?;
         let file = source.read()?;
         // R3: `settings.model` must come from the merged user chain, as legacy
@@ -495,7 +495,7 @@ impl<'a> SettingsResolver<'a> {
             Ok(()) => {}
             Err(error) if allow_missing_credentials => {
                 eprintln!(
-                    "claudex: ignoring invalid provider profiles in settings ({error:#}); \
+                    "codeness: ignoring invalid provider profiles in settings ({error:#}); \
                      repair them with /provider"
                 );
             }
@@ -525,7 +525,7 @@ impl<'a> SettingsResolver<'a> {
                 Some(entry) => Some(entry),
                 None if selected_id.is_none() && allow_missing_credentials => {
                     eprintln!(
-                        "claudex: ignoring unknown current_provider_id '{id}' in settings; \
+                        "codeness: ignoring unknown current_provider_id '{id}' in settings; \
                          falling back to the default route (repair it with /provider)"
                     );
                     native_id = None;
@@ -572,7 +572,7 @@ impl<'a> SettingsResolver<'a> {
         // The compatibility global is a *fallback* in legacy: `client.ts:117`
         // reads `activeCustomProvider.provider ?? getGlobalCompatProvider()`, so
         // an endpoint that named its own dialect wins, and anything the Rust CLI
-        // names deliberately (flags, profiles, settings, `CLAUDEX_*`, the cloud
+        // names deliberately (flags, profiles, settings, `CODENESS_*`, the cloud
         // `CLAUDE_CODE_USE_*` switches) wins over both. See `compat_route` for
         // what the route then carries.
         let compat = compat_route(
@@ -591,8 +591,8 @@ impl<'a> SettingsResolver<'a> {
                 || file.api_format.is_some()
                 || file.provider.is_some()
                 || env_provider.is_some()
-                || env::var("CLAUDEX_API_FORMAT").is_ok_and(|value| !value.trim().is_empty())
-                || env::var("CLAUDEX_PROVIDER").is_ok_and(|value| !value.trim().is_empty()),
+                || env::var("CODENESS_API_FORMAT").is_ok_and(|value| !value.trim().is_empty())
+                || env::var("CODENESS_PROVIDER").is_ok_and(|value| !value.trim().is_empty()),
             // `openaiCompatMode` of the selected endpoint (`claude.ts:1836`).
             doge.as_ref().and_then(|entry| entry.responses),
         );
@@ -608,7 +608,7 @@ impl<'a> SettingsResolver<'a> {
         } else if let Some(route) = compat {
             route.api_format
         } else {
-            env::var("CLAUDEX_API_FORMAT")
+            env::var("CODENESS_API_FORMAT")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .map(|value| parse_format(&value))
@@ -646,10 +646,10 @@ impl<'a> SettingsResolver<'a> {
                 profile.map(|entry| entry.api_format).or(file.api_format),
             )?)
         } else {
-            match env::var("CLAUDEX_PROVIDER") {
+            match env::var("CODENESS_PROVIDER") {
                 Ok(raw) if !raw.trim().is_empty() => Some(
                     ProviderKind::from_name(&raw)
-                        .with_context(|| format!("invalid CLAUDEX_PROVIDER: {raw}"))?,
+                        .with_context(|| format!("invalid CODENESS_PROVIDER: {raw}"))?,
                 ),
                 _ => doge
                     .as_ref()
@@ -730,7 +730,7 @@ impl<'a> SettingsResolver<'a> {
             .or(file.base_url.filter(|_| !using_doge))
             .or_else(|| {
                 (!explicit_selection)
-                    .then(|| env::var("CLAUDEX_BASE_URL").ok())
+                    .then(|| env::var("CODENESS_BASE_URL").ok())
                     .flatten()
             })
             .or(provider_base_url.filter(|_| !explicit_selection))
@@ -762,7 +762,7 @@ impl<'a> SettingsResolver<'a> {
         // `applyPersistedCustomApiEndpointEnv` (`managedEnv.ts:204-222`) deletes
         // `ANTHROPIC_MODEL`, applies the settings chain, then re-lays the current
         // custom provider's model. The provider model therefore outranks
-        // `settings.model`, while `--model`/`CLAUDEX_MODEL` still outrank both.
+        // `settings.model`, while `--model`/`CODENESS_MODEL` still outrank both.
         let provider_model = profile
             .and_then(|entry| entry.model.clone())
             .or_else(|| {
@@ -775,10 +775,10 @@ impl<'a> SettingsResolver<'a> {
             .model_override(model_override)
             .or_else(|| {
                 // A settings-level model — from either file — makes
-                // `CLAUDEX_MODEL` authoritative over it, as it already did for
+                // `CODENESS_MODEL` authoritative over it, as it already did for
                 // the canonical file alone.
                 (user_model.is_some() || legacy_settings_model.is_some())
-                    .then(|| model_from_env("CLAUDEX_MODEL"))
+                    .then(|| model_from_env("CODENESS_MODEL"))
                     .flatten()
             })
             .or(provider_model)
@@ -786,7 +786,7 @@ impl<'a> SettingsResolver<'a> {
             .or(file.model.filter(|_| !explicit_selection || !using_doge))
             .or_else(|| {
                 (!explicit_selection)
-                    .then(|| model_from_env("CLAUDEX_MODEL"))
+                    .then(|| model_from_env("CODENESS_MODEL"))
                     .flatten()
             })
             .or_else(|| {
@@ -840,8 +840,8 @@ impl<'a> SettingsResolver<'a> {
         // Provider-specific credential sources, in legacy preference order.
         let provider_key_names: &[&str] = match provider {
             Some(ProviderKind::Gemini) => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-            Some(ProviderKind::Bedrock) => &["CLAUDEX_BEDROCK_BEARER_TOKEN"],
-            Some(ProviderKind::Vertex) => &["CLAUDEX_VERTEX_ACCESS_TOKEN"],
+            Some(ProviderKind::Bedrock) => &["CODENESS_BEDROCK_BEARER_TOKEN"],
+            Some(ProviderKind::Vertex) => &["CODENESS_VERTEX_ACCESS_TOKEN"],
             _ => &[],
         };
         let mut bearer_auth = false;
@@ -907,12 +907,12 @@ impl<'a> SettingsResolver<'a> {
                 // credential; a generic environment key must not silently
                 // replace the account the user imported.
                 .or_else(|| native_stored_key.clone())
-                .or_else(|| from_env("CLAUDEX_API_KEY"))
+                .or_else(|| from_env("CODENESS_API_KEY"))
                 .or_else(|| from_env(api_key_name))
                 .or_else(|| provider_key_names.iter().find_map(|name| from_env(name)))
                 .with_context(|| {
                     format!(
-                        "set {} (legacy's credential for a compatible endpoint) or CLAUDEX_API_KEY",
+                        "set {} (legacy's credential for a compatible endpoint) or CODENESS_API_KEY",
                         route.credential_env
                     )
                 })
@@ -981,7 +981,7 @@ impl<'a> SettingsResolver<'a> {
             // (`resolve_provider` doc). The `api_key_env` branch above wins
             // when the profile names a variable that is actually set.
             value
-        } else if let Some(value) = env::var("CLAUDEX_API_KEY")
+        } else if let Some(value) = env::var("CODENESS_API_KEY")
             .ok()
             .filter(|value| !value.trim().is_empty())
         {
@@ -1048,7 +1048,7 @@ impl<'a> SettingsResolver<'a> {
                     // serving its single-space sentinel; this port says so out
                     // loud and fails like every other missing credential
                     // instead of inventing one — no invented key, no crash.
-                    eprintln!("claudex: {detail}");
+                    eprintln!("codeness: {detail}");
                     None
                 }
                 // `Gated` and `NotConfigured` are silent in legacy: the prefetch
@@ -1075,8 +1075,8 @@ impl<'a> SettingsResolver<'a> {
                     .filter(|value| !value.trim().is_empty())
                     .or_else(|| {
                         // The Rust home `auth.rs` writes `oauth.json` into
-                        // (`auth::config_dir()`: `$CLAUDEX_CONFIG_DIR`, else
-                        // `~/.claudex`) — NOT `config_dir`, which for a
+                        // (`auth::config_dir()`: `$CODENESS_CONFIG_DIR`, else
+                        // `~/.codeness`) — NOT `config_dir`, which for a
                         // `--settings` file is that file's PARENT and for an
                         // inline document is the cwd. A token record is not
                         // part of the settings document: legacy keeps OAuth in
@@ -1092,7 +1092,7 @@ impl<'a> SettingsResolver<'a> {
                             .filter(|value| !value.trim().is_empty())
                     })
                     .context(
-                        "set CLAUDEX_API_KEY, a provider API key, or an Anthropic OAuth bearer token",
+                        "set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth bearer token",
                     )
                     .or_else(|error| {
                         if allow_missing_credentials {
@@ -1114,7 +1114,7 @@ impl<'a> SettingsResolver<'a> {
                 String::new()
             } else {
                 bail!(
-                    "set CLAUDEX_API_KEY or the provider credential for {}",
+                    "set CODENESS_API_KEY or the provider credential for {}",
                     provider.expect("checked above").as_str()
                 );
             }
@@ -1122,7 +1122,7 @@ impl<'a> SettingsResolver<'a> {
             if missing_ok {
                 String::new()
             } else {
-                bail!("set CLAUDEX_API_KEY or the provider API key environment variable");
+                bail!("set CODENESS_API_KEY or the provider API key environment variable");
             }
         };
         if api_key.trim().is_empty() && !missing_ok {
@@ -1243,7 +1243,7 @@ impl<'a> SettingsResolver<'a> {
             Ok(providers) => Ok(providers),
             Err(error) if tolerate => {
                 eprintln!(
-                    "claudex: ignoring unreadable legacy provider store ({error:#}); \
+                    "codeness: ignoring unreadable legacy provider store ({error:#}); \
                      repair or remove it, then retry"
                 );
                 Ok(None)
@@ -1265,9 +1265,9 @@ impl<'a> SettingsResolver<'a> {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 eprintln!(
-                    "[claudex] Reading legacy config from ~/.doge; \
-                     support will be removed in v1.0. Run `claudex migrate` \
-                     or move your config to ~/.claudex."
+                    "[codeness] Reading legacy config from ~/.doge; \
+                     support will be removed in v1.0. Run `codeness migrate` \
+                     or move your config to ~/.codeness."
                 );
             });
         }
@@ -1287,9 +1287,9 @@ impl<'a> SettingsResolver<'a> {
             || file.base_url.is_some()
             || !file.providers.is_empty()
             || [
-                "CLAUDEX_API_FORMAT",
-                "CLAUDEX_PROVIDER",
-                "CLAUDEX_BASE_URL",
+                "CODENESS_API_FORMAT",
+                "CODENESS_PROVIDER",
+                "CODENESS_BASE_URL",
                 "ANTHROPIC_BASE_URL",
                 "OPENAI_BASE_URL",
                 "GEMINI_BASE_URL",
@@ -1318,7 +1318,7 @@ impl<'a> SettingsResolver<'a> {
             }
             // Existing isolated Rust homes must not acquire credentials from a
             // different user's default home. Both roots can be pinned explicitly.
-            None if env::var_os("CLAUDEX_CONFIG_DIR").is_some() => return Ok(None),
+            None if env::var_os("CODENESS_CONFIG_DIR").is_some() => return Ok(None),
             None => match home_dir() {
                 Some(home) => normalize_path_nfc(&home.join(".doge")),
                 None => return Ok(None),
@@ -1400,7 +1400,7 @@ impl<'a> SettingsResolver<'a> {
                 Ok(kind) => kind,
                 Err(error) if tolerate_stale => {
                     eprintln!(
-                        "claudex: ignoring provider '{}' in settings ({error:#}); \
+                        "codeness: ignoring provider '{}' in settings ({error:#}); \
                          repair it with /provider",
                         entry.id
                     );
@@ -1553,11 +1553,11 @@ fn read_oauth_file(config_dir: &Path) -> Result<OAuthFile> {
         &path,
         MAX_OAUTH_FILE_BYTES,
         "OAuth credentials",
-        "run `claudex auth login` to replace the file",
+        "run `codeness auth login` to replace the file",
     )?;
     serde_json::from_slice(&contents).with_context(|| {
         format!(
-            "invalid OAuth credentials {}; run `claudex auth login` to replace the file",
+            "invalid OAuth credentials {}; run `codeness auth login` to replace the file",
             path.display()
         )
     })
@@ -1674,21 +1674,21 @@ enum SettingsSource {
 impl SettingsSource {
     fn from_options(options: &Options) -> Result<Self> {
         if options.settings.is_none() && options.bare {
-            let dir = match env::var_os("CLAUDEX_CONFIG_DIR") {
+            let dir = match env::var_os("CODENESS_CONFIG_DIR") {
                 Some(value) => {
                     let dir = PathBuf::from(value);
                     if dir.as_os_str().is_empty() {
                         home_dir()
-                            .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?
-                            .join(".claudex")
+                            .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?
+                            .join(".codeness")
                     } else {
                         normalize_path_nfc(&dir)
                     }
                 }
                 None => normalize_path_nfc(
                     &home_dir()
-                        .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?
-                        .join(".claudex"),
+                        .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?
+                        .join(".codeness"),
                 ),
             };
             return Ok(Self::Bare(dir));
@@ -1709,21 +1709,21 @@ impl SettingsSource {
             }
             return Ok(Self::File(path));
         }
-        let dir = match env::var_os("CLAUDEX_CONFIG_DIR") {
+        let dir = match env::var_os("CODENESS_CONFIG_DIR") {
             Some(value) => {
                 let dir = PathBuf::from(value);
                 if dir.as_os_str().is_empty() {
                     home_dir()
-                        .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?
-                        .join(".claudex")
+                        .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?
+                        .join(".codeness")
                 } else {
                     normalize_path_nfc(&dir)
                 }
             }
             None => normalize_path_nfc(
                 &home_dir()
-                    .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?
-                    .join(".claudex"),
+                    .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?
+                    .join(".codeness"),
             ),
         };
         Ok(Self::DefaultDir(dir))
@@ -1766,7 +1766,7 @@ fn parse_format(value: &str) -> Result<ApiFormat> {
         "anthropic" => Ok(ApiFormat::Anthropic),
         "openai" => Ok(ApiFormat::Openai),
         "openai-responses" | "openai_responses" => Ok(ApiFormat::OpenaiResponses),
-        _ => bail!("invalid CLAUDEX_API_FORMAT: {value}"),
+        _ => bail!("invalid CODENESS_API_FORMAT: {value}"),
     }
 }
 
@@ -1818,42 +1818,42 @@ fn read_default(dir: &Path) -> SettingsFile {
 fn read_file(path: &Path) -> SettingsFile {
     // The backup lands in the Rust home, never next to a file the user pointed
     // at from elsewhere on disk — `getConfigBackupDir` is home-relative too.
-    let backup_dir = claudex_home()
+    let backup_dir = codeness_home()
         .map(|home| home.join("backups"))
         .unwrap_or_else(|| default_backup_dir());
     read_native_settings_file(path, &backup_dir)
 }
 
-/// `~/.claudex` (or `$CLAUDEX_CONFIG_DIR`) — the writable Rust home. `None`
+/// `~/.codeness` (or `$CODENESS_CONFIG_DIR`) — the writable Rust home. `None`
 /// only when neither the variable nor a home directory is available.
-pub fn claudex_home() -> Option<PathBuf> {
+pub fn codeness_home() -> Option<PathBuf> {
     // Normalise exactly once: the previous chain normalised the env-derived
     // path and then passed it through `map(normalize_path_nfc)` a second time,
     // doubling the NFC tables walk on a function every startup config read
     // calls.
-    let raw = env::var_os("CLAUDEX_CONFIG_DIR")
+    let raw = env::var_os("CODENESS_CONFIG_DIR")
         .map(PathBuf::from)
         .filter(|value| !value.as_os_str().is_empty())
-        .or_else(|| home_dir().map(|home| home.join(".claudex")))?;
+        .or_else(|| home_dir().map(|home| home.join(".codeness")))?;
     Some(normalize_path_nfc(&raw))
 }
 
 /// Where a corrupt config file is backed up when no home could be resolved at
 /// all. Only reachable in a process with no home directory and no
-/// `CLAUDEX_CONFIG_DIR`, where startup has already failed elsewhere.
+/// `CODENESS_CONFIG_DIR`, where startup has already failed elsewhere.
 fn default_backup_dir() -> PathBuf {
-    PathBuf::from(".claudex").join("backups")
+    PathBuf::from(".codeness").join("backups")
 }
 
 /// The recovering read of the Rust-native provider document
-/// (`~/.claudex/config.json`, or whatever `--settings` names).
+/// (`~/.codeness/config.json`, or whatever `--settings` names).
 ///
 /// Every failure mode of that file — unparseable JSON, a UTF-8 BOM, a truncated
 /// write, or a shape the typed [`SettingsFile`] cannot represent (an array, the
 /// literal `null`, `providers: 5`, an unknown `api_format`) — now recovers to
 /// the defaults, warns on stderr, and backs the offending bytes up, mirroring
 /// `getConfig` (`src/utils/config.ts:1470-1621`), which never throws for a
-/// malformed file. Before this, such a file aborted startup: `claudex -p` exited
+/// malformed file. Before this, such a file aborted startup: `codeness -p` exited
 /// 1 with `invalid configuration …` and the CLI stayed bricked until the user
 /// hand-edited the file back, while the legacy CLI of the same version recovered
 /// and told the user where the copy was.
@@ -1890,7 +1890,7 @@ pub(crate) fn read_native_settings_file(file: &Path, backup_dir: &Path) -> Setti
                 file,
                 "",
                 &[format!(
-                    "Claudex configuration file at {} could not be read: {error}",
+                    "CodeNess configuration file at {} could not be read: {error}",
                     file.display()
                 )],
             );
@@ -1936,7 +1936,7 @@ pub fn read_config_document_or_default(file: &Path, backup_dir: &Path) -> serde_
                 file,
                 "",
                 &[format!(
-                    "Claudex configuration file at {} could not be read: {error}",
+                    "CodeNess configuration file at {} could not be read: {error}",
                     file.display()
                 )],
             );
@@ -1966,7 +1966,7 @@ fn missing_config_messages(file: &Path, backup_dir: &Path) -> Vec<String> {
     find_most_recent_backup(backup_dir, file)
         .map(|backup| {
             format!(
-                "Claudex configuration file not found at: {}\nA backup file exists at: {}\nYou can manually restore it by running: cp \"{}\" \"{}\"",
+                "CodeNess configuration file not found at: {}\nA backup file exists at: {}\nYou can manually restore it by running: cp \"{}\" \"{}\"",
                 file.display(),
                 backup.display(),
                 backup.display(),
@@ -1979,7 +1979,7 @@ fn missing_config_messages(file: &Path, backup_dir: &Path) -> Vec<String> {
 
 /// Report one config-recovery warning once per (path, content) pair.
 ///
-/// The startup path reads `~/.claudex/config.json` twice — once for plugin
+/// The startup path reads `~/.codeness/config.json` twice — once for plugin
 /// activation, once for provider resolution — so without this the user would see
 /// the same corruption notice twice per launch. Legacy reads its global config
 /// once and memoises it (`config.ts:1081-1098`), so the same notice appears
@@ -2003,7 +2003,7 @@ fn report_config_messages(file: &Path, contents: &str, messages: &[String]) {
         return;
     }
     for message in messages {
-        eprintln!("claudex: {message}");
+        eprintln!("codeness: {message}");
     }
 }
 
@@ -2029,7 +2029,7 @@ fn note_corrupted_config_file(
     now_ms: u64,
 ) -> (Vec<String>, Option<PathBuf>) {
     let mut messages = vec![format!(
-        "Claudex configuration file at {} is corrupted: {error}",
+        "CodeNess configuration file at {} is corrupted: {error}",
         file.display()
     )];
     let file_base = file
@@ -2972,7 +2972,7 @@ impl SettingsEnvFilters {
 
 /// The four `env` carriers legacy's two apply functions consult, as documents.
 ///
-/// `global` is `~/.claudex/config.json` — this port's equivalent of legacy's
+/// `global` is `~/.codeness/config.json` — this port's equivalent of legacy's
 /// global config file (`main.rs:4828` already treats it as such for trust),
 /// applied ungated because `getGlobalConfig().env` is ungated there.
 /// `user`/`flag`/`policy` are the trusted per-source documents
@@ -3084,7 +3084,7 @@ fn upsert_assignment(assignments: &mut Vec<EnvAssignment>, name: &str, value: Op
 /// So parity and the fork's isolation contract genuinely collide here, and the
 /// restore is the half that loses. The narrow divergence it buys: a child process
 /// this port spawns does not inherit the active row's base URL/key/model (a nested
-/// `claudex` re-reads the row from disk and resolves the same values, since
+/// `codeness` re-reads the row from disk and resolves the same values, since
 /// `CLAUDE_CONFIG_DIR` is untouched). The delete — the security-relevant half, which
 /// stops an inherited provider value silently outranking a trusted settings source —
 /// is kept exactly as legacy measures. The re-layer half is deliberately NOT
@@ -3251,7 +3251,7 @@ fn apply_assignments(assignments: &[EnvAssignment]) {
 ///
 /// Until this existed the key was *validated* (`SETTINGS_FIELD_KINDS` declares
 /// `env`, `validate_settings_for` checks each entry's shape) and then read by
-/// nobody: a `{"env":{"CLAUDEX_MODEL":"…"}}` in `settings.json` was accepted,
+/// nobody: a `{"env":{"CODENESS_MODEL":"…"}}` in `settings.json` was accepted,
 /// reported as valid, and silently inert, while the same file on the legacy side
 /// set the variable.
 ///
@@ -3268,8 +3268,8 @@ fn apply_assignments(assignments: &[EnvAssignment]) {
 /// `clearProxyCache()` and `configureGlobalAgents()` (`managedEnv.ts:195-201`),
 /// because Node memoizes those and would otherwise keep an agent built from the
 /// pre-settings environment. This port has nothing to clear: `explicit_proxy()`
-/// (`api.rs:3510`) reads `CLAUDEX_HTTPS_PROXY`/`CLAUDEX_HTTP_PROXY`/
-/// `CLAUDEX_PROXY` inside `http_client_with_timeout` (`api.rs:3230`) on EVERY
+/// (`api.rs:3510`) reads `CODENESS_HTTPS_PROXY`/`CODENESS_HTTP_PROXY`/
+/// `CODENESS_PROXY` inside `http_client_with_timeout` (`api.rs:3230`) on EVERY
 /// client construction, and reqwest's own system-proxy detection resolves
 /// `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` when the builder is made — so any client
 /// built after this call already sees the new environment, which is the outcome
@@ -3420,7 +3420,7 @@ impl FlagSettings {
     /// `--settings` silently dropped the user's deny rules (`Read: allow`).
     /// The message is a [`crate::validation::ValidationError`] so `main.rs`'s
     /// existing handler prints it with legacy's `Error: ` prefix and no
-    /// `claudex:` prefix.
+    /// `codeness:` prefix.
     pub fn parse(value: &str) -> Result<Self> {
         // Legacy `if (settingsFile)` (`src/main.tsx:505`) ignores an empty
         // `--settings` value; an empty inline object is the no-op equivalent
@@ -3449,8 +3449,8 @@ impl FlagSettings {
 /// real home directory or the machine's policy directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsPaths {
-    /// `~/.claudex` (or `$CLAUDEX_CONFIG_DIR`) — the only writable location.
-    pub claudex_home: PathBuf,
+    /// `~/.codeness` (or `$CODENESS_CONFIG_DIR`) — the only writable location.
+    pub codeness_home: PathBuf,
     /// `~/.doge` (or `$CLAUDE_CONFIG_DIR`) — the legacy fork's home, read-only.
     pub legacy_home: PathBuf,
     pub cwd: PathBuf,
@@ -3463,18 +3463,18 @@ pub struct SettingsPaths {
 impl SettingsPaths {
     pub fn resolve() -> Result<Self> {
         let home = home_dir().context("cannot locate the home directory")?;
-        let claudex_home = env::var_os("CLAUDEX_CONFIG_DIR")
+        let codeness_home = env::var_os("CODENESS_CONFIG_DIR")
             .map(PathBuf::from)
             .filter(|value| !value.as_os_str().is_empty())
             .map(|value| normalize_path_nfc(&value))
-            .unwrap_or_else(|| normalize_path_nfc(&home.join(".claudex")));
+            .unwrap_or_else(|| normalize_path_nfc(&home.join(".codeness")));
         let legacy_home = env::var_os("CLAUDE_CONFIG_DIR")
             .map(PathBuf::from)
             .filter(|value| !value.as_os_str().is_empty())
             .map(|value| normalize_path_nfc(&value))
             .unwrap_or_else(|| normalize_path_nfc(&home.join(".doge")));
         Ok(Self {
-            claudex_home,
+            codeness_home,
             legacy_home,
             cwd: env::current_dir().context("cannot locate the current directory")?,
             managed_dir: managed_settings_dir(),
@@ -3483,13 +3483,13 @@ impl SettingsPaths {
     }
 
     pub fn from_parts(
-        claudex_home: impl Into<PathBuf>,
+        codeness_home: impl Into<PathBuf>,
         legacy_home: impl Into<PathBuf>,
         cwd: impl Into<PathBuf>,
         managed_dir: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            claudex_home: claudex_home.into(),
+            codeness_home: codeness_home.into(),
             legacy_home: legacy_home.into(),
             cwd: cwd.into(),
             managed_dir: managed_dir.into(),
@@ -3504,9 +3504,9 @@ impl SettingsPaths {
     /// the merged user chain a provider read sees is the same chain every other
     /// surface sees. `cwd`/`managed_dir` are irrelevant to the user source, which
     /// is the only one [`Self::read_user_setting`] walks.
-    pub fn for_default_dir(claudex_home: impl Into<PathBuf>) -> Self {
+    pub fn for_default_dir(codeness_home: impl Into<PathBuf>) -> Self {
         Self {
-            claudex_home: claudex_home.into(),
+            codeness_home: codeness_home.into(),
             legacy_home: env::var_os("CLAUDE_CONFIG_DIR")
                 .map(PathBuf::from)
                 .filter(|value| !value.as_os_str().is_empty())
@@ -3577,15 +3577,15 @@ impl SettingsPaths {
 
     /// The canonical (writable) user settings file.
     pub fn user_settings_file(&self) -> PathBuf {
-        self.claudex_home.join(Self::user_settings_filename())
+        self.codeness_home.join(Self::user_settings_filename())
     }
 
-    /// The Rust-native provider config (`~/.claudex/config.json`), which also
+    /// The Rust-native provider config (`~/.codeness/config.json`), which also
     /// carries user settings such as `autoMode`. It is read as part of the user
-    /// source but is not the settings-chain write target, because `claudex
+    /// source but is not the settings-chain write target, because `codeness
     /// provider` already owns that file.
     pub fn native_config_file(&self) -> PathBuf {
-        self.claudex_home.join("config.json")
+        self.codeness_home.join("config.json")
     }
 
     /// The provider/config document as the **settings chain** must see it.
@@ -3702,9 +3702,9 @@ impl SettingsPaths {
     /// Every file a non-policy source reads, lowest precedence first.
     ///
     /// The legacy `~/.doge/settings.json` is read first so an existing
-    /// fork-era configuration keeps working, then `~/.claudex/config.json` (the
+    /// fork-era configuration keeps working, then `~/.codeness/config.json` (the
     /// pre-existing Rust provider config, which already carries user settings
-    /// such as `autoMode`), and finally `~/.claudex/settings.json`, the file this
+    /// such as `autoMode`), and finally `~/.codeness/settings.json`, the file this
     /// chain writes, which therefore wins.
     pub fn files_for_source(&self, source: SettingSource) -> Vec<PathBuf> {
         match source {
@@ -3731,7 +3731,7 @@ impl SettingsPaths {
     /// `getSettingsRootPathForSource`
     pub fn settings_root_for(&self, source: SettingSource) -> PathBuf {
         match source {
-            SettingSource::User => self.claudex_home.clone(),
+            SettingSource::User => self.codeness_home.clone(),
             SettingSource::Project | SettingSource::Local | SettingSource::Policy => {
                 self.cwd.clone()
             }
@@ -3740,13 +3740,13 @@ impl SettingsPaths {
     }
 
     /// Read one key from the merged **user** settings source: legacy
-    /// `~/.doge/settings.json`, then `~/.claudex/config.json` (the pre-existing
-    /// Rust provider config), then `~/.claudex/settings.json`. Later files win,
+    /// `~/.doge/settings.json`, then `~/.codeness/config.json` (the pre-existing
+    /// Rust provider config), then `~/.codeness/settings.json`. Later files win,
     /// so a value written through [`update_settings_for_source`] is readable on
     /// the next call without consulting the project or policy layers.
     ///
     /// Provider resolution in [`Settings::load`] still reads only
-    /// `~/.claudex/config.json` for its own keys; this accessor is the settings
+    /// `~/.codeness/config.json` for its own keys; this accessor is the settings
     /// chain's view, which is what the `/model` and status surfaces need.
     pub fn read_user_setting(&self, key: &str) -> Option<serde_json::Value> {
         let mut merged = serde_json::Value::Object(serde_json::Map::new());
@@ -3790,7 +3790,7 @@ impl SettingsPaths {
     /// legacy fork's copy is additionally read through [`Self::user_memory_files`].
     pub fn memory_path(&self, memory_type: MemoryType) -> PathBuf {
         match memory_type {
-            MemoryType::User => self.claudex_home.join("CLAUDE.md"),
+            MemoryType::User => self.codeness_home.join("CLAUDE.md"),
             MemoryType::Local => self.cwd.join("CLAUDE.local.md"),
             MemoryType::Project => self.cwd.join("CLAUDE.md"),
             MemoryType::Managed => self.managed_dir.join("CLAUDE.md"),
@@ -3801,7 +3801,7 @@ impl SettingsPaths {
     ///
     /// Upstream `~/.claude/CLAUDE.md` is the lowest-precedence source so a
     /// migrating user's global instructions still reach the model; the legacy
-    /// fork home and the canonical `~/.claudex/CLAUDE.md` override it. Deduped
+    /// fork home and the canonical `~/.codeness/CLAUDE.md` override it. Deduped
     /// so a `CLAUDE_CONFIG_DIR` that *is* `~/.claude` does not read it twice.
     pub fn user_memory_files(&self) -> Vec<PathBuf> {
         let canonical = self.memory_path(MemoryType::User);
@@ -3834,12 +3834,12 @@ impl SettingsPaths {
 
     /// `getUserClaudeRulesDir`
     pub fn user_claude_rules_dir(&self) -> PathBuf {
-        self.claudex_home.join("rules")
+        self.codeness_home.join("rules")
     }
 
     /// Upstream Claude Code's global user home (`~/.claude`). A user who
     /// migrates from `claude` keeps their global `CLAUDE.md` and `rules/` here;
-    /// `claudex` reads (never writes) them so their instructions are not
+    /// `codeness` reads (never writes) them so their instructions are not
     /// silently dropped. Derived from `home_dir()` rather than the legacy home,
     /// which is `~/.doge` by default and must not shadow it.
     pub fn upstream_user_home(&self) -> Option<PathBuf> {
@@ -3848,7 +3848,7 @@ impl SettingsPaths {
 
     /// `getConfigBackupDir` — backups stay inside the Rust home.
     pub fn backup_dir(&self) -> PathBuf {
-        self.claudex_home.join("backups")
+        self.codeness_home.join("backups")
     }
 
     /// Legacy `getGlobalClaudeFile` (`src/utils/env.ts:19-33`) — the ONE
@@ -3952,7 +3952,7 @@ fn snapshot_mtimes(files: &[PathBuf]) -> BTreeMap<PathBuf, Option<FileFingerprin
 /// `fs::metadata().modified()` plus a content hash and reports any change.
 /// Polling on the turn boundary (or any caller-driven tick) re-resolves the
 /// effective settings via [`reload_settings`]. The check reads each watched
-/// file (typically two to five small `~/.claudex` / project settings files);
+/// file (typically two to five small `~/.codeness` / project settings files);
 /// it still avoids re-parsing and re-validating the merged settings.
 ///
 /// Subscriptions: legacy's `settingsChanged` signal fans out to hook
@@ -4212,7 +4212,7 @@ pub struct CompatRoute {
 /// *not* count). `rust_named_selection` covers every source with no legacy
 /// counterpart — `--provider`, `--api-format`, a selected profile or its
 /// `provider`, the settings file's own `api_format`/`provider`,
-/// `CLAUDEX_API_FORMAT`/`CLAUDEX_PROVIDER` and the `CLAUDE_CODE_USE_*` cloud
+/// `CODENESS_API_FORMAT`/`CODENESS_PROVIDER` and the `CLAUDE_CODE_USE_*` cloud
 /// switches. Each is a deliberate choice the resolver already ranks above the
 /// environment, so the variable is a *last-resort* fallback, which is where
 /// legacy leaves it.
@@ -4918,7 +4918,7 @@ pub const SETTINGS_FIELD_KINDS: &[(&str, FieldKind)] = &[
     // sidecar boolean (the enum above cannot spell it), so the strict field
     // table must know the key or validation would reject a file the runtime
     // itself wrote.
-    ("claudexEffortDisabled", FieldKind::Bool),
+    ("codenessEffortDisabled", FieldKind::Bool),
     ("advisorModel", FieldKind::String),
     ("fastMode", FieldKind::Bool),
     ("fastModePerSessionOptIn", FieldKind::Bool),
@@ -5254,7 +5254,7 @@ pub fn settings_json_schema() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": CLAUDE_CODE_SETTINGS_SCHEMA_URL,
-        "title": "Claudex settings",
+        "title": "CodeNess settings",
         "type": "object",
         "properties": serde_json::Value::Object(properties),
         "additionalProperties": true,
@@ -6072,7 +6072,7 @@ pub fn settings_error_lines(errors: &[ValidationError]) -> Vec<String> {
             } else {
                 format!("{}: {}", error.path, error.message)
             };
-            format!("claudex: invalid settings in {file}: {detail}")
+            format!("codeness: invalid settings in {file}: {detail}")
         })
         .collect()
 }
@@ -6119,7 +6119,7 @@ pub fn settings_error_lines(errors: &[ValidationError]) -> Vec<String> {
 ///     delete what the user asked to keep) rather than printing — so legacy's
 ///     answer to "should `-p` complain?" is "no, but never silently *downgrade* a
 ///     setting the user explicitly wrote". That is why this is called per
-///     user-facing surface and not from inside the loader: `claudex permissions`
+///     user-facing surface and not from inside the loader: `codeness permissions`
 ///     is the analogue of legacy's interactive surfaces (a human reads it looking
 ///     for exactly this answer), while `-p` is legacy's silent headless mode, and
 ///     `tests/api_key_helper_trust_fixture.rs`,
@@ -6144,7 +6144,7 @@ pub fn report_settings_errors(result: &SettingsWithErrors) {
         return;
     }
     let mut lines = settings_error_lines(&result.errors);
-    lines.push(format!("claudex: {SETTINGS_FILE_SKIPPED_NOTICE}"));
+    lines.push(format!("codeness: {SETTINGS_FILE_SKIPPED_NOTICE}"));
     let key = lines.join("\u{1}");
     let already_seen = {
         let mut seen = reported_settings_refusals()
@@ -7080,13 +7080,13 @@ mod registry_read {
         #[test]
         fn native_registry_missing_key_and_value_are_none() {
             assert_eq!(
-                read_value(r"HKLM\SOFTWARE\ClaudexMissingKey", "Settings"),
+                read_value(r"HKLM\SOFTWARE\CodeNessMissingKey", "Settings"),
                 None
             );
             assert_eq!(
                 read_value(
                     r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-                    "ClaudexMissingValue"
+                    "CodeNessMissingValue"
                 ),
                 None
             );
@@ -7790,7 +7790,7 @@ pub fn load_global_config(
             return GlobalConfigLoad {
                 config: defaults.clone(),
                 messages: vec![format!(
-                    "Claudex configuration file at {} could not be read: {error}",
+                    "CodeNess configuration file at {} could not be read: {error}",
                     file.display()
                 )],
                 corrupted: false,
@@ -7838,17 +7838,17 @@ pub fn save_global_config(
     config: &serde_json::Value,
     defaults: &serde_json::Value,
 ) -> Result<()> {
-    let backup_dir = claudex_home().map(|home| home.join("backups"));
+    let backup_dir = codeness_home().map(|home| home.join("backups"));
     save_global_config_with_backup_dir(file, config, defaults, backup_dir.as_deref())
 }
 
 /// [`save_global_config`] with the backup destination supplied by the caller.
 ///
 /// The global-config writer used to derive the backup directory from
-/// [`claudex_home`] internally, which made a test with an injected
+/// [`codeness_home`] internally, which made a test with an injected
 /// [`SettingsPaths`] write its pre-write backup into the host home. Auth's
 /// `primaryApiKey` write has the path set in hand, so it passes the matching
-/// `claudex_home/backups` explicitly and tests stay inside their temp dirs.
+/// `codeness_home/backups` explicitly and tests stay inside their temp dirs.
 pub fn save_global_config_with_backup_dir(
     file: &Path,
     config: &serde_json::Value,
@@ -8425,7 +8425,7 @@ pub fn migrate_enable_all_project_mcp_servers_to_settings(
 /// (`src/utils/model/providers.ts:6-14`) and `is_pro` its
 /// `isProSubscriber()` (`src/utils/auth.ts:1702-1704`). The runner supplies
 /// `is_pro` from [`crate::model_runtime::stored_account_tier`], the same
-/// `~/.claudex/oauth.json` source every other model migrator uses; legacy reads
+/// `~/.codeness/oauth.json` source every other model migrator uses; legacy reads
 /// the OAuth token from secure storage, a source this binary deliberately does
 /// not import.
 pub fn reset_pro_to_opus_default(
@@ -8487,13 +8487,13 @@ pub fn reset_pro_to_opus_default(
 ///   attempt (`saveGlobalConfig(({cachedChangelog: _, ...rest}) => rest)`),
 ///   so re-running is a no-op and the field cannot survive a later save.
 ///
-/// The Rust cache path is `paths.claudex_home/cache/changelog.md`
+/// The Rust cache path is `paths.codeness_home/cache/changelog.md`
 /// (`command_registry.rs:551` already reads that location), mirroring legacy's
 /// `getClaudeConfigHomeDir()/cache/changelog.md` (`releaseNotes.ts:37-39`)
 /// in the Rust home. Returns whether the field was dropped (the runner
 /// persists the config).
 pub fn migrate_changelog_from_config(
-    claudex_home: &std::path::Path,
+    codeness_home: &std::path::Path,
     config: &mut serde_json::Value,
 ) -> bool {
     let Some(changelog) = config
@@ -8503,7 +8503,7 @@ pub fn migrate_changelog_from_config(
     else {
         return false;
     };
-    let cache_dir = claudex_home.join("cache");
+    let cache_dir = codeness_home.join("cache");
     let cache_path = cache_dir.join("changelog.md");
     // `flag: 'wx'` — create-only; an existing cache wins, never overwritten.
     if !cache_path.exists() {
@@ -8526,8 +8526,8 @@ pub fn run_startup_migrations_with_pending(
     paths: &SettingsPaths,
     pending_migrators: &[&'static str],
 ) -> Result<MigrationRun> {
-    let file = paths.claudex_home.join("config.json");
-    let backup = paths.claudex_home.join("backups");
+    let file = paths.codeness_home.join("config.json");
+    let backup = paths.codeness_home.join("backups");
     let defaults = default_global_config();
     let pending = pending_migrators.to_vec();
     if !file.is_file() {
@@ -8625,13 +8625,13 @@ pub fn run_startup_migrations_with_pending(
         }
         // `migrateChangelogFromConfig()` (`src/main.tsx:349`) — async, fire
         // and forget, after the sync set.
-        changed |= migrate_changelog_from_config(&paths.claudex_home, &mut config);
+        changed |= migrate_changelog_from_config(&paths.codeness_home, &mut config);
     }
     // Legacy fires the changelog migration on every startup regardless of the
     // `migrationVersion` gate (it sits after the `if` in `runMigrations`), so
     // a stamped config carrying `cachedChangelog` still migrates.
     if !ran {
-        changed |= migrate_changelog_from_config(&paths.claudex_home, &mut config);
+        changed |= migrate_changelog_from_config(&paths.codeness_home, &mut config);
     }
     let mut stamp_version = None;
     if ran && pending.is_empty() {
@@ -8659,7 +8659,7 @@ pub fn run_startup_migrations_with_pending(
 /// and a resolved model; a migration only needs the tier predicates.
 fn startup_eligibility_facts(paths: &SettingsPaths) -> crate::model_runtime::EligibilityFacts {
     let (subscription_type, rate_limit_tier) =
-        crate::model_runtime::stored_account_tier(&paths.claudex_home);
+        crate::model_runtime::stored_account_tier(&paths.codeness_home);
     crate::model_runtime::EligibilityFacts {
         // `getAPIProvider()` (`src/utils/model/providers.ts:6-14`): the three
         // cloud switches are tested in this order and anything else is
@@ -8884,7 +8884,7 @@ pub fn get_or_create_user_id(config: &mut serde_json::Value, seed: &[u8]) -> Str
 /// `rust/config.json` DOES NOT EXIST after credential-resolution `-p` runs —
 /// the ratified "dual store without writes" contract (see commit `8cab807`'s
 /// credential-deviation ledger entry). My first version persisted from this
-/// getter and polluted the developer's real `~/.claudex/config.json` during
+/// getter and polluted the developer's real `~/.codeness/config.json` during
 /// plain unit tests (measured: 64-hex `userID`, mtime 23:27:35); the second
 /// version added a startup persist-warm and that broke five of those
 /// fixtures' no-write contract (gate-6, `doge_config_fixture.rs:67`). Both
@@ -8905,8 +8905,8 @@ pub fn process_device_id() -> String {
             SettingsPaths::resolve()
                 .ok()
                 .map(|paths| {
-                    let file = paths.claudex_home.join("config.json");
-                    let backup = paths.claudex_home.join("backups");
+                    let file = paths.codeness_home.join("config.json");
+                    let backup = paths.codeness_home.join("backups");
                     let defaults = default_global_config();
                     // A real clock stamp keeps a corrupted-backup copy from
                     // colliding at `.corrupted.0` with an earlier, different one.
@@ -8951,8 +8951,8 @@ pub fn process_device_id() -> String {
 /// first write records it. This is startup configuration initialization, not a
 /// side effect of any individual CLI flag or subcommand.
 ///
-/// The Rust copy is `~/.claudex/.claude.json`, with the same
-/// `.backup.<epoch-ms>` pre-write snapshots under `~/.claudex/backups`. The
+/// The Rust copy is `~/.codeness/.claude.json`, with the same
+/// `.backup.<epoch-ms>` pre-write snapshots under `~/.codeness/backups`. The
 /// legacy home is never read or written here.
 pub fn initialize_startup_global_config(paths: &SettingsPaths) -> Result<bool> {
     let now_ms = now_millis();
@@ -8964,7 +8964,7 @@ fn initialize_startup_global_config_at(
     now_ms: u64,
     now_iso: &str,
 ) -> Result<bool> {
-    let file = paths.claudex_home.join(".claude.json");
+    let file = paths.codeness_home.join(".claude.json");
     let defaults = default_global_config();
     let backup_dir = paths.backup_dir();
     let mut config = load_global_config(&file, &defaults, &backup_dir, now_ms).config;
@@ -9085,7 +9085,7 @@ mod tests {
         fs::write(dir.path().join("config.json"), r#"{"model":"from-file"}"#).unwrap();
         let source = SettingsSource::Bare(dir.path().to_path_buf());
         assert!(source.read().unwrap().model.is_none());
-        let options = Options::try_parse_from(["claudex", "--bare"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--bare"]).unwrap();
         assert!(matches!(
             SettingsSource::from_options(&options).unwrap(),
             SettingsSource::Bare(_)
@@ -9119,8 +9119,8 @@ mod tests {
     #[test]
     fn selects_responses_profile_and_custom_headers() {
         let options = Options::try_parse_from([
-            "claudex", "--settings",
-            r#"{"current_provider_id":"proxy","providers":[{"id":"proxy","api_format":"openai_responses","base_url":"http://localhost:1234/v1","model":"test","api_key_env":"CLAUDEX_TEST_PROFILE_KEY","headers":{"x-trace":"local"}}]}"#,
+            "codeness", "--settings",
+            r#"{"current_provider_id":"proxy","providers":[{"id":"proxy","api_format":"openai_responses","base_url":"http://localhost:1234/v1","model":"test","api_key_env":"CODENESS_TEST_PROFILE_KEY","headers":{"x-trace":"local"}}]}"#,
         ]).unwrap();
         // Explicit per-profile key is tested without changing the process environment.
         let file = SettingsSource::from_option(options.settings.as_deref())
@@ -9140,7 +9140,7 @@ mod tests {
         assert_eq!(profile.headers["x-trace"], "local");
         assert_eq!(
             profile.api_key_env.as_deref(),
-            Some("CLAUDEX_TEST_PROFILE_KEY")
+            Some("CODENESS_TEST_PROFILE_KEY")
         );
         assert_eq!(
             parse_format("openai-responses").unwrap(),
@@ -9151,11 +9151,11 @@ mod tests {
     #[test]
     fn provider_catalog_preserves_order_and_normalizes_models_without_secrets() {
         let options = Options::try_parse_from([
-            "claudex", "--settings",
+            "codeness", "--settings",
             r#"{"model":"top-default","providers":[
                 {"id":"first","name":"First","api_format":"openai","model":"shared",
                  "saved_models":[" shared ","extra","extra","","  next  "],
-                 "api_key_env":"CLAUDEX_CATALOG_FAKE_UNSET","apiKey":"fake-unknown-secret","future":true},
+                 "api_key_env":"CODENESS_CATALOG_FAKE_UNSET","apiKey":"fake-unknown-secret","future":true},
                 {"id":"second","name":"Second","api_format":"openai","model":"shared"},
                 {"id":"third"}
             ],"future":{"token":"fake-top-secret"}}"#,
@@ -9181,7 +9181,7 @@ mod tests {
         let rendered = format!("{catalog:?}");
         assert!(!rendered.contains("fake-unknown-secret"));
         assert!(!rendered.contains("fake-top-secret"));
-        assert!(!rendered.contains("CLAUDEX_CATALOG_FAKE_UNSET"));
+        assert!(!rendered.contains("CODENESS_CATALOG_FAKE_UNSET"));
     }
 
     #[test]
@@ -9215,7 +9215,7 @@ mod tests {
         .to_string();
         fs::write(home.join(".credentials.json"), &sidecar).unwrap();
 
-        let options = Options::try_parse_from(["claudex", "-p", "hi"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
         let settings = Settings::load(&options).unwrap();
         // The imported profile's own key beats the generic `ANTHROPIC_API_KEY`
         // `HomeGuard::pin` puts in the environment, and never borrows a sibling.
@@ -9294,7 +9294,7 @@ mod tests {
         fs::write(named.join(".credentials.json"), &sibling_sidecar).unwrap();
 
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--settings",
             settings_path.to_str().unwrap(),
             "-p",
@@ -9348,7 +9348,7 @@ mod tests {
                 "providers":[
                     {"id":"stored","api_format":"anthropic","model":"fixture-model"},
                     {"id":"named","api_format":"anthropic","model":"fixture-model",
-                     "api_key_env":"CLAUDEX_API_KEY"}
+                     "api_key_env":"CODENESS_API_KEY"}
                 ]
             })
             .to_string(),
@@ -9365,9 +9365,9 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let options = Options::try_parse_from(["claudex", "-p", "hi"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
         assert_eq!(Settings::load(&options).unwrap().api_key, "fake-stored-key");
-        unsafe { env::set_var("CLAUDEX_API_KEY", "fake-named-env-key") };
+        unsafe { env::set_var("CODENESS_API_KEY", "fake-named-env-key") };
         let named = Settings::resolve_provider(&options, "named", None).unwrap();
         assert_eq!(named.api_key, "fake-named-env-key");
         assert!(
@@ -9416,7 +9416,7 @@ mod tests {
         )
         .unwrap();
 
-        let options = Options::try_parse_from(["claudex", "-p", "hi"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
         // `HomeGuard::pin` supplies `ANTHROPIC_API_KEY`, yet the row-owned stored
         // key outranks it, so a `true` badge and the resolved key agree.
         let loaded = Settings::load(&options).unwrap();
@@ -9452,7 +9452,7 @@ mod tests {
             serde_json::json!({
                 "current_provider_id":"named",
                 "providers":[{"id":"named","api_format":"anthropic","model":"fixture-model",
-                    "api_key_env":"CLAUDEX_API_KEY"}]
+                    "api_key_env":"CODENESS_API_KEY"}]
             })
             .to_string(),
         )
@@ -9465,10 +9465,10 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let options = Options::try_parse_from(["claudex", "-p", "hi"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
         // The named variable is unset: the imported row is the fallback.
         assert_eq!(Settings::load(&options).unwrap().api_key, "fake-stored-key");
-        unsafe { env::set_var("CLAUDEX_API_KEY", "fake-named-env-key") };
+        unsafe { env::set_var("CODENESS_API_KEY", "fake-named-env-key") };
         assert_eq!(
             Settings::load(&options).unwrap().api_key,
             "fake-named-env-key"
@@ -9509,7 +9509,7 @@ mod tests {
         fs::write(named.join(".credentials.json"), &sibling_sidecar).unwrap();
 
         let options =
-            Options::try_parse_from(["claudex", "--settings", settings_path.to_str().unwrap()])
+            Options::try_parse_from(["codeness", "--settings", settings_path.to_str().unwrap()])
                 .unwrap();
         Settings::select_provider(&options, "b").unwrap();
         let stored: serde_json::Value =
@@ -9560,7 +9560,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let options = Options::try_parse_from(["claudex", "-p", "hi"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
         let settings = Settings::load(&options).unwrap();
         assert_eq!(settings.api_format, ApiFormat::OpenaiResponses);
         // `main.rs` builds the client from `settings.provider` when it is set;
@@ -9590,7 +9590,7 @@ mod tests {
         });
         fs::write(&path, value.to_string()).unwrap();
         let options =
-            Options::try_parse_from(["claudex", "--settings", path.to_str().unwrap()]).unwrap();
+            Options::try_parse_from(["codeness", "--settings", path.to_str().unwrap()]).unwrap();
         Settings::select_provider(&options, "b").unwrap();
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let mut expected = value;
@@ -9612,7 +9612,7 @@ mod tests {
     #[test]
     fn inline_provider_selection_does_not_write_a_file() {
         let options =
-            Options::try_parse_from(["claudex", "--settings", r#"{"providers":[{"id":"a"}]}"#])
+            Options::try_parse_from(["codeness", "--settings", r#"{"providers":[{"id":"a"}]}"#])
                 .unwrap();
         let error = Settings::select_provider(&options, "a")
             .unwrap_err()
@@ -9623,12 +9623,12 @@ mod tests {
     #[test]
     fn selected_native_profile_missing_named_credential_is_not_borrowed() {
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--settings",
             r#"{"current_provider_id":"a","providers":[
                 {"id":"a","api_format":"openai","base_url":"http://127.0.0.1:1","model":"old"},
                 {"id":"b","api_format":"openai","base_url":"http://127.0.0.1:2","model":"selected",
-                 "api_key_env":"CLAUDEX_CATALOG_MISSING_SELECTED_PROFILE_KEY"}
+                 "api_key_env":"CODENESS_CATALOG_MISSING_SELECTED_PROFILE_KEY"}
             ]}"#,
         ])
         .unwrap();
@@ -9666,7 +9666,7 @@ mod tests {
     /// A malformed native config document must not abort startup: it recovers to
     /// the defaults, backs the offending bytes up, and warns. This test used to
     /// assert `read_file(&path).is_err()`, which certified the bug — a corrupt
-    /// `~/.claudex/config.json` exited `claudex -p` with rc=1 and no recovery.
+    /// `~/.codeness/config.json` exited `codeness -p` with rc=1 and no recovery.
     #[test]
     fn malformed_native_config_recovers_with_a_backup() {
         let dir = tempfile::tempdir().unwrap();
@@ -9801,7 +9801,7 @@ mod tests {
     }
 
     /// The startup read itself, not just the primitive: a corrupt
-    /// `~/.claudex/config.json` must yield defaults from `SettingsSource::read`
+    /// `~/.codeness/config.json` must yield defaults from `SettingsSource::read`
     /// rather than `Err`, because every caller of that method is on the path that
     /// used to abort.
     #[test]
@@ -9834,8 +9834,8 @@ mod tests {
     /// the mistake is in the argument the user just typed.
     ///
     /// The home variables are pinned deliberately: `read_file` sends its backup to
-    /// `claudex_home()/backups`, and `claudex_home()` falls back to the real
-    /// `~/.claudex` when `CLAUDEX_CONFIG_DIR` is unset — so without the guard this
+    /// `codeness_home()/backups`, and `codeness_home()` falls back to the real
+    /// `~/.codeness` when `CODENESS_CONFIG_DIR` is unset — so without the guard this
     /// test would write into the developer's home directory.
     #[test]
     fn corrupt_explicit_settings_file_recovers_but_inline_json_still_errors() {
@@ -9892,8 +9892,8 @@ mod tests {
     /// all of it on drop.
     ///
     /// This is not just tidiness: `read_file` sends a corrupt file's backup to
-    /// `claudex_home()/backups`, so a test that did not pin `CLAUDEX_CONFIG_DIR`
-    /// would write into the developer's real `~/.claudex`. And an inherited
+    /// `codeness_home()/backups`, so a test that did not pin `CODENESS_CONFIG_DIR`
+    /// would write into the developer's real `~/.codeness`. And an inherited
     /// `ANTHROPIC_MODEL` from the developer's shell must never decide the outcome
     /// of a parity assertion (see the memory note on session env vars distorting
     /// parity measurements).
@@ -9903,11 +9903,11 @@ mod tests {
     }
 
     const GUARDED_ENV: &[&str] = &[
-        "CLAUDEX_CONFIG_DIR",
+        "CODENESS_CONFIG_DIR",
         "CLAUDE_CONFIG_DIR",
-        "CLAUDEX_MODEL",
+        "CODENESS_MODEL",
         "ANTHROPIC_MODEL",
-        "CLAUDEX_API_KEY",
+        "CODENESS_API_KEY",
         "ANTHROPIC_API_KEY",
         // Provider-family fallbacks: a developer shell that exports one of
         // these must not turn a "no credential" assertion green.
@@ -9926,10 +9926,10 @@ mod tests {
     ];
 
     impl HomeGuard {
-        fn pin(claudex: &Path, legacy: &Path) -> Self {
+        fn pin(codeness: &Path, legacy: &Path) -> Self {
             let previous = GUARDED_ENV.iter().map(|name| env::var_os(name)).collect();
             unsafe {
-                env::set_var("CLAUDEX_CONFIG_DIR", claudex);
+                env::set_var("CODENESS_CONFIG_DIR", codeness);
                 env::set_var("CLAUDE_CONFIG_DIR", legacy);
                 // A credential is required for `Settings::load` to get past
                 // resolution; nothing here talks to it.
@@ -9937,7 +9937,7 @@ mod tests {
                 for name in GUARDED_ENV {
                     if !matches!(
                         *name,
-                        "CLAUDEX_CONFIG_DIR" | "CLAUDE_CONFIG_DIR" | "ANTHROPIC_API_KEY"
+                        "CODENESS_CONFIG_DIR" | "CLAUDE_CONFIG_DIR" | "ANTHROPIC_API_KEY"
                     ) {
                         env::remove_var(name);
                     }
@@ -9975,9 +9975,9 @@ mod tests {
         unsafe {
             env::remove_var("ANTHROPIC_API_KEY");
         }
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
         let error = Settings::load(&options).unwrap_err().to_string();
-        assert!(error.contains("set CLAUDEX_API_KEY"), "{error}");
+        assert!(error.contains("set CODENESS_API_KEY"), "{error}");
         let settings = Settings::load_for_interactive(&options).unwrap();
         assert_eq!(settings.api_key, "");
     }
@@ -10011,7 +10011,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
 
         // Headless: the stale id stays fatal.
         let error = Settings::load_for_session(&options, false)
@@ -10029,7 +10029,7 @@ mod tests {
         assert_eq!(
             settings.state_dir(),
             home.as_path(),
-            "state root is the claudex home"
+            "state root is the codeness home"
         );
     }
 
@@ -10056,7 +10056,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
 
         let error = Settings::load_for_session(&options, false)
             .expect_err("headless must keep refusing duplicate provider ids")
@@ -10100,7 +10100,7 @@ mod tests {
             "GEMINI_BASE_URL",
             "BEDROCK_BASE_URL",
             "VERTEX_BASE_URL",
-            "CLAUDEX_BASE_URL",
+            "CODENESS_BASE_URL",
         ]);
         let _guard = HomeGuard::pin(&home, &legacy);
         // `CLAUDE_CONFIG_DIR` (pinned to `legacy` by `HomeGuard`) is the fork's
@@ -10108,7 +10108,7 @@ mod tests {
         // absence.
         let corrupt = legacy.join(".credentials.json");
         fs::write(&corrupt, b"{not valid json").unwrap();
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
 
         let error = Settings::load_for_session(&options, false)
             .expect_err("headless must keep refusing a corrupt legacy credential store")
@@ -10130,11 +10130,11 @@ mod tests {
 
     /// The two-root split: for a `--settings` file the settings DOCUMENT root
     /// (`Settings::config_dir`, read-only) is the file's parent, while the
-    /// WRITABLE state root (`Settings::state_dir`) is the claudex home — never
+    /// WRITABLE state root (`Settings::state_dir`) is the codeness home — never
     /// the file's parent nor the process cwd. This is what keeps OAuth refreshes,
-    /// `file-history/` and `plans/` inside `$CLAUDEX_CONFIG_DIR`.
+    /// `file-history/` and `plans/` inside `$CODENESS_CONFIG_DIR`.
     #[test]
-    fn explicit_settings_file_writes_state_to_the_claudex_home_not_the_document_dir() {
+    fn explicit_settings_file_writes_state_to_the_codeness_home_not_the_document_dir() {
         let _serial = process_env_guard();
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -10151,12 +10151,12 @@ mod tests {
         )
         .unwrap();
         let options =
-            Options::try_parse_from(["claudex", "--settings", settings_path.to_str().unwrap()])
+            Options::try_parse_from(["codeness", "--settings", settings_path.to_str().unwrap()])
                 .unwrap();
         let settings = Settings::load_for_interactive(&options).unwrap();
         // The document root follows `--settings` (read side unchanged).
         assert_eq!(settings.config_dir, elsewhere);
-        // The state root does NOT: it is the claudex home.
+        // The state root does NOT: it is the codeness home.
         assert_eq!(settings.state_dir(), home.as_path());
         assert_ne!(settings.state_dir(), settings.config_dir.as_path());
     }
@@ -10165,7 +10165,7 @@ mod tests {
     /// root is the process cwd. The state root must still be the home, so an
     /// inline document never scatters `file-history/` into the working tree.
     #[test]
-    fn inline_settings_writes_state_to_the_claudex_home_not_the_cwd() {
+    fn inline_settings_writes_state_to_the_codeness_home_not_the_cwd() {
         let _serial = process_env_guard();
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -10174,7 +10174,7 @@ mod tests {
         fs::create_dir_all(&legacy).unwrap();
         let _guard = HomeGuard::pin(&home, &legacy);
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--settings",
             r#"{"api_format":"anthropic","model":"fixture-model"}"#,
         ])
@@ -10191,7 +10191,7 @@ mod tests {
 
     /// R3: `model` must flow from the whole merged user chain, at the precedence
     /// the audit measured — legacy `~/.doge/settings.json` < native
-    /// `~/.claudex/config.json` < native `~/.claudex/settings.json`. Legacy reads
+    /// `~/.codeness/config.json` < native `~/.codeness/settings.json`. Legacy reads
     /// `settings.model` from the merged settings
     /// (`src/utils/model/model.ts:86` via `getSettings_DEPRECATED()`), and every
     /// other key already flowed that way through the port — `language` included,
@@ -10206,12 +10206,12 @@ mod tests {
     fn current_provider_model_outranks_settings_model_but_not_cli_model() {
         let _serial = process_env_guard();
         let root = tempfile::tempdir().unwrap();
-        let claudex = root.path().join("claudex");
+        let codeness = root.path().join("codeness");
         let legacy = root.path().join("legacy");
-        fs::create_dir_all(&claudex).unwrap();
+        fs::create_dir_all(&codeness).unwrap();
         fs::create_dir_all(&legacy).unwrap();
         fs::write(
-            claudex.join("config.json"),
+            codeness.join("config.json"),
             serde_json::json!({
                 "current_provider_id":"magpie",
                 "providers":[{
@@ -10224,15 +10224,15 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        fs::write(claudex.join("settings.json"), r#"{"model":"opus[1m]"}"#).unwrap();
-        let _guard = HomeGuard::pin(&claudex, &legacy);
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        fs::write(codeness.join("settings.json"), r#"{"model":"opus[1m]"}"#).unwrap();
+        let _guard = HomeGuard::pin(&codeness, &legacy);
+        let options = Options::try_parse_from(["codeness"]).unwrap();
         assert_eq!(
             Settings::load_for_interactive(&options).unwrap().model,
             "raccoon/sn-fixture",
             "the provider model is re-laid after settings in legacy"
         );
-        let options = Options::try_parse_from(["claudex", "--model", "cli-choice"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--model", "cli-choice"]).unwrap();
         assert_eq!(
             Settings::load_for_interactive(&options).unwrap().model,
             "cli-choice",
@@ -10248,12 +10248,12 @@ mod tests {
     fn keyless_provider_profile_starts_and_resolves_its_model() {
         let _serial = process_env_guard();
         let root = tempfile::tempdir().unwrap();
-        let claudex = root.path().join("claudex");
+        let codeness = root.path().join("codeness");
         let legacy = root.path().join("legacy");
-        fs::create_dir_all(&claudex).unwrap();
+        fs::create_dir_all(&codeness).unwrap();
         fs::create_dir_all(&legacy).unwrap();
         fs::write(
-            claudex.join("config.json"),
+            codeness.join("config.json"),
             serde_json::json!({
                 "current_provider_id": "local",
                 "providers": [{
@@ -10261,19 +10261,19 @@ mod tests {
                     "api_format": "openai",
                     "base_url": "http://127.0.0.1:9/v1",
                     "model": "raccoon/sn-local",
-                    "api_key_env": "CLAUDEX_TEST_UNSET_PROVIDER_KEY"
+                    "api_key_env": "CODENESS_TEST_UNSET_PROVIDER_KEY"
                 }]
             })
             .to_string(),
         )
         .unwrap();
-        let _guard = HomeGuard::pin(&claudex, &legacy);
+        let _guard = HomeGuard::pin(&codeness, &legacy);
         unsafe {
-            env::remove_var("CLAUDEX_TEST_UNSET_PROVIDER_KEY");
-            env::remove_var("CLAUDEX_API_KEY");
+            env::remove_var("CODENESS_TEST_UNSET_PROVIDER_KEY");
+            env::remove_var("CODENESS_API_KEY");
             env::remove_var("OPENAI_API_KEY");
         }
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
         let settings = Settings::load(&options).unwrap();
         assert_eq!(settings.model, "raccoon/sn-local");
         assert_eq!(settings.api_key, "", "a keyless endpoint still starts");
@@ -10325,19 +10325,19 @@ mod tests {
         ];
         for (label, legacy_settings, native_config, user_settings, expected) in cases {
             let root = tempfile::tempdir().unwrap();
-            let claudex = root.path().join("claudex");
+            let codeness = root.path().join("codeness");
             let legacy = root.path().join("legacy");
-            fs::create_dir_all(&claudex).unwrap();
+            fs::create_dir_all(&codeness).unwrap();
             fs::create_dir_all(&legacy).unwrap();
             if let Some(body) = legacy_settings {
                 fs::write(legacy.join("settings.json"), body).unwrap();
             }
-            fs::write(claudex.join("config.json"), native_config.unwrap_or("{}")).unwrap();
+            fs::write(codeness.join("config.json"), native_config.unwrap_or("{}")).unwrap();
             if let Some(body) = user_settings {
-                fs::write(claudex.join("settings.json"), body).unwrap();
+                fs::write(codeness.join("settings.json"), body).unwrap();
             }
-            let _guard = HomeGuard::pin(&claudex, &legacy);
-            let options = Options::try_parse_from(["claudex"]).unwrap();
+            let _guard = HomeGuard::pin(&codeness, &legacy);
+            let options = Options::try_parse_from(["codeness"]).unwrap();
             let settings =
                 Settings::load(&options).unwrap_or_else(|error| panic!("{label}: {error}"));
             assert_eq!(settings.model, expected, "{label}");
@@ -11007,25 +11007,25 @@ mod tests {
     }
 
     /// The audit's repro, end to end: a `settings.json` carrying
-    /// `{"env":{"CLAUDEX_MODEL":…}}` must change the model the resolver picks —
+    /// `{"env":{"CODENESS_MODEL":…}}` must change the model the resolver picks —
     /// the only way "validated and then never applied" shows up to a user. Before
-    /// the fix `Settings::load` errored with `set --model, CLAUDEX_MODEL, or
-    /// model in the Claudex settings file` for exactly this fixture.
+    /// the fix `Settings::load` errored with `set --model, CODENESS_MODEL, or
+    /// model in the CodeNess settings file` for exactly this fixture.
     #[test]
     fn settings_env_model_reaches_provider_resolution() {
         let _serial = process_env_guard();
         let root = tempfile::tempdir().unwrap();
-        let claudex = root.path().join("claudex");
+        let codeness = root.path().join("codeness");
         let legacy = root.path().join("legacy");
-        fs::create_dir_all(&claudex).unwrap();
+        fs::create_dir_all(&codeness).unwrap();
         fs::create_dir_all(&legacy).unwrap();
-        fs::write(claudex.join("config.json"), "{}").unwrap();
-        let paths = SettingsPaths::from_parts(&claudex, &legacy, root.path(), root.path());
+        fs::write(codeness.join("config.json"), "{}").unwrap();
+        let paths = SettingsPaths::from_parts(&codeness, &legacy, root.path(), root.path());
         write_settings(
             &paths.user_settings_file(),
-            serde_json::json!({"env": {"CLAUDEX_MODEL": "env-injected-model"}}),
+            serde_json::json!({"env": {"CODENESS_MODEL": "env-injected-model"}}),
         );
-        let _guard = HomeGuard::pin(&claudex, &legacy);
+        let _guard = HomeGuard::pin(&codeness, &legacy);
         // The apply stage runs *before* resolution — that ordering is the whole
         // point of the wiring request, so the test reproduces it rather than
         // setting the variable by hand.
@@ -11035,7 +11035,7 @@ mod tests {
             &PolicySources::default(),
             &SettingsEnvFilters::from_lookup(|_| None),
         );
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
         let settings =
             Settings::load(&options).expect("settings.env must be able to supply the model");
         assert_eq!(settings.model, "env-injected-model");
@@ -11070,12 +11070,12 @@ mod tests {
         fs::write(&path, "{not-json").unwrap();
         let error = read_oauth_file(dir.path()).unwrap_err().to_string();
         assert!(error.contains("invalid OAuth credentials"), "{error}");
-        assert!(error.contains("claudex auth login"), "{error}");
+        assert!(error.contains("codeness auth login"), "{error}");
 
         fs::write(&path, vec![b'x'; MAX_OAUTH_FILE_BYTES as usize + 1]).unwrap();
         let error = read_oauth_file(dir.path()).unwrap_err().to_string();
         assert!(error.contains("exceeded"), "{error}");
-        assert!(error.contains("claudex auth login"), "{error}");
+        assert!(error.contains("codeness auth login"), "{error}");
     }
 
     #[test]
@@ -11098,7 +11098,7 @@ mod tests {
 
     fn test_paths(root: &Path) -> SettingsPaths {
         SettingsPaths::from_parts(
-            root.join("claudex"),
+            root.join("codeness"),
             root.join("legacy"),
             root.join("project"),
             root.join("managed"),
@@ -11482,7 +11482,7 @@ mod tests {
         );
         assert_eq!(
             paths.user_settings_file(),
-            root.path().join("claudex").join("settings.json")
+            root.path().join("codeness").join("settings.json")
         );
         assert_eq!(
             paths.legacy_user_settings_file(),
@@ -11507,7 +11507,7 @@ mod tests {
         );
         assert_eq!(
             paths.memory_path(MemoryType::User),
-            root.path().join("claudex/CLAUDE.md")
+            root.path().join("codeness/CLAUDE.md")
         );
         assert_eq!(
             paths.memory_path(MemoryType::Project),
@@ -11525,25 +11525,25 @@ mod tests {
             paths.user_memory_files(),
             vec![
                 root.path().join("legacy/CLAUDE.md"),
-                root.path().join("claudex/CLAUDE.md")
+                root.path().join("codeness/CLAUDE.md")
             ]
         );
         assert_eq!(
             paths.user_claude_rules_dir(),
-            root.path().join("claudex/rules")
+            root.path().join("codeness/rules")
         );
         assert_eq!(
             paths.managed_claude_rules_dir(),
             root.path().join("managed/.claude/rules")
         );
-        assert_eq!(paths.backup_dir(), root.path().join("claudex/backups"));
+        assert_eq!(paths.backup_dir(), root.path().join("codeness/backups"));
         assert_eq!(
             paths.legacy_global_config_file(),
             root.path().join("legacy/.claude.json")
         );
         assert_eq!(
             paths.settings_root_for(SettingSource::User),
-            root.path().join("claudex")
+            root.path().join("codeness")
         );
         assert_eq!(
             paths.settings_root_for(SettingSource::Project),
@@ -12240,14 +12240,14 @@ mod tests {
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(
             lines[0],
-            "claudex: invalid settings in --settings: permissions.defaultMode: Invalid value. Expected one of: \"acceptEdits\", \"bypassPermissions\", \"default\", \"dontAsk\", \"plan\""
+            "codeness: invalid settings in --settings: permissions.defaultMode: Invalid value. Expected one of: \"acceptEdits\", \"bypassPermissions\", \"default\", \"dontAsk\", \"plan\""
         );
         assert_eq!(
             lines[1],
-            "claudex: invalid settings in /repo/.claude/settings.json: model: Expected string, received number"
+            "codeness: invalid settings in /repo/.claude/settings.json: model: Expected string, received number"
         );
         assert_eq!(
-            lines[2], "claudex: invalid settings in settings: Expected object, received array",
+            lines[2], "codeness: invalid settings in settings: Expected object, received array",
             "a root-level refusal (empty path) must not print a bare `: ` field slot"
         );
         // Order is the loader's order, not sorted: a user reading top-down should
@@ -13563,7 +13563,7 @@ mod tests {
         // but the settings file behind — not a predictable `settings.json.tmp`
         // that a later reader could mistake for content.
         assert_eq!(
-            stray_files(&paths.claudex_home),
+            stray_files(&paths.codeness_home),
             Vec::<String>::new(),
             "the failed commit left temporary files behind"
         );
@@ -13581,7 +13581,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                stray_files(&paths.claudex_home),
+                stray_files(&paths.codeness_home),
                 Vec::<String>::new(),
                 "the commit must rename its temp away, not copy it"
             );
@@ -13610,10 +13610,10 @@ mod tests {
         use std::os::windows::fs::symlink_file;
         let root = crate::test_support::tempdir();
         let paths = test_paths(root.path());
-        fs::create_dir_all(paths.claudex_home.join("outside")).unwrap();
+        fs::create_dir_all(paths.codeness_home.join("outside")).unwrap();
         let link = paths.user_settings_file();
         let target = paths
-            .claudex_home
+            .codeness_home
             .join("outside")
             .join("shared-settings.json");
         fs::write(&target, "{}\n").unwrap();
@@ -13640,7 +13640,10 @@ mod tests {
             serde_json::json!("through-link"),
             "the write must land on the link's target"
         );
-        assert_eq!(stray_files(&paths.claudex_home), vec!["outside".to_owned()]);
+        assert_eq!(
+            stray_files(&paths.codeness_home),
+            vec!["outside".to_owned()]
+        );
     }
 
     /// A relative link target is resolved against the link's own directory
@@ -13655,8 +13658,8 @@ mod tests {
         let link = paths.user_settings_file();
         // The link's own directory must exist before a relative target resolves
         // against it; `test_paths` does not create it.
-        fs::create_dir_all(&paths.claudex_home).unwrap();
-        fs::write(paths.claudex_home.join("real.json"), "{}\n").unwrap();
+        fs::create_dir_all(&paths.codeness_home).unwrap();
+        fs::write(paths.codeness_home.join("real.json"), "{}\n").unwrap();
         crate::test_support::symlink_file("real.json", &link);
 
         update_settings_for_source(
@@ -13673,7 +13676,7 @@ mod tests {
                 .is_symlink()
         );
         let stored: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths.claudex_home.join("real.json")).unwrap(),
+            &fs::read_to_string(paths.codeness_home.join("real.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(stored["model"], serde_json::json!("relative"));
@@ -13688,9 +13691,9 @@ mod tests {
         use std::os::windows::fs::symlink_file;
         let root = crate::test_support::tempdir();
         let paths = test_paths(root.path());
-        fs::create_dir_all(&paths.claudex_home).unwrap();
+        fs::create_dir_all(&paths.codeness_home).unwrap();
         let link = paths.user_settings_file();
-        let target = paths.claudex_home.join("nowhere.json");
+        let target = paths.codeness_home.join("nowhere.json");
         crate::test_support::symlink_file(&target, &link);
         assert!(!target.exists());
 
@@ -13719,7 +13722,7 @@ mod tests {
     fn settings_update_creates_an_absent_config_home_via_its_call_site() {
         let root = tempfile::tempdir().unwrap();
         let paths = test_paths(root.path());
-        assert!(!paths.claudex_home.exists());
+        assert!(!paths.codeness_home.exists());
         update_settings_for_source(
             &paths,
             SettingSource::User,
@@ -14664,19 +14667,19 @@ mod tests {
         // (`config.ts:1278-1346`) before overwriting a good config. `save_global_config`
         // now does the same: the pre-write bytes land in `<home>/backups`, the
         // write still succeeds, and a fresh file (nothing to back up) writes
-        // without creating a backup directory. `CLAUDEX_CONFIG_DIR` is pinned so
-        // the backup goes to the fixture home, not `~/.claudex`.
+        // without creating a backup directory. `CODENESS_CONFIG_DIR` is pinned so
+        // the backup goes to the fixture home, not `~/.codeness`.
         let _guard = process_env_guard();
         let root = tempfile::tempdir().unwrap();
-        let claudex_home_dir = root.path().join("claudex");
+        let codeness_home_dir = root.path().join("codeness");
         let legacy_home_dir = root.path().join("doge");
-        fs::create_dir_all(&claudex_home_dir).unwrap();
+        fs::create_dir_all(&codeness_home_dir).unwrap();
         fs::create_dir_all(&legacy_home_dir).unwrap();
         let file = root.path().join("elsewhere").join("config.json");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let previous = env::var_os("CLAUDEX_CONFIG_DIR");
+        let previous = env::var_os("CODENESS_CONFIG_DIR");
         unsafe {
-            env::set_var("CLAUDEX_CONFIG_DIR", &claudex_home_dir);
+            env::set_var("CODENESS_CONFIG_DIR", &codeness_home_dir);
         }
         let defaults = default_global_config();
         let original = br#"{"theme":"dark"}"#;
@@ -14689,7 +14692,7 @@ mod tests {
             serde_json::to_string_pretty(&updated).unwrap()
         );
         // Exactly one pre-write backup, holding the original bytes verbatim.
-        let backups: Vec<String> = fs::read_dir(claudex_home_dir.join("backups"))
+        let backups: Vec<String> = fs::read_dir(codeness_home_dir.join("backups"))
             .expect("the pre-write backup directory must exist after an overwrite")
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -14697,7 +14700,7 @@ mod tests {
         assert_eq!(backups.len(), 1, "{backups:?}");
         assert!(backups[0].starts_with("config.json.backup."), "{backups:?}");
         assert_eq!(
-            fs::read(claudex_home_dir.join("backups").join(&backups[0])).unwrap(),
+            fs::read(codeness_home_dir.join("backups").join(&backups[0])).unwrap(),
             original,
             "the pre-write backup must preserve the original bytes verbatim"
         );
@@ -14713,7 +14716,7 @@ mod tests {
         save_global_config(&fresh, &updated, &defaults).unwrap();
         assert!(fresh.is_file());
         assert_eq!(
-            fs::read_dir(claudex_home_dir.join("backups"))
+            fs::read_dir(codeness_home_dir.join("backups"))
                 .unwrap()
                 .count(),
             1,
@@ -14721,8 +14724,8 @@ mod tests {
         );
         unsafe {
             match previous {
-                Some(value) => env::set_var("CLAUDEX_CONFIG_DIR", value),
-                None => env::remove_var("CLAUDEX_CONFIG_DIR"),
+                Some(value) => env::set_var("CODENESS_CONFIG_DIR", value),
+                None => env::remove_var("CODENESS_CONFIG_DIR"),
             }
         }
     }
@@ -14746,7 +14749,7 @@ mod tests {
     }
 
     /// `getClaudeConfigHomeDir()` (`src/utils/envUtils.ts:7-14`) ends with
-    /// `.normalize('NFC')`, so a `CLAUDE_CONFIG_DIR` / `CLAUDEX_CONFIG_DIR`
+    /// `.normalize('NFC')`, so a `CLAUDE_CONFIG_DIR` / `CODENESS_CONFIG_DIR`
     /// spelled in NFD (decomposed: `e` + U+0301) must resolve to the same
     /// directory as its NFC spelling (`é`). Measured against node: the NFD
     /// and NFC spellings are `!==` as strings, but `nfc(nfd) === nfc(nfc)`.
@@ -14926,7 +14929,7 @@ mod tests {
 
     fn startup_paths(root: &std::path::Path) -> SettingsPaths {
         SettingsPaths::from_parts(
-            root.join("claudex"),
+            root.join("codeness"),
             root.join("doge"),
             root.join("project"),
             root.join("managed"),
@@ -14940,14 +14943,14 @@ mod tests {
         settings: Option<&str>,
     ) -> (std::path::PathBuf, SettingsPaths) {
         let root = std::env::temp_dir().join(format!(
-            "claudex-r91-{tag}-{}-{:?}",
+            "codeness-r91-{tag}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("claudex")).unwrap();
+        fs::create_dir_all(root.join("codeness")).unwrap();
         let paths = startup_paths(&root);
-        fs::write(paths.claudex_home.join("config.json"), config).unwrap();
+        fs::write(paths.codeness_home.join("config.json"), config).unwrap();
         if let Some(settings) = settings {
             fs::write(paths.user_settings_file(), settings).unwrap();
         }
@@ -15176,7 +15179,7 @@ mod tests {
     #[test]
     fn startup_migrations_skip_when_the_config_file_is_absent() {
         let root = std::env::temp_dir().join(format!(
-            "claudex-r90-laneB-absent-{}-{:?}",
+            "codeness-r90-laneB-absent-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -15193,21 +15196,21 @@ mod tests {
         assert_eq!(run.stamp_version, None);
         // First launch must not create the file: writing defaults here would
         // pre-empt the startup path that owns that decision.
-        assert!(!paths.claudex_home.join("config.json").exists());
+        assert!(!paths.codeness_home.join("config.json").exists());
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn startup_migrations_stamp_corrupted_backups_with_a_real_clock() {
         let root = std::env::temp_dir().join(format!(
-            "claudex-r6-startup-corrupt-{}-{:?}",
+            "codeness-r6-startup-corrupt-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("claudex")).unwrap();
+        fs::create_dir_all(root.join("codeness")).unwrap();
         let paths = startup_paths(&root);
-        let file = paths.claudex_home.join("config.json");
+        let file = paths.codeness_home.join("config.json");
         fs::write(&file, "{truncated").unwrap();
 
         let run = run_startup_migrations(&paths).unwrap();
@@ -15229,14 +15232,14 @@ mod tests {
     #[test]
     fn a_stamped_config_is_left_byte_identical() {
         let root = std::env::temp_dir().join(format!(
-            "claudex-r90-laneB-stamped-{}-{:?}",
+            "codeness-r90-laneB-stamped-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("claudex")).unwrap();
+        fs::create_dir_all(root.join("codeness")).unwrap();
         let paths = startup_paths(&root);
-        let file = paths.claudex_home.join("config.json");
+        let file = paths.codeness_home.join("config.json");
         // A stamped config that ALSO carries every field the migrators act on:
         // the gate must stop them, not run them.
         let bytes = br#"{
@@ -15260,14 +15263,14 @@ mod tests {
     #[test]
     fn startup_migrations_are_idempotent_and_run_each_migrator_once() {
         let root = std::env::temp_dir().join(format!(
-            "claudex-r90-laneB-idem-{}-{:?}",
+            "codeness-r90-laneB-idem-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("claudex")).unwrap();
+        fs::create_dir_all(root.join("codeness")).unwrap();
         let paths = startup_paths(&root);
-        let file = paths.claudex_home.join("config.json");
+        let file = paths.codeness_home.join("config.json");
         fs::write(
             &file,
             br#"{"numStartups": 3, "theme": "light", "replBridgeEnabled": true}"#,
@@ -15539,21 +15542,21 @@ mod tests {
         let mut config: serde_json::Value =
             serde_json::from_str(r#"{ "cachedChangelog": "notes" }"#).unwrap();
         assert!(migrate_changelog_from_config(
-            &paths.claudex_home,
+            &paths.codeness_home,
             &mut config
         ));
         assert!(config.get("cachedChangelog").is_none());
         let cache =
-            fs::read_to_string(paths.claudex_home.join("cache").join("changelog.md")).unwrap();
+            fs::read_to_string(paths.codeness_home.join("cache").join("changelog.md")).unwrap();
         assert_eq!(cache, "notes");
         // Idempotent: the field is gone, so a second call is a no-op and
         // must not touch the cache file.
         assert!(!migrate_changelog_from_config(
-            &paths.claudex_home,
+            &paths.codeness_home,
             &mut config
         ));
         assert_eq!(
-            fs::read_to_string(paths.claudex_home.join("cache").join("changelog.md")).unwrap(),
+            fs::read_to_string(paths.codeness_home.join("cache").join("changelog.md")).unwrap(),
             "notes"
         );
         let _ = fs::remove_dir_all(&root);
@@ -15565,21 +15568,21 @@ mod tests {
         // and the field is still dropped from the config.
         let (root, paths) =
             migration_home("changelog-wx", r#"{"cachedChangelog": "new notes"}"#, None);
-        fs::create_dir_all(paths.claudex_home.join("cache")).unwrap();
+        fs::create_dir_all(paths.codeness_home.join("cache")).unwrap();
         fs::write(
-            paths.claudex_home.join("cache").join("changelog.md"),
+            paths.codeness_home.join("cache").join("changelog.md"),
             "existing notes",
         )
         .unwrap();
         let mut config: serde_json::Value =
             serde_json::from_str(r#"{"cachedChangelog": "new notes"}"#).unwrap();
         assert!(migrate_changelog_from_config(
-            &paths.claudex_home,
+            &paths.codeness_home,
             &mut config
         ));
         assert!(config.get("cachedChangelog").is_none());
         assert_eq!(
-            fs::read_to_string(paths.claudex_home.join("cache").join("changelog.md")).unwrap(),
+            fs::read_to_string(paths.codeness_home.join("cache").join("changelog.md")).unwrap(),
             "existing notes",
             "create-only write must not overwrite"
         );
@@ -15599,11 +15602,11 @@ mod tests {
             let (root, paths) = migration_home(tag, src, None);
             let mut config: serde_json::Value = serde_json::from_str(src).unwrap();
             assert!(
-                !migrate_changelog_from_config(&paths.claudex_home, &mut config),
+                !migrate_changelog_from_config(&paths.codeness_home, &mut config),
                 "{src}"
             );
             assert!(
-                !paths.claudex_home.join("cache").exists(),
+                !paths.codeness_home.join("cache").exists(),
                 "no cache dir for {src}"
             );
             let _ = fs::remove_dir_all(&root);
@@ -15626,13 +15629,13 @@ mod tests {
         assert!(run.changed, "the changelog migration still writes");
         assert_eq!(run.stamp_version, None);
         let after: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths.claudex_home.join("config.json")).unwrap(),
+            &fs::read_to_string(paths.codeness_home.join("config.json")).unwrap(),
         )
         .unwrap();
         assert!(after.get("cachedChangelog").is_none());
         assert_eq!(after["migrationVersion"], serde_json::json!(11));
         assert_eq!(
-            fs::read_to_string(paths.claudex_home.join("cache").join("changelog.md")).unwrap(),
+            fs::read_to_string(paths.codeness_home.join("cache").join("changelog.md")).unwrap(),
             "stamped notes"
         );
         let _ = fs::remove_dir_all(&root);
@@ -15653,7 +15656,7 @@ mod tests {
         assert_eq!(run.stamp_version, None);
         assert!(run.changed, "ported migrators still run and write");
         let after: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths.claudex_home.join("config.json")).unwrap(),
+            &fs::read_to_string(paths.codeness_home.join("config.json")).unwrap(),
         )
         .unwrap();
         assert!(
@@ -15677,13 +15680,13 @@ mod tests {
         // End-to-end through the startup runner, which is the only place the
         // two migrations are reachable from the CLI.
         let root = std::env::temp_dir().join(format!(
-            "claudex-r92-full-{}-{:?}",
+            "codeness-r92-full-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&root);
         let paths = startup_paths(&root);
-        fs::create_dir_all(&paths.claudex_home).unwrap();
+        fs::create_dir_all(&paths.codeness_home).unwrap();
         // The runner keys the project entry by the canonical git root (this
         // fixture's parent), so compute the same key it will.
         let project_key = project_path_for_config(
@@ -15691,7 +15694,7 @@ mod tests {
             Some(&crate::prompt_memory::canonical_git_root(&paths.cwd)),
         );
         fs::write(
-            paths.claudex_home.join("config.json"),
+            paths.codeness_home.join("config.json"),
             serde_json::json!({
                 "numStartups": 3,
                 "projects": {
@@ -15712,7 +15715,7 @@ mod tests {
         assert_eq!(run.stamp_version, Some(CURRENT_MIGRATION_VERSION));
 
         let after: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(paths.claudex_home.join("config.json")).unwrap(),
+            &fs::read_to_string(paths.codeness_home.join("config.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -15754,16 +15757,16 @@ mod tests {
         // to have no port: `migrateFennecToOpus` (`'ant'`) and
         // `resetAutoModeOptInForDefaultOffer` (`TRANSCRIPT_CLASSIFIER`).
         // This checkout keeps only the Rust tree; a full legacy checkout (the
-        // optional `CLAUDEX_LEGACY_ROOT`) is the only place `src/migrations`
+        // optional `CODENESS_LEGACY_ROOT`) is the only place `src/migrations`
         // exists. Skip the source-pairing half when it is absent rather than
         // failing on a directory this repository does not ship.
-        let legacy_root = std::env::var_os("CLAUDEX_LEGACY_ROOT")
+        let legacy_root = std::env::var_os("CODENESS_LEGACY_ROOT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
         let migrations = legacy_root.join("src").join("migrations");
         if !migrations.is_dir() {
             eprintln!(
-                "skipping legacy migrator pairing: {} is absent (set CLAUDEX_LEGACY_ROOT)",
+                "skipping legacy migrator pairing: {} is absent (set CODENESS_LEGACY_ROOT)",
                 migrations.display()
             );
             return;
@@ -15875,12 +15878,12 @@ mod tests {
     fn startup_config_initialization_creates_the_rust_global_file_once() {
         let root = tempfile::tempdir().unwrap();
         let paths = SettingsPaths::from_parts(
-            root.path().join("claudex"),
+            root.path().join("codeness"),
             root.path().join("doge"),
             root.path(),
             root.path().join("managed"),
         );
-        let file = paths.claudex_home.join(".claude.json");
+        let file = paths.codeness_home.join(".claude.json");
         let backup = paths.backup_dir();
         let initialized = initialize_startup_global_config_at(
             &paths,
@@ -15911,12 +15914,12 @@ mod tests {
     fn startup_config_initialization_preserves_fields_and_backs_up_old_bytes() {
         let root = tempfile::tempdir().unwrap();
         let paths = SettingsPaths::from_parts(
-            root.path().join("claudex"),
+            root.path().join("codeness"),
             root.path().join("doge"),
             root.path(),
             root.path().join("managed"),
         );
-        let file = paths.claudex_home.join(".claude.json");
+        let file = paths.codeness_home.join(".claude.json");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         let original = b"{\"customMarker\":\"preserve-me\"}\n";
         fs::write(&file, original).unwrap();
@@ -16020,8 +16023,8 @@ mod tests {
 
     fn cleanup_paths(root: &Path) -> SettingsPaths {
         let paths = test_paths(root);
-        fs::create_dir_all(paths.claudex_home.parent().unwrap()).unwrap();
-        fs::create_dir_all(&paths.claudex_home).unwrap();
+        fs::create_dir_all(paths.codeness_home.parent().unwrap()).unwrap();
+        fs::create_dir_all(&paths.codeness_home).unwrap();
         fs::create_dir_all(&paths.legacy_home).unwrap();
         paths
     }
@@ -16194,7 +16197,7 @@ mod tests {
         // Errors elsewhere do NOT skip cleanup when the key was never set
         // (legacy's guard is a conjunction): the default 30 still applies.
         let other = cleanup_paths(root.path().join("no-key").as_path());
-        fs::create_dir_all(other.claudex_home.parent().unwrap()).unwrap();
+        fs::create_dir_all(other.codeness_home.parent().unwrap()).unwrap();
         write_settings(
             &other.user_settings_file(),
             serde_json::json!({"apiKeyHelper": 42}),
@@ -16258,7 +16261,7 @@ mod tests {
         .unwrap();
 
         let paths = SettingsPaths {
-            claudex_home: home.clone(),
+            codeness_home: home.clone(),
             legacy_home: dir.path().join("doge"),
             cwd: cwd.clone(),
             managed_dir: dir.path().join("managed"),
@@ -16312,7 +16315,7 @@ mod tests {
         let settings_file = home.join("settings.json");
 
         let paths = SettingsPaths {
-            claudex_home: home.clone(),
+            codeness_home: home.clone(),
             legacy_home: dir.path().join("doge"),
             cwd: cwd.clone(),
             managed_dir: dir.path().join("managed"),
@@ -16347,7 +16350,7 @@ mod tests {
         .unwrap();
 
         let paths = SettingsPaths {
-            claudex_home: home.clone(),
+            codeness_home: home.clone(),
             legacy_home: dir.path().join("doge"),
             cwd: cwd.clone(),
             managed_dir: dir.path().join("managed"),
@@ -16672,7 +16675,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&cwd).unwrap();
         let paths = SettingsPaths::from_parts(
-            home.join("claudex"),
+            home.join("codeness"),
             &home,
             &cwd,
             dir.path().join("managed"),
@@ -16793,7 +16796,7 @@ pub fn update_github_repo_path_mapping(
 ) -> Result<()> {
     let file = paths.legacy_global_config_file();
     let defaults = default_global_config();
-    let backup_dir = paths.claudex_home.join("backups");
+    let backup_dir = paths.codeness_home.join("backups");
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -16891,7 +16894,7 @@ mod managed_env_helpers {
 
     #[test]
     fn managed_env_bare_mode_accepts_env_or_exact_argv() {
-        let bare = vec!["claudex".to_owned(), "--bare".to_owned()];
+        let bare = vec!["codeness".to_owned(), "--bare".to_owned()];
         assert!(is_bare_mode_from(None, &bare));
         assert!(is_bare_mode_from(Some("1"), &[]));
         assert!(is_bare_mode_from(Some(" TRUE "), &[]));
@@ -16899,7 +16902,7 @@ mod managed_env_helpers {
         assert!(!is_bare_mode_from(None, &[]));
         assert!(!is_bare_mode_from(
             None,
-            &["claudex".to_owned(), "--bare=true".to_owned()]
+            &["codeness".to_owned(), "--bare=true".to_owned()]
         ));
     }
 
@@ -17112,7 +17115,7 @@ mod env_platform_tests {
 
 /// Root of Doge's two provider stores: `$CLAUDE_CONFIG_DIR`, else `~/.doge`.
 ///
-/// The Rust-only `CLAUDEX_CONFIG_DIR` does not move this tree: legacy's
+/// The Rust-only `CODENESS_CONFIG_DIR` does not move this tree: legacy's
 /// `getGlobalConfig` reads the Doge/Claude config directory, and mixing the
 /// two would write credentials into a store no Doge front end reads.
 pub fn doge_custom_provider_root() -> Option<PathBuf> {
@@ -17143,7 +17146,7 @@ pub fn write_provider_json(path: &Path, value: &serde_json::Value, secure: bool)
     doge_config::write_json_atomic(path, value, secure)
 }
 
-/// Doge provider CRUD used by `claudex provider`.
+/// Doge provider CRUD used by `codeness provider`.
 pub fn doge_provider_add(name: &str, format: &str, base_url: &str, model: &str) -> Result<()> {
     let root = doge_custom_provider_root()
         .context("cannot locate the Doge provider store (set CLAUDE_CONFIG_DIR)")?;
@@ -17225,7 +17228,7 @@ mod ui_locale_setting_tests {
 
     fn paths(root: &Path) -> SettingsPaths {
         SettingsPaths::from_parts(
-            root.join("claudex-home"),
+            root.join("codeness-home"),
             root.join("doge-home"),
             root.join("project"),
             root.join("managed"),

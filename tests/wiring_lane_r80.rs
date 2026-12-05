@@ -14,8 +14,8 @@
 //!
 //! ## Why these tests drive the real binary
 //!
-//! `Cargo.toml` declares `[[bin]] claudex` and no `[lib]`, so an integration
-//! test cannot `use claudex::mcp::…`. That is the structural fact
+//! `Cargo.toml` declares `[[bin]] codeness` and no `[lib]`, so an integration
+//! test cannot `use codeness::mcp::…`. That is the structural fact
 //! `tests/mcp_lane_r80.rs:9-24` records, and it is also the STRONGER assertion
 //! here: both defects were "the value reached the wrong layer", and only a real
 //! spawn can observe what the child process actually received.
@@ -102,7 +102,7 @@ for line in sys.stdin:
     script
 }
 
-/// What one `claudex mcp list <config>` run printed.
+/// What one `codeness mcp list <config>` run printed.
 struct Listing {
     success: bool,
     stdout: String,
@@ -120,12 +120,12 @@ impl Listing {
     }
 }
 
-/// `claudex mcp list <path>` — the path-based listing that renders the registry's
+/// `codeness mcp list <path>` — the path-based listing that renders the registry's
 /// advertised tools after a real stdio handshake.
 fn list_config(config: &Path, config_home: &Path) -> Listing {
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "list", config.to_str().expect("utf-8 path")])
-        .env("CLAUDEX_CONFIG_DIR", config_home)
+        .env("CODENESS_CONFIG_DIR", config_home)
         .output()
         .expect("mcp list runs");
     Listing {
@@ -201,7 +201,7 @@ fn one_shot_provider() -> (String, mpsc::Receiver<Vec<Value>>, thread::JoinHandl
     (address, receiver, handle)
 }
 
-/// Run `claudex -p` with an explicit argv tail, against a loopback provider, and
+/// Run `codeness -p` with an explicit argv tail, against a loopback provider, and
 /// return `(success, stdout, stderr)`. Used by the `--mcp-config` tests, which
 /// must reach the discovery loop rather than a clap-level parse error.
 ///
@@ -211,10 +211,10 @@ fn one_shot_provider() -> (String, mpsc::Receiver<Vec<Value>>, thread::JoinHandl
 /// thread at process exit.
 fn run_print(dir: &Path, extra: &[&str]) -> (bool, String, String) {
     let (url, _requests, _handle) = one_shot_provider();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         .env_remove("ENABLE_TOOL_SEARCH")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
         .args([
@@ -227,7 +227,7 @@ fn run_print(dir: &Path, extra: &[&str]) -> (bool, String, String) {
         ])
         .args(extra)
         .output()
-        .expect("claudex runs");
+        .expect("codeness runs");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -385,9 +385,9 @@ fn the_stdio_command_field_is_expanded_too() {
         .to_string(),
     )
     .expect("write config");
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "list", config.to_str().expect("utf-8 path")])
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .output()
         .expect("mcp list runs");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -440,7 +440,7 @@ fn a_config_with_no_references_is_untouched() {
 /// DISCRIMINATES: an inline JSON object is accepted, and its server's tool is
 /// advertised. Before this lane the value reached `load_server_configs` as a
 /// filename and the run died with
-/// `claudex: could not read MCP config {mcpServers:{…}}: … (os error 123)`
+/// `codeness: could not read MCP config {mcpServers:{…}}: … (os error 123)`
 /// (measured on the pre-change binary).
 ///
 /// The observable is the `mcp list`-style advertisement through a `-p` run whose
@@ -710,10 +710,10 @@ fn a_later_mcp_config_item_overrides_an_earlier_one() {
 /// observable without the path-based `mcp list` verb (which takes one config).
 fn list_config_from_inline_override(dir: &Path, first: &str, second: &str) -> Listing {
     let (url, requests, handle) = one_shot_provider();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         // Standard mode advertises MCP tools directly rather than deferring them
         // into the ToolSearch pool, which is what makes the description readable
         // from the request (`tests/tools_mcp_preset_fixture.rs:46-55`).
@@ -738,7 +738,7 @@ fn list_config_from_inline_override(dir: &Path, first: &str, second: &str) -> Li
             "hello",
         ])
         .output()
-        .expect("claudex runs");
+        .expect("codeness runs");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let stdout = if output.status.success() {
         let received = requests

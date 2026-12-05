@@ -2116,7 +2116,7 @@ fn worktree_include_pattern_lines(content: &str) -> Vec<String> {
 /// `bridge_debug` documents at `lifecycle.rs:4472-4479`).
 fn worktree_debug(message: &str) {
     if env_flag_debug() {
-        eprintln!("claudex: {message}");
+        eprintln!("codeness: {message}");
     }
 }
 
@@ -2125,7 +2125,7 @@ fn worktree_debug(message: &str) {
 /// (`src/utils/worktree.ts:485-495`) and a symlink failure never aborts the
 /// directory loop (`:125-136`).
 fn worktree_warn(message: &str) {
-    eprintln!("claudex: warning: {message}");
+    eprintln!("codeness: warning: {message}");
 }
 
 /// `git ls-files --others --ignored --exclude-standard` in `repository`: the
@@ -2944,8 +2944,8 @@ fn timestamp() -> u64 {
 // Command handlers: daemon, daemon worker, worktree
 // ---------------------------------------------------------------------------
 //
-// These are the *real* handlers behind `claudex daemon ...` and
-// `claudex worktree ...`. They return a `LifecycleCommandOutcome` (lines for
+// These are the *real* handlers behind `codeness daemon ...` and
+// `codeness worktree ...`. They return a `LifecycleCommandOutcome` (lines for
 // stdout, messages for stderr, an explicit exit code) so the CLI layer only has
 // to print and exit; nothing here writes to the terminal directly, which keeps
 // every branch assertable in tests.
@@ -3048,7 +3048,7 @@ impl DaemonStatus {
     }
 }
 
-/// `claudex daemon <subcommand>`.
+/// `codeness daemon <subcommand>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DaemonCommand {
     Start,
@@ -3220,7 +3220,7 @@ pub fn daemon_stop(lease_path: &Path, grace: Duration) -> Result<DaemonStopOutco
     })
 }
 
-/// A worker the supervisor spawns as `claudex --daemon-worker=<kind> [args...]`.
+/// A worker the supervisor spawns as `codeness --daemon-worker=<kind> [args...]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DaemonWorkerCommand {
     pub kind: String,
@@ -3241,7 +3241,7 @@ pub const DAEMON_WORKER_PROBE: &str = "lifecycle-probe";
 pub const DAEMON_WORKER_BACKGROUND: &str = "background-session";
 pub const KNOWN_DAEMON_WORKERS: [&str; 2] = [DAEMON_WORKER_PROBE, DAEMON_WORKER_BACKGROUND];
 
-/// The worker kinds the foreground supervisor (`claudex daemon start`) spawns.
+/// The worker kinds the foreground supervisor (`codeness daemon start`) spawns.
 ///
 /// The lifecycle probe is registered as the minimal seed worker so `daemon
 /// start` supervises a real child instead of blocking forever with nothing
@@ -3282,7 +3282,7 @@ pub fn run_daemon(
     if let DaemonStatus::Running(info) = daemon_status(&lease_path) {
         return Ok(DaemonStartOutcome::AlreadyRunning(info));
     }
-    let executable = std::env::current_exe().context("could not locate the claudex executable")?;
+    let executable = std::env::current_exe().context("could not locate the codeness executable")?;
     let mut supervisor = DaemonSupervisor::acquire(lease_path, kind)?;
     let pid = supervisor.lease().info().pid;
     for worker in workers {
@@ -3336,7 +3336,7 @@ pub fn run_daemon_worker(
     args: &[String],
     shutdown: &ShutdownController,
 ) -> Result<i32> {
-    let executable = std::env::current_exe().context("could not locate the claudex executable")?;
+    let executable = std::env::current_exe().context("could not locate the codeness executable")?;
     run_daemon_worker_with(&executable, kind, args, shutdown)
 }
 
@@ -3380,7 +3380,7 @@ pub fn run_daemon_worker_with(
     }
 }
 
-/// Dispatch `claudex daemon [status|stop]`. `start` runs in the foreground and
+/// Dispatch `codeness daemon [status|stop]`. `start` runs in the foreground and
 /// is handled by [`run_daemon`], which needs the caller's shutdown controller.
 pub fn daemon_command(
     lease_path: &Path,
@@ -3432,7 +3432,7 @@ pub fn daemon_command(
     }
 }
 
-/// `claudex daemon status` as a printable outcome.
+/// `codeness daemon status` as a printable outcome.
 pub fn daemon_status_outcome(lease_path: &Path) -> LifecycleCommandOutcome {
     match daemon_status(lease_path) {
         DaemonStatus::Running(info) => LifecycleCommandOutcome::ok(vec![
@@ -4165,7 +4165,7 @@ fn log_poll_config_rejected(field: &str, value: u64) {
     // stderr under CLAUDE_DEBUG matches how the rest of this build reports
     // settings-level diagnostics without pulling in the analytics domain.
     if env_flag_debug() {
-        eprintln!("claudex: bridge poll config rejected ({field}={value}), using defaults");
+        eprintln!("codeness: bridge poll config rejected ({field}={value}), using defaults");
     }
 }
 
@@ -4975,7 +4975,7 @@ fn parse_worktree_porcelain(stdout: &str) -> Vec<PathBuf> {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn bridge_debug(message: &str) {
     if env_flag_debug() {
-        eprintln!("claudex: {message}");
+        eprintln!("codeness: {message}");
     }
 }
 
@@ -5372,7 +5372,7 @@ mod tests {
     fn background_registry_round_trips_and_rejects_duplicate_ids() {
         let directory = tempdir().unwrap();
         let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
-        let record = BackgroundSessionRecord::new("job-1", vec!["claudex".into()]).unwrap();
+        let record = BackgroundSessionRecord::new("job-1", vec!["codeness".into()]).unwrap();
         registry.register(&record).unwrap();
         assert_eq!(registry.load("job-1").unwrap(), record);
         assert!(registry.register(&record).is_err());
@@ -6246,10 +6246,10 @@ mod tests {
         };
         run_git(&["init"], directory.path());
         run_git(
-            &["config", "user.email", "claudex@example.invalid"],
+            &["config", "user.email", "codeness@example.invalid"],
             directory.path(),
         );
-        run_git(&["config", "user.name", "Claudex"], directory.path());
+        run_git(&["config", "user.name", "CodeNess"], directory.path());
         fs::write(directory.path().join("README"), "fixture").unwrap();
         run_git(&["add", "README"], directory.path());
         run_git(&["commit", "-m", "initial"], directory.path());
@@ -6452,14 +6452,14 @@ mod tests {
             );
         };
         run_git(&["init"]);
-        run_git(&["config", "user.email", "claudex@example.invalid"]);
-        run_git(&["config", "user.name", "Claudex"]);
+        run_git(&["config", "user.email", "codeness@example.invalid"]);
+        run_git(&["config", "user.name", "CodeNess"]);
         fs::write(directory.join("README"), "fixture").unwrap();
         run_git(&["add", "README"]);
         run_git(&["commit", "-m", "initial"]);
     }
 
-    /// Pins `CLAUDEX_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` (and therefore the
+    /// Pins `CODENESS_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` (and therefore the
     /// settings chain the ported `worktree.symlinkDirectories` read walks) to a
     /// scratch home for the lifetime of a test, under the binary-wide env guard.
     struct PinnedConfigHome {
@@ -6474,7 +6474,7 @@ mod tests {
             let home = crate::test_support::tempdir();
             let mut previous = Vec::new();
             for name in [
-                "CLAUDEX_CONFIG_DIR",
+                "CODENESS_CONFIG_DIR",
                 "CLAUDE_CONFIG_DIR",
                 "HOME",
                 "USERPROFILE",
@@ -6750,7 +6750,7 @@ mod command_tests {
             pid: std::process::id(),
             process_identity: process_identity(std::process::id()).unwrap(),
             started_at: 7,
-            kind: "claudex".into(),
+            kind: "codeness".into(),
         };
         write_lease(&path, &live);
         assert_eq!(daemon_status(&path), DaemonStatus::Running(live.clone()));
@@ -6841,7 +6841,7 @@ mod command_tests {
         let held = DaemonLease::acquire(&path, "holder").unwrap();
         let already = run_daemon(
             &path,
-            "claudex",
+            "codeness",
             &[],
             &stopped_controller(),
             Duration::from_millis(1),
@@ -6852,7 +6852,7 @@ mod command_tests {
 
         let ran = run_daemon(
             &path,
-            "claudex",
+            "codeness",
             &[],
             &requested_controller(ShutdownReason::Interrupt),
             Duration::from_millis(1),
@@ -6992,10 +6992,10 @@ mod command_tests {
         };
         run_git(&["init"], directory.path());
         run_git(
-            &["config", "user.email", "claudex@example.invalid"],
+            &["config", "user.email", "codeness@example.invalid"],
             directory.path(),
         );
-        run_git(&["config", "user.name", "Claudex"], directory.path());
+        run_git(&["config", "user.name", "CodeNess"], directory.path());
         fs::write(directory.path().join("README"), "fixture").unwrap();
         run_git(&["add", "README"], directory.path());
         run_git(&["commit", "-m", "initial"], directory.path());

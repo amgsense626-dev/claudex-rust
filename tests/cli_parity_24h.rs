@@ -4,9 +4,9 @@
 //! `main.rs` — the `--permission-mode` row the hidden `--help-all` page renders,
 //! the help path of the verbs whose legacy fast path is gone from this restored
 //! build, and the `--update` flag form bootstrap now rewrites into the real
-//! `update` subcommand. Every case spawns the real `claudex` binary
-//! (`CARGO_BIN_EXE_claudex`) in an isolated temp cwd/config home with stdin
-//! `/dev/null`, so nothing reads the operator's `~/.claudex` or reaches a
+//! `update` subcommand. Every case spawns the real `codeness` binary
+//! (`CARGO_BIN_EXE_codeness`) in an isolated temp cwd/config home with stdin
+//! `/dev/null`, so nothing reads the operator's `~/.codeness` or reaches a
 //! provider.
 //!
 //! The `--tmux` cases pin legacy's three distinct answers to that bundle of
@@ -70,16 +70,16 @@ fn run(args: &[&str]) -> (Observed, tempfile::TempDir) {
 /// `NODE_ENV=development`.
 fn run_with_env(args: &[&str], envs: &[(&str, &str)]) -> (Observed, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-config"))
-        .env_remove("CLAUDEX_API_KEY")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("NODE_ENV")
         .stdin(Stdio::null())
@@ -89,7 +89,7 @@ fn run_with_env(args: &[&str], envs: &[(&str, &str)]) -> (Observed, tempfile::Te
     }
     let output = command
         .output()
-        .expect("the claudex binary under test runs");
+        .expect("the codeness binary under test runs");
     (
         Observed {
             code: output.status.code(),
@@ -191,7 +191,7 @@ fn update_and_upgrade_help_share_the_registered_usage() {
     );
     for page in [&update.stdout, &upgrade.stdout] {
         assert!(
-            page.contains("Usage: claudex update|upgrade [options]"),
+            page.contains("Usage: codeness update|upgrade [options]"),
             "page: {page}"
         );
         assert!(
@@ -207,7 +207,7 @@ fn update_and_upgrade_help_share_the_registered_usage() {
 
 /// A bare `--update` is rewritten into the `update` subcommand before
 /// classification, so it must reach `update_command`, not the old
-/// `Claudex update is unavailable in this build` fast-path stub.
+/// `CodeNess update is unavailable in this build` fast-path stub.
 /// `NODE_ENV=development` pins the no-network branch (`update.ts:109-116`), so
 /// the case cannot hit a release feed or mutate the isolated config home.
 #[test]

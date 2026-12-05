@@ -23,7 +23,7 @@
 //! No plan file exists yet. You should create your plan at  using the Write tool.
 //! ```
 //!
-//! These tests drive the REAL `claudex` binary against a loopback mock, so
+//! These tests drive the REAL `codeness` binary against a loopback mock, so
 //! "reached" means the bytes are in the request body.
 
 use serde_json::{Value, json};
@@ -151,18 +151,18 @@ fn stop_reply() -> String {
 /// The four provider base URLs, all pinned to the loopback mock: nothing in this
 /// file may reach a real provider.
 const BASE_URL_ENVS: [&str; 4] = [
-    "CLAUDEX_BASE_URL",
+    "CODENESS_BASE_URL",
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
     "GEMINI_BASE_URL",
 ];
 
 fn cli(dir: &Path, url: &str, args: &[&str]) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "lane-r82-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "lane-r82-key")
         .args([
             "--api-format",
             "openai",

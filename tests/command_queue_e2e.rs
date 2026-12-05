@@ -32,7 +32,7 @@
 //!   (the module is a pure state machine: serde/serde_json only, no other
 //!   `crate::` references), so every assertion below runs the exact code the
 //!   turn loop shares with the TUI, not a re-implementation.
-//! * **Layer P (`p_` prefix)** — the shipped `claudex` binary against a
+//! * **Layer P (`p_` prefix)** — the shipped `codeness` binary against a
 //!   loopback fake provider (same spawn pattern as `tests/cli_fixture.rs`).
 //!   No external producer can inject into the in-process `TurnQueue` of a
 //!   headless run (the only production producer is the TUI busy-submit at
@@ -624,11 +624,11 @@ fn cli(
     args: &[&str],
     stdin: Option<&str>,
 ) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .args([
             "--api-format",

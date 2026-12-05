@@ -1,6 +1,6 @@
-# Contributing to Claudex
+# Contributing to CodeNess
 
-This guide covers development setup, coding standards, and the contribution workflow for the Claudex Rust implementation.
+This guide covers development setup, coding standards, and the contribution workflow for the CodeNess Rust implementation.
 
 ## Development Environment
 
@@ -9,7 +9,7 @@ This guide covers development setup, coding standards, and the contribution work
 - **Rust**: 1.98 or later (see `Cargo.toml` for minimum version)
 - **Platform**: Windows only (enforced at compile time)
 - **Test fixtures**: Python 3.8+ with a `python` executable on `PATH`, plus Node 24+ for the native launcher tests. The `py` launcher alone does not satisfy fixtures that declare `"command": "python"`.
-- **Optional historical**: Bun/Node for the retained TypeScript reference sources and `bin/claudex.cjs`; there is no runnable legacy TUI entry point in this checkout.
+- **Optional historical**: Bun/Node for the retained TypeScript reference sources and `bin/codeness.cjs`; there is no runnable legacy TUI entry point in this checkout.
 
 ### Installation
 
@@ -19,7 +19,7 @@ rustup update stable
 
 # Clone the repository
 git clone https://github.com/amgsense626-dev/claudex-rust.git
-cd claudex
+cd codeness
 
 # Build the project
 cargo build --locked
@@ -53,7 +53,7 @@ cargo install --path .
 ## Project Structure
 
 ```
-claudex/
+codeness/
 ├── rust/                    # Rust source files (flat, no src/ subdirectory)
 │   ├── main.rs             # Entry point and main orchestration
 │   ├── bootstrap.rs        # Early classification and dispatch
@@ -118,9 +118,9 @@ Example:
 ///
 /// Resolution order (highest to lowest precedence):
 /// 1. CLI arguments
-/// 2. `CLAUDEX_*` environment variables
+/// 2. `CODENESS_*` environment variables
 /// 3. Explicit config file (`--settings`)
-/// 4. Default config (`~/.claudex/config.json`)
+/// 4. Default config (`~/.codeness/config.json`)
 ///
 /// # Errors
 ///
@@ -190,7 +190,7 @@ fn test_restore_session() {
 
 From PowerShell or Command Prompt on Windows, the helper runs Cargo from the checkout and returns its exit code. For a TUI change, use `scripts\test.bat unit tty` for the binary's TUI unit tests and `scripts\test.bat integration tui_pty_acceptance` for the Windows terminal acceptance suite. Without a filter, `unit` runs all binary unit tests and `integration` runs all integration targets.
 
-`python` must be on `PATH` for the PTY acceptance suite (prompt/transcript editor handoff and terminal copy/clipboard cases), permission-prompt tests, and many MCP fixtures. Node 24+ must be on `PATH` because `cargo test --locked` runs `tests\package_launcher_fixture.rs`; run the launcher-only suite with `node --test tests\package_launcher.test.cjs`. If Cargo uses a custom target directory or target triple, set `CLAUDEX_BINARY` before invoking `bin\claudex.cjs`, or pass the binary explicitly to `scripts\tui_snapshots.bat`.
+`python` must be on `PATH` for the PTY acceptance suite (prompt/transcript editor handoff and terminal copy/clipboard cases), permission-prompt tests, and many MCP fixtures. Node 24+ must be on `PATH` because `cargo test --locked` runs `tests\package_launcher_fixture.rs`; run the launcher-only suite with `node --test tests\package_launcher.test.cjs`. If Cargo uses a custom target directory or target triple, set `CODENESS_BINARY` before invoking `bin\codeness.cjs`, or pass the binary explicitly to `scripts\tui_snapshots.bat`.
 
 ```bash
 # All tests
@@ -218,7 +218,7 @@ scripts\test.bat serial tools::worktree_session
 
 #### Clean Windows Test Environment
 
-Tests that resolve model names, effort, fast mode, or credentials read the process environment. A desktop host that injects `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, `DOGE_*`, or `MAX_THINKING_TOKENS` variables (for example `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, `CLAUDE_CODE_DISABLE_FAST_MODE=1`, or `CLAUDE_CODE_EFFORT_LEVEL=max`) will make unrelated tests fail before the product code runs. Remove those variables for a representative run; do not print their values, and never put a real token in a command, script, or repository.
+Tests that resolve model names, effort, fast mode, or credentials read the process environment. A desktop host that injects `CLAUDE_*`, `ANTHROPIC_*`, `CODENESS_*`, `OPENAI_*`, `DOGE_*`, or `MAX_THINKING_TOKENS` variables (for example `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, `CLAUDE_CODE_DISABLE_FAST_MODE=1`, or `CLAUDE_CODE_EFFORT_LEVEL=max`) will make unrelated tests fail before the product code runs. Remove those variables for a representative run; do not print their values, and never put a real token in a command, script, or repository.
 
 ```powershell
 # Remove host-injected variables for this PowerShell session only.
@@ -231,11 +231,11 @@ $hostInjected = @(
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'OPENAI_API_KEY',
-  'CLAUDEX_API_KEY',
-  'CLAUDEX_API_FORMAT',
-  'CLAUDEX_BASE_URL',
-  'CLAUDEX_MODEL',
-  'CLAUDEX_CONFIG_DIR',
+  'CODENESS_API_KEY',
+  'CODENESS_API_FORMAT',
+  'CODENESS_BASE_URL',
+  'CODENESS_MODEL',
+  'CODENESS_CONFIG_DIR',
   'DOGE_API_KEY',
   'MAX_THINKING_TOKENS'
 )
@@ -244,18 +244,9 @@ foreach ($name in $hostInjected) {
 }
 ```
 
-For a fresh home/config/data root without touching your normal profile, use the Python wrapper from the checkout (Python 3.8+):
-
-```powershell
-py -3 -I scripts\test_with_temp_home.py --bin claudex
-py -3 -I scripts\test_with_temp_home.py --bin claudex -- --test-threads=1
-```
-
-The wrapper forwards only Windows system/compiler paths and the toolchain selection; provider credentials, URLs, Git settings, and proxy credentials are not forwarded. It is a convenience for trusted developer tests, not a sandbox.
-
 #### Serial Test Groups
 
-Some suites use process-global state (current directory, environment, background task registry, hook stores, error ring) or loopback sockets and must run one at a time. Use `scripts\test.bat serial [filter]` (equivalent to `cargo test --locked --bin claudex [filter] -- --test-threads=1`) or keep them in a serial CI lane.
+Some suites use process-global state (current directory, environment, background task registry, hook stores, error ring) or loopback sockets and must run one at a time. Use `scripts\test.bat serial [filter]` (equivalent to `cargo test --locked --bin codeness [filter] -- --test-threads=1`) or keep them in a serial CI lane.
 
 | Filter | Why serial |
 | --- | --- |
@@ -288,7 +279,7 @@ The timing-sensitive tests called out in the changelog are the session-index war
 ```powershell
 cargo install cargo-nextest --locked
 cargo nextest run --locked --all-features
-cargo nextest run --locked --all-features -E 'binary(claudex)'
+cargo nextest run --locked --all-features -E 'binary(codeness)'
 scripts\nextest.bat unit
 ```
 
@@ -297,16 +288,16 @@ Nextest matches the full Rust test path, so a typo in an override silently leave
 ```powershell
 # Each command should list the named test (and no other test). No test output
 # means the filter does not match the compiled test path.
-cargo nextest list --locked --all-features -E "binary(claudex) and test(=commands::tests::status_text_delegates_to_its_own_cwd_lookup)"
-cargo nextest list --locked --all-features -E "binary(claudex) and test(=tools::shell_tools::tests::background_command_survives_the_call_and_its_output_file_grows)"
-cargo nextest list --locked --all-features -E "binary(claudex) and test(=tools::shell_tools::tests::task_stop_kills_a_background_shell_and_the_output_stops_growing)"
-cargo nextest list --locked --all-features -E "binary(claudex) and test(=tools::shell_tools::tests::run_in_background_spawns_a_registered_task)"
+cargo nextest list --locked --all-features -E "binary(codeness) and test(=commands::tests::status_text_delegates_to_its_own_cwd_lookup)"
+cargo nextest list --locked --all-features -E "binary(codeness) and test(=tools::shell_tools::tests::background_command_survives_the_call_and_its_output_file_grows)"
+cargo nextest list --locked --all-features -E "binary(codeness) and test(=tools::shell_tools::tests::task_stop_kills_a_background_shell_and_the_output_stops_growing)"
+cargo nextest list --locked --all-features -E "binary(codeness) and test(=tools::shell_tools::tests::run_in_background_spawns_a_registered_task)"
 
 # Run just one grouped test under nextest.
-cargo nextest run --locked --all-features -E "binary(claudex) and test(=commands::tests::status_text_delegates_to_its_own_cwd_lookup)"
+cargo nextest run --locked --all-features -E "binary(codeness) and test(=commands::tests::status_text_delegates_to_its_own_cwd_lookup)"
 
 # Same test through libtest, one thread, exact path.
-cargo test --locked --bin claudex -- --exact --test-threads=1 commands::tests::status_text_delegates_to_its_own_cwd_lookup
+cargo test --locked --bin codeness -- --exact --test-threads=1 commands::tests::status_text_delegates_to_its_own_cwd_lookup
 ```
 
 `scripts\nextest.bat` clears the same host-injected variables as CI and removes stale ConPTY scratch before running. `scripts\nextest.bat clean` only removes scratch. Do not add `retries` to make a red group green; reproduce the failure with one thread first.
@@ -317,10 +308,10 @@ Nextest groups only serialise the tests assigned to that group. The status test 
 
 The checked-in frames are `tests\golden\fast100\tui_<screen>_<cols>x<rows>.txt` for the `main`, `model`, and `config` screens at 80x24 and 120x30, plus the `tui_snapshots.json` manifest. They are captured from a real Windows pseudo-console by `tests\fast100_tui_snapshots.py`, which runs one child at a time; never parallelise captures.
 
-Prerequisites: Windows with ConPTY, Python 3.8+, and a built `claudex.exe`. The `scripts\tui_snapshots.bat` wrapper clears host-injected provider variables and picks `target\release\claudex.exe`, then `target\debug\claudex.exe`, unless you pass a binary path explicitly.
+Prerequisites: Windows with ConPTY, Python 3.8+, and a built `codeness.exe`. The `scripts\tui_snapshots.bat` wrapper clears host-injected provider variables and picks `target\release\codeness.exe`, then `target\debug\codeness.exe`, unless you pass a binary path explicitly.
 
 ```powershell
-cargo build --locked --release --bin claudex
+cargo build --locked --release --bin codeness
 
 # Verify only. Captures every screen/size, compares the visible grid, and
 # leaves the goldens untouched. Exit 0 = all match, 1 = mismatch/missing
@@ -330,10 +321,10 @@ scripts\tui_snapshots.bat check
 # Regenerate after an intended rendering change. This OVERWRITES the .txt
 # frames and tui_snapshots.json; inspect the diff and commit only reviewed
 # captures.
-scripts\tui_snapshots.bat generate target\release\claudex.exe
+scripts\tui_snapshots.bat generate target\release\codeness.exe
 
 # Iterate on one screen/size before touching all six frames.
-scripts\tui_snapshots.bat check target\release\claudex.exe --screen model --cols 80
+scripts\tui_snapshots.bat check target\release\codeness.exe --screen model --cols 80
 ```
 
 `check` runs the driver with `--check` and compares only the grid after the `---` header separator. The header records the host binary path, exit status, and byte counts and is intentionally ignored. A mismatch prints a unified diff to stdout and writes the fresh capture, header included, to `target\fast100-tui\actual\tui_<screen>_<cols>x<rows>.txt`. Raw console bytes go to `target\fast100-tui\`. A missing golden is reported as `golden missing` and fails the check; it is never created by `check`.
@@ -407,7 +398,7 @@ Fixes #456
 - [ ] Code builds without warnings (`cargo build`)
 - [ ] All tests pass (`cargo test`)
 - [ ] Process-global, loopback, or timing-sensitive tests pass in `scripts\test.bat serial`
-- [ ] Grouped run passes with `scripts\nextest.bat unit` (or `cargo nextest run ... -E 'binary(claudex)'`)
+- [ ] Grouped run passes with `scripts\nextest.bat unit` (or `cargo nextest run ... -E 'binary(codeness)'`)
 - [ ] TUI layout changes pass `scripts\tui_snapshots.bat check`
 - [ ] Integration tests added for new features
 
@@ -648,7 +639,7 @@ cargo publish
 
 - **Questions**: Open a [Discussion](https://github.com/amgsense626-dev/claudex-rust/discussions)
 - **Bugs**: Open an [Issue](https://github.com/amgsense626-dev/claudex-rust/issues)
-- **Security**: Email security@claudex.example (DO NOT open public issues)
+- **Security**: Email security@codeness.example (DO NOT open public issues)
 
 ## License
 
@@ -656,4 +647,4 @@ By contributing, you agree that your contributions will be licensed under the sa
 
 ---
 
-Thank you for contributing to Claudex! 🦀
+Thank you for contributing to CodeNess! 🦀

@@ -5,13 +5,13 @@
 //!
 //! | service | exercised here | status |
 //! |---|---|---|
-//! | OAuth token refresh (`auth login --refresh-token`) | real `claudex.exe` → local mock `/v1/oauth/token`; request shape, 400 error text, 15 s timeout | wire-tested |
-//! | admin requests + utilization (`/extra-usage`, Team non-billing) | real `claudex.exe -p "/extra-usage"` → local mock `/api/oauth/usage` and three `admin_requests` endpoints | wire-tested |
+//! | OAuth token refresh (`auth login --refresh-token`) | real `codeness.exe` → local mock `/v1/oauth/token`; request shape, 400 error text, 15 s timeout | wire-tested |
+//! | admin requests + utilization (`/extra-usage`, Team non-billing) | real `codeness.exe -p "/extra-usage"` → local mock `/api/oauth/usage` and three `admin_requests` endpoints | wire-tested |
 //! | voice STT | the `voice_stream` protocol client exists (`rust/voice`), but there is no microphone capture, so `/voice` still only toggles `voiceEnabled`; driven against a loopback listener that is never answered and never connected | wire-tested (no socket) / capture absent |
-//! | teleport | both halves of the credential gate are driven through real `claudex.exe --teleport` (no bearer; bearer without an org UUID) and prove no socket is opened; the 401-is-one-attempt and 15 s legs are wire-tested in `rust/teleport.rs` against loopback, which a `tests/` target cannot reach (no `[lib]`, and the headless host hardcodes its base at `rust/main.rs:850`) | gate wire-tested, transport wire-tested in-module |
+//! | teleport | both halves of the credential gate are driven through real `codeness.exe --teleport` (no bearer; bearer without an org UUID) and prove no socket is opened; the 401-is-one-attempt and 15 s legs are wire-tested in `rust/teleport.rs` against loopback, which a `tests/` target cannot reach (no `[lib]`, and the headless host hardcodes its base at `rust/main.rs:850`) | gate wire-tested, transport wire-tested in-module |
 //! | remote MCP OAuth | `OAuthFetch` seam is driven by `rust/mcp.rs` in-module loopback tests | seam-tested in `rust/mcp.rs`, not re-driven here |
 //!
-//! Every process pins `CLAUDEX_CONFIG_DIR`, `HOME`, `USERPROFILE` and
+//! Every process pins `CODENESS_CONFIG_DIR`, `HOME`, `USERPROFILE` and
 //! `CLAUDE_CONFIG_DIR` to a temporary tree, scrubs provider/credential/proxy
 //! variables, and points the OAuth API base at a dead loopback port. An
 //! accidental fall-through therefore fails locally instead of reaching a real
@@ -271,10 +271,10 @@ const SCRUBBED: &[&str] = &[
 ];
 
 fn isolated_command(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(home)
-        .env("CLAUDEX_CONFIG_DIR", home.join("config"))
+        .env("CODENESS_CONFIG_DIR", home.join("config"))
         .env("CLAUDE_CONFIG_DIR", home.join("legacy"))
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -350,7 +350,7 @@ fn oauth_refresh_posts_legacy_fields_to_the_configured_endpoint_and_persists_the
     let stored = std::fs::read_to_string(home.path().join("config/oauth.json")).unwrap();
     let stored: Value = serde_json::from_str(&stored).unwrap();
     assert_eq!(
-        stored["claudexCredential"]["protection"],
+        stored["codenessCredential"]["protection"],
         "dpapi-current-user"
     );
     assert!(!stored.to_string().contains("fixture-access"), "{stored}");
@@ -954,7 +954,7 @@ fn write_voice_oauth_record(home: &Path) {
 }
 
 /// The user-source settings document the CLI writes. Both spellings are
-/// checked because the harness pins `CLAUDEX_CONFIG_DIR` to `home/config`,
+/// checked because the harness pins `CODENESS_CONFIG_DIR` to `home/config`,
 /// while a resolution regression would land it at the `HOME` root instead; a
 /// missing file is reported with every candidate path.
 fn read_user_settings(home: &Path) -> Value {
@@ -986,7 +986,7 @@ fn voice_toggle_persists_the_setting_and_opens_no_socket() {
     let probe = NoCallProbe::start();
 
     let enable = isolated_command(home.path())
-        .env("CLAUDEX_VOICE_ALLOWED", "1")
+        .env("CODENESS_VOICE_ALLOWED", "1")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("CLAUDE_CODE_OAUTH_API_BASE_URL", probe.base_url.as_str())
         .args(["-p", "/voice"])
@@ -1018,7 +1018,7 @@ fn voice_toggle_persists_the_setting_and_opens_no_socket() {
     );
 
     let disable = isolated_command(home.path())
-        .env("CLAUDEX_VOICE_ALLOWED", "1")
+        .env("CODENESS_VOICE_ALLOWED", "1")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("CLAUDE_CODE_OAUTH_API_BASE_URL", probe.base_url.as_str())
         .args(["-p", "/voice"])
@@ -1116,7 +1116,7 @@ fn teleport_refuses_without_credentials_before_any_request() {
 //     `const`, not injectable) trips after one attempt.
 //
 // Neither can be copied here, and the reasons are structural:
-//   * `Cargo.toml` declares `[[bin]] claudex` and no `[lib]`, so an
+//   * `Cargo.toml` declares `[[bin]] codeness` and no `[lib]`, so an
 //     integration target cannot name `crate::teleport` or `fetch_session`.
 //     Same wall, same argument as `tests/mcp_large_output_fixture.rs:7-22`.
 //   * `#[path = "../rust/teleport.rs"] mod teleport;` does not compile: the

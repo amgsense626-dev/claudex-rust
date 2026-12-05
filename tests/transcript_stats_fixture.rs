@@ -7,8 +7,8 @@
 //!
 //! ## The two-half chain, and why each half lives where it does
 //!
-//! `rust/*.rs` are modules of the `claudex` BINARY (`Cargo.toml` declares a
-//! `[[bin]]` with no `[lib]`), so an integration test CANNOT `use claudex::…` to
+//! `rust/*.rs` are modules of the `codeness` BINARY (`Cargo.toml` declares a
+//! `[[bin]]` with no `[lib]`), so an integration test CANNOT `use codeness::…` to
 //! call the Rust port — the same structural fact
 //! `tests/memory_file_wiring_fixture.rs` records for its subject. So the halves
 //! split by what each can reach:
@@ -54,13 +54,13 @@ use std::process::{Command, Stdio};
 /// Found via `git --git-common-dir`, which names mainline's `.git` from any
 /// worktree. A parent-directory walk cannot work here: a lane lives at
 /// `E:/agent/doge-lanes/<lane>` and mainline at `E:/agent/doge-code-main`, so no
-/// ancestor of the former contains the latter. `CLAUDEX_LEGACY_ROOT` overrides.
+/// ancestor of the former contains the latter. `CODENESS_LEGACY_ROOT` overrides.
 fn legacy_root() -> PathBuf {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_ROOT") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_ROOT") {
         let candidate = PathBuf::from(&from_env);
         assert!(
             is_legacy_tree(&candidate),
-            "CLAUDEX_LEGACY_ROOT={} is not a legacy tree (needs \
+            "CODENESS_LEGACY_ROOT={} is not a legacy tree (needs \
              src/utils/attribution.ts and node_modules/zod)",
             candidate.display()
         );
@@ -89,7 +89,7 @@ fn legacy_root() -> PathBuf {
     assert!(
         is_legacy_tree(&root),
         "{} is not a legacy tree (needs src/utils/attribution.ts and \
-         node_modules/zod). Set CLAUDEX_LEGACY_ROOT to the checkout that has \
+         node_modules/zod). Set CODENESS_LEGACY_ROOT to the checkout that has \
          them — a lane worktree tracks src/ but never had bun install run in it.",
         root.display()
     );
@@ -124,14 +124,14 @@ fn git_program() -> std::ffi::OsString {
 /// On this box `bun` on PATH is a POSIX sh shim (`~/AppData/Roaming/npm/bun`) with
 /// a `.cmd` beside it, and neither is spawnable by `CreateProcess` — so
 /// `Command::new("bun")` fails. The real binary is one `node_modules` hop below the
-/// shim's own directory. `CLAUDEX_LEGACY_BUN` overrides; a `bun.exe` directly on
+/// shim's own directory. `CODENESS_LEGACY_BUN` overrides; a `bun.exe` directly on
 /// PATH wins otherwise.
 fn bun_program() -> PathBuf {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_BUN") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_BUN") {
         let candidate = PathBuf::from(&from_env);
         assert!(
             candidate.is_file(),
-            "CLAUDEX_LEGACY_BUN={candidate:?} is not a file"
+            "CODENESS_LEGACY_BUN={candidate:?} is not a file"
         );
         return candidate;
     }
@@ -158,7 +158,7 @@ fn bun_program() -> PathBuf {
     }
     panic!(
         "no spawnable bun found on PATH (a POSIX sh shim is not one). Set \
-         CLAUDEX_LEGACY_BUN to bun.exe — the live-legacy half of this fixture is \
+         CODENESS_LEGACY_BUN to bun.exe — the live-legacy half of this fixture is \
          not optional, because a differential test that declines to differentiate \
          reports a false green."
     )
@@ -245,7 +245,7 @@ fn replay() -> Vec<(String, Answer)> {
     // A fresh probe root per run: the driver writes the synthetic config home and
     // one transcript file per row into it, and reuses nothing from a previous run.
     let probe_root = std::env::temp_dir().join(format!(
-        "claudex-transcript-stats-live-{}",
+        "codeness-transcript-stats-live-{}",
         std::process::id()
     ));
     std::fs::create_dir_all(&probe_root).expect("the probe root is creatable");

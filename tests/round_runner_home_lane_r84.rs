@@ -29,19 +29,19 @@ impl Fixture {
         let work = root.path().join("work");
         fs::create_dir(&work).unwrap();
         fs::create_dir(root.path().join("tmp")).unwrap();
-        seed_session(&home.join(".claudex"));
+        seed_session(&home.join(".codeness"));
         Self { root, home, work }
     }
 
     fn default_root(&self) -> PathBuf {
-        self.home.join(".claudex")
+        self.home.join(".codeness")
     }
 
     fn run(&self, config: Option<&Path>) -> (Output, Vec<Value>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let mut cli = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_codeness"));
         cli.env_clear();
         if let Some(windows) = std::env::var_os("SystemRoot") {
             cli.env("SystemRoot", &windows)
@@ -64,15 +64,15 @@ impl Fixture {
             )
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
-            .env("CLAUDEX_API_KEY", "loopback-fixture-key")
-            .env("CLAUDEX_BASE_URL", &url)
+            .env("CODENESS_API_KEY", "loopback-fixture-key")
+            .env("CODENESS_BASE_URL", &url)
             .env("ANTHROPIC_BASE_URL", &url)
             .env("OPENAI_BASE_URL", &url)
             .env("HTTP_PROXY", "http://127.0.0.1:1")
             .env("HTTPS_PROXY", "http://127.0.0.1:1")
             .env("ALL_PROXY", "http://127.0.0.1:1")
             .env("NO_PROXY", "127.0.0.1")
-            .env("CLAUDEX_MAX_RETRIES", "0")
+            .env("CODENESS_MAX_RETRIES", "0")
             .env("API_TIMEOUT_MS", "15000")
             .args([
                 "--api-format",
@@ -92,7 +92,7 @@ impl Fixture {
                 PROMPT,
             ]);
         if let Some(config) = config {
-            cli.env("CLAUDEX_CONFIG_DIR", config);
+            cli.env("CODENESS_CONFIG_DIR", config);
         }
 
         thread::scope(|scope| {
@@ -117,7 +117,7 @@ impl Fixture {
                     }
                 }
             });
-            let output = cli.output().expect("run the Cargo-built claudex");
+            let output = cli.output().expect("run the Cargo-built codeness");
             drop(stop);
             (output, provider.join().unwrap())
         })

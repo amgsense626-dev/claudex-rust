@@ -25,7 +25,7 @@ if ($groups.Count -eq 0) {
 
 Push-Location $root
 try {
-    $listing = @(& $Cargo test --locked --all-features --bin claudex -- --list 2>&1)
+    $listing = @(& $Cargo test --locked --all-features --bin codeness -- --list 2>&1)
     if ($LASTEXITCODE -ne 0) {
         $listing | Write-Host
         Write-Error "cargo test --list failed with exit code $LASTEXITCODE"

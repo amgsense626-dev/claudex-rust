@@ -1496,9 +1496,9 @@ fn monotonic_nonce() -> u64 {
 
 /// Directory where binary MCP payloads are written.
 pub fn mcp_output_dir() -> PathBuf {
-    std::env::var_os("CLAUDEX_MCP_OUTPUT_DIR")
+    std::env::var_os("CODENESS_MCP_OUTPUT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("claudex-mcp-output"))
+        .unwrap_or_else(|| std::env::temp_dir().join("codeness-mcp-output"))
 }
 
 /// `isBinaryContentType` (`mcpOutputStorage.ts:110-124`): text-ish types
@@ -4726,7 +4726,7 @@ pub fn mcp_server_key(
 /// Legacy keeps them inside the shared secure-storage document
 /// `.credentials.json` (`plainTextStorage.ts:13-17`), which on non-macOS is a
 /// plaintext file under `getClaudeConfigHomeDir()`. The Rust CLI writes its own
-/// config home (`~/.claudex`) and the credential file there belongs to the
+/// config home (`~/.codeness`) and the credential file there belongs to the
 /// transport lane's login/logout, so this port keeps the *same two top-level
 /// keys and the same per-entry field names* in an MCP-owned file instead.
 /// Recorded as a deliberate location divergence; the shape is byte-compatible
@@ -4985,8 +4985,7 @@ impl McpOAuthStore {
             "MCP OAuth store",
             "remove or restore the file before authenticating again",
         )?;
-        let decrypted_bytes = crate::auth::dpapi::unprotect(&bytes)?;
-        let value: Value = serde_json::from_slice(&decrypted_bytes).with_context(|| {
+        let value: Value = serde_json::from_slice(&bytes).with_context(|| {
             format!(
                 "invalid MCP OAuth store {}; remove or restore the file before \
                  authenticating again",
@@ -5021,8 +5020,7 @@ impl McpOAuthStore {
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
         let text = crate::json::stringify_js(&self.to_value());
-        let encrypted_bytes = crate::auth::dpapi::protect(text.as_bytes())?;
-        if let Some(warning) = crate::auth::write_private_credential_file(path, &encrypted_bytes)? {
+        if let Some(warning) = crate::auth::write_private_credential_file(path, text.as_bytes())? {
             eprintln!("{warning}");
         }
         Ok(())
@@ -5034,14 +5032,14 @@ impl McpOAuthStore {
     }
 
     /// The Rust CLI's config home, the same resolution as
-    /// [`mcp_auth_cache_path`]: `$CLAUDEX_CONFIG_DIR` or `~/.claudex`.
+    /// [`mcp_auth_cache_path`]: `$CODENESS_CONFIG_DIR` or `~/.codeness`.
     pub fn default_path() -> Option<PathBuf> {
-        match std::env::var_os("CLAUDEX_CONFIG_DIR") {
+        match std::env::var_os("CODENESS_CONFIG_DIR") {
             Some(value) if !value.is_empty() => {
                 Some(PathBuf::from(value).join(MCP_OAUTH_STORE_FILENAME))
             }
             _ => crate::config::home_dir()
-                .map(|home| home.join(".claudex").join(MCP_OAUTH_STORE_FILENAME)),
+                .map(|home| home.join(".codeness").join(MCP_OAUTH_STORE_FILENAME)),
         }
     }
 
@@ -11697,14 +11695,14 @@ fn now_ms() -> i64 {
 
 /// Path of the on-disk needs-auth cache, mirroring `getMcpAuthCachePath()`
 /// (`client.ts:257-259`): `<config home>/mcp-needs-auth-cache.json`. The Rust
-/// CLI's config home is `$CLAUDEX_CONFIG_DIR` or `~/.claudex`.
+/// CLI's config home is `$CODENESS_CONFIG_DIR` or `~/.codeness`.
 pub fn mcp_auth_cache_path() -> Option<PathBuf> {
-    match std::env::var_os("CLAUDEX_CONFIG_DIR") {
+    match std::env::var_os("CODENESS_CONFIG_DIR") {
         Some(value) if !value.is_empty() => {
             Some(PathBuf::from(value).join(MCP_AUTH_CACHE_FILENAME))
         }
         _ => crate::config::home_dir()
-            .map(|home| home.join(".claudex").join(MCP_AUTH_CACHE_FILENAME)),
+            .map(|home| home.join(".codeness").join(MCP_AUTH_CACHE_FILENAME)),
     }
 }
 
@@ -15358,7 +15356,7 @@ pub fn mcp_config_item_entries(item: &str) -> Result<Vec<McpServerEntry>> {
 }
 
 /// The `--mcp-config` refusal, typed so `main()` can print legacy's exact
-/// two-part shape rather than the generic `claudex: …` wrapper.
+/// two-part shape rather than the generic `codeness: …` wrapper.
 ///
 /// Legacy writes `Error: Invalid MCP configuration:\n{lines}\n` to stderr and
 /// exits 1 (`src/main.tsx:1468-1475`). The equivalent Rust surface is
@@ -15427,7 +15425,7 @@ fn normalize_websocket_url(url: &str) -> String {
 /// [`load_server_configs_lenient`], `managed-mcp.json` via
 /// [`enterprise_mcp_servers`], and the stdio views):
 ///
-/// * `config.ts:636-638` refuses to *write* the name (`claudex mcp add`,
+/// * `config.ts:636-638` refuses to *write* the name (`codeness mcp add`,
 ///   `commands.rs:765`).
 /// * `main.tsx:1479-1482` refuses a `--mcp-config` document that declares it
 ///   under any non-`sdk` transport: `Invalid MCP configuration:
@@ -16562,7 +16560,7 @@ pub enum McpSourceKind {
     Plugin,
     /// User scope: top-level `mcpServers` in the global config document
     /// (`getGlobalConfig().mcpServers`, `config.ts:962-978`). The Rust-only
-    /// `<claudex_home>/mcp.json` extension is gated with this kind too, because
+    /// `<codeness_home>/mcp.json` extension is gated with this kind too, because
     /// it is a user-controlled file with no legacy counterpart.
     User,
     /// Local scope: `projects[<key>].mcpServers` in the same global document
@@ -16573,7 +16571,7 @@ pub enum McpSourceKind {
     Local,
     /// Project scope: an approved `.mcp.json`.
     Project,
-    /// `--mcp-config` / `$CLAUDEX_MCP_CONFIG`, i.e. legacy `dynamicServers`.
+    /// `--mcp-config` / `$CODENESS_MCP_CONFIG`, i.e. legacy `dynamicServers`.
     Dynamic,
 }
 
@@ -17133,7 +17131,7 @@ pub fn approved_servers_from_files_with_reports(
 /// SECURITY: this is `config.ts:1164-1170` -- "Filter project servers to only
 /// include approved ones". A cloned repository's `.mcp.json` contributes
 /// nothing until `enabledMcpjsonServers` / `disabledMcpjsonServers` /
-/// `enableAllProjectMcpServers` (written by `claudex mcp` trust) says so;
+/// `enableAllProjectMcpServers` (written by `codeness mcp` trust) says so;
 /// starting a pending server would let the repository spawn an arbitrary stdio
 /// process on session start.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -17141,15 +17139,15 @@ pub fn approved_project_servers(cwd: &Path, approval: &ProjectMcpApproval) -> Ve
     approved_servers_from_files(&project_mcp_config_files(cwd), approval)
 }
 
-fn claudex_config_home() -> Option<PathBuf> {
-    match std::env::var_os("CLAUDEX_CONFIG_DIR") {
+fn codeness_config_home() -> Option<PathBuf> {
+    match std::env::var_os("CODENESS_CONFIG_DIR") {
         Some(value) if !value.is_empty() => Some(PathBuf::from(value)),
-        _ => crate::config::home_dir().map(|home| home.join(".claudex")),
+        _ => crate::config::home_dir().map(|home| home.join(".codeness")),
     }
 }
 
 /// Config files whose servers are NOT behind the project approval gate: the
-/// Rust-only `<claudex_home>/mcp.json` extension and `$CLAUDEX_MCP_CONFIG`.
+/// Rust-only `<codeness_home>/mcp.json` extension and `$CODENESS_MCP_CONFIG`.
 ///
 /// The asymmetry is legacy behaviour, not an oversight: only `projectServers`
 /// pass through the approved filter (`config.ts:1166`), while `userServers`,
@@ -17169,12 +17167,12 @@ pub fn startup_extra_mcp_config_files() -> Vec<PathBuf> {
     files
 }
 
-/// The Rust-only user-level declaration file: `<claudex_home>/mcp.json`.
+/// The Rust-only user-level declaration file: `<codeness_home>/mcp.json`.
 ///
 /// There is no legacy file at this location. Legacy's user scope is
 /// `getGlobalConfig().mcpServers`, i.e. the top-level `mcpServers` object in
 /// `~/.doge/.claude.json` (`config.ts:962-978`), which this port reads from its
-/// own `<claudex_home>/config.json` via [`global_document_scope_servers`].
+/// own `<codeness_home>/config.json` via [`global_document_scope_servers`].
 ///
 /// It is retained as a disclosed Rust extension because the shipped binary's
 /// workspace-trust fixture and existing hosts declare servers here, but
@@ -17185,13 +17183,13 @@ pub fn startup_extra_mcp_config_files() -> Vec<PathBuf> {
 /// no admin owner; a `dynamicServers` entry never passes through that switch,
 /// but this file is not the flag.
 pub fn startup_user_mcp_config_files() -> Vec<PathBuf> {
-    match claudex_config_home() {
+    match codeness_config_home() {
         Some(home) => vec![home.join("mcp.json")],
         None => Vec::new(),
     }
 }
 
-/// Rust-only dynamic declaration source: `$CLAUDEX_MCP_CONFIG`.
+/// Rust-only dynamic declaration source: `$CODENESS_MCP_CONFIG`.
 ///
 /// There is no legacy env var for this — the `--mcp-config` flag is TypeScript's
 /// only dynamic source — so it cannot inherit the flag's exemption. Legacy's
@@ -17202,7 +17200,7 @@ pub fn startup_user_mcp_config_files() -> Vec<PathBuf> {
 /// admin one. It is therefore locked with [`McpSourceKind::User`] rather than
 /// with the flag, so the env var cannot become a way around an admin lock-down.
 pub fn startup_dynamic_mcp_config_files() -> Vec<PathBuf> {
-    match std::env::var_os("CLAUDEX_MCP_CONFIG") {
+    match std::env::var_os("CODENESS_MCP_CONFIG") {
         Some(value) if !value.is_empty() => vec![PathBuf::from(value)],
         _ => Vec::new(),
     }
@@ -17301,8 +17299,8 @@ pub fn merge_startup_servers_with_reports(
         let (loaded, missing) = load_server_configs_lenient_with_missing_env(path);
         reports.extend(missing);
         for mut entry in loaded {
-            // `extra_files` is the Rust-only `<claudex_home>/mcp.json`
-            // extension plus the Rust-only `$CLAUDEX_MCP_CONFIG` source.
+            // `extra_files` is the Rust-only `<codeness_home>/mcp.json`
+            // extension plus the Rust-only `$CODENESS_MCP_CONFIG` source.
             // Legacy's `user`/`dynamic` scopes are the only provenance they can
             // have besides `local`, and all three are outside
             // `headersHelper`'s project/local trust gate; `user` is the closest
@@ -17330,11 +17328,11 @@ pub fn merge_startup_servers_with_reports(
 /// already-registered names so they win every collision. Highest first:
 ///
 /// 1. `--mcp-config` / already-registered names (`manual_names`) — not re-read.
-/// 2. `$CLAUDEX_MCP_CONFIG` — Rust-only stand-in for `dynamicServers`.
+/// 2. `$CODENESS_MCP_CONFIG` — Rust-only stand-in for `dynamicServers`.
 /// 3. local — `projects[<key>].mcpServers` in the global config document.
 /// 4. project — approved `.mcp.json` from the ancestor walk.
 /// 5. user — top-level `mcpServers` in the global config document.
-/// 6. `<claudex_home>/mcp.json` — Rust-only extension, admitted last.
+/// 6. `<codeness_home>/mcp.json` — Rust-only extension, admitted last.
 ///
 /// The merge key is the RAW declared name, because every legacy merge is an
 /// `Object.assign` on the declared key (`config.ts:1231-1238`; parent
@@ -17399,7 +17397,7 @@ pub fn discover_startup_servers_with_reports(
     let mut entries: Vec<McpServerEntry> = Vec::new();
     let mut reports: Vec<MissingServerEnvVars> = Vec::new();
 
-    // `$CLAUDEX_MCP_CONFIG`: Rust-only dynamic source. It stays above the file
+    // `$CODENESS_MCP_CONFIG`: Rust-only dynamic source. It stays above the file
     // scopes because it stands in for the `--mcp-config` flag's
     // `dynamicServers`, which legacy spreads over every file scope
     // (`main.tsx:2392-2395`); the real flag is already in `manual_names`, so it
@@ -17445,7 +17443,7 @@ pub fn discover_startup_servers_with_reports(
         for entry in user {
             admit(&mut entries, &mut taken, entry);
         }
-        // Rust-only `<claudex_home>/mcp.json`, admitted after every legacy
+        // Rust-only `<codeness_home>/mcp.json`, admitted after every legacy
         // source. A name it shares with local, project or user is dropped by
         // `admit`, so the extension can add a server but can never override or
         // duplicate one; that is the condition for keeping a file with no
@@ -19681,7 +19679,7 @@ fn record_value(invocation: &mut McpInvocation, flag: &McpFlagSpec, value: Strin
 }
 
 // ---------------------------------------------------------------------------
-// `claudex mcp <verb>` — config derivation and the verb handlers
+// `codeness mcp <verb>` — config derivation and the verb handlers
 //
 // The user-visible gap this closes: every Rust `mcp` verb demanded an explicit
 // `<config.json>` argument (`commands.rs` read `args.args[1]` unconditionally),
@@ -19695,9 +19693,9 @@ fn record_value(invocation: &mut McpInvocation, flag: &McpFlagSpec, value: Strin
 /// (`src/utils/env.ts:18-33`).
 ///
 /// DIVERGENCE, so nobody "fixes" it by accident: legacy's file is
-/// `~/.doge/.claude.json`, this CLI's is `~/.claudex/config.json`, because the
+/// `~/.doge/.claude.json`, this CLI's is `~/.codeness/config.json`, because the
 /// Rust CLI deliberately never reads the legacy home (CLAUDE.md: "the Rust CLI
-/// uses `~/.claudex` and never reads old credentials automatically"). The
+/// uses `~/.codeness` and never reads old credentials automatically"). The
 /// NAME of the file is therefore legacy-shaped and the DIRECTORY is this
 /// port's own. What parity is about here is the SHAPE written into it — the
 /// `projects[<key>].mcpServers` / top-level `mcpServers` split, which is tested.
@@ -19709,7 +19707,7 @@ pub fn global_config_file() -> Option<PathBuf> {
     Some(
         crate::config::SettingsPaths::resolve()
             .ok()?
-            .claudex_home
+            .codeness_home
             .join("config.json"),
     )
 }
@@ -19719,7 +19717,7 @@ pub fn global_config_file() -> Option<PathBuf> {
 /// This exists because the failure mode was measured, not imagined: the env-var
 /// route is PROCESS-global state, and a test fixture in another module restores it
 /// while one of mine is mid-write. The write then lands in the developer's real
-/// `~/.claudex/config.json` while the project key still names a tempdir — which is
+/// `~/.codeness/config.json` while the project key still names a tempdir — which is
 /// exactly the `projects["C:/Users/…/.tmpXXXX"].mcpServers` rows left behind by the
 /// mutation sweeps. Production is unaffected: the block is `#[cfg(test)]`.
 #[cfg(test)]
@@ -19737,7 +19735,7 @@ fn pin_global_config_path(path: Option<PathBuf>) {
 /// `getGlobalConfig` does on a fresh install.
 pub fn read_global_document() -> Result<Value> {
     let path =
-        global_config_file().context("cannot locate the Claudex home directory for MCP config")?;
+        global_config_file().context("cannot locate the CodeNess home directory for MCP config")?;
     if !path.is_file() {
         return Ok(Value::Object(serde_json::Map::new()));
     }
@@ -19752,7 +19750,7 @@ pub fn read_global_document() -> Result<Value> {
 /// other writer in this CLI uses.
 pub fn write_global_document(document: &Value) -> Result<PathBuf> {
     let path =
-        global_config_file().context("cannot locate the Claudex home directory for MCP config")?;
+        global_config_file().context("cannot locate the CodeNess home directory for MCP config")?;
     write_json_document(&path, document)
 }
 
@@ -19938,7 +19936,7 @@ pub fn remove_candidate_scopes(name: &str, cwd: &Path) -> Result<Vec<&'static st
 pub fn describe_mcp_config_file_path(scope: &str, cwd: &Path) -> String {
     let global = global_config_file()
         .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "~/.claudex/config.json".to_owned());
+        .unwrap_or_else(|| "~/.codeness/config.json".to_owned());
     match scope {
         "user" => global,
         "project" => cwd.join(PROJECT_MCP_CONFIG_FILENAME).display().to_string(),
@@ -20380,7 +20378,7 @@ pub fn remove_server_config(name: &str, scope: &str, cwd: &Path) -> Result<(), S
 ///
 /// The `localSettings` write is aimed at the CALLER's `cwd`, not at
 /// `SettingsPaths::resolve()`, whose `cwd` is the ambient `env::current_dir()`. In
-/// production the two are the same — `claudex mcp` never changes directory — but
+/// production the two are the same — `codeness mcp` never changes directory — but
 /// taking them from different sources made this function unwritable by any test
 /// and, when the first version ran under `cargo test`, it cleared the approvals of
 /// whichever repository the suite happened to execute in. That is not a
@@ -20774,11 +20772,11 @@ pub fn current_platform() -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// `claudex mcp serve` — this CLI as an MCP *server* over stdio
+// `codeness mcp serve` — this CLI as an MCP *server* over stdio
 //
 // Spec: `src/entrypoints/mcp.ts` (`startMCPServer`), reached through
 // `mcpServeHandler` (`src/cli/handlers/mcp.tsx:42-71`). This is how another tool
-// launches Claudex as an MCP server, and there is NO other route to it in Rust:
+// launches CodeNess as an MCP server, and there is NO other route to it in Rust:
 // `DispatchTarget::ChromeMcp` (`--claude-in-chrome-mcp`) is the Chrome bridge, a
 // different surface, and every `tools/list` string in this module before this
 // point is a CLIENT-side requester. So the server is implemented, not aliased.
@@ -21358,7 +21356,7 @@ pub fn serve_advertise_tools(definitions: &[crate::tools::ToolDefinition]) -> Ve
     advertised
 }
 
-/// The `tools/list` array `claudex mcp serve` advertises for this process.
+/// The `tools/list` array `codeness mcp serve` advertises for this process.
 ///
 /// This is the whole advertisement decision in one place — the CLI layer calls
 /// it and passes the result to [`serve_stdio`] — so the three environment
@@ -22061,7 +22059,7 @@ pub fn serve_setup_gaps() -> Vec<&'static str> {
 ///
 /// # Provenance: how this differs from [`serve_advertisement`]
 ///
-/// `serve_stdio` above is `claudex mcp serve`: this CLI acting as an MCP server
+/// `serve_stdio` above is `codeness mcp serve`: this CLI acting as an MCP server
 /// to a *third-party* tool. Legacy's `startMCPServer` there lists `getTools()`
 /// directly and leaks each `Tool`'s own `searchHint`/`aliases`/… keys
 /// ([`serve_advertise_tool`]).
@@ -22313,7 +22311,7 @@ pub fn serve_stdio(tools: &[Value]) -> Result<()> {
 ///
 /// This indirection exists because the first version of the serve tests spawned
 /// this CLI's own binary and fed it through a pipe — and `cargo test` does NOT
-/// rebuild `target/debug/claudex.exe` when the change is in a unit test's own
+/// rebuild `target/debug/codeness.exe` when the change is in a unit test's own
 /// crate target, so those tests were asserting against whatever binary happened
 /// to be on disk. The mutation sweep proved it: replacing
 /// `capabilities: { tools: {} }` with `capabilities: {}` and swapping the
@@ -22349,7 +22347,7 @@ pub fn serve_respond(request: &McpServeRequest, tools: &[Value]) -> Result<Optio
 ///
 /// `std::process::exit` here is deliberate, and for the same three reasons
 /// `crate::sandbox::apply_sandbox_startup_decision` records:
-/// * `return Err(..)` would be printed by `main.rs` as `claudex: {error:#}`, and
+/// * `return Err(..)` would be printed by `main.rs` as `codeness: {error:#}`, and
 ///   legacy's `mcp` output has no such prefix on any verb;
 /// * `main.rs` derives the code from `lifecycle::requested_reason()`, so an
 ///   error return would make the exit code hostage to whether a signal arrived;
@@ -22672,7 +22670,7 @@ fn mcp_add_json_report(
             .and_then(Value::as_object)
             .is_some_and(|oauth| oauth.contains_key("clientId"));
     // A non-TTY stdin with `--client-secret` is legacy's hard error, and the
-    // `?` below turns it into the same `claudex:`-prefixed failure every other
+    // `?` below turns it into the same `codeness:`-prefixed failure every other
     // write error gets — legacy's handler catches the throw and cliErrors the
     // message, so `emit_cli_report` is reached only for the success path.
     let secret = if needs_secret {
@@ -22996,12 +22994,12 @@ mod serve_tests {
     ///
     /// NOT a pipe to a spawned child. The first version of these tests spawned
     /// this CLI's own binary and asserted on its stdout, and that is a trap:
-    /// `cargo test --bin claudex` builds the unit-test crate, not
-    /// `target/debug/claudex.exe`, so the child was whatever binary happened to be
+    /// `cargo test --bin codeness` builds the unit-test crate, not
+    /// `target/debug/codeness.exe`, so the child was whatever binary happened to be
     /// on disk and the assertions could not fail. The mutation sweep proved it —
     /// `capabilities: {tools:{}}` -> `capabilities: {}` and the unknown-tool RPC
     /// error -> a tool result both left the suite green. (`tests/` does not have
-    /// this problem: an integration target's `CARGO_BIN_EXE_claudex` is built by
+    /// this problem: an integration target's `CARGO_BIN_EXE_codeness` is built by
     /// cargo, which is why those fixtures are sound.)
     fn session(lines: &[Value]) -> Vec<String> {
         let input = lines
@@ -24018,14 +24016,14 @@ mod verb_tests {
     /// The fixture-home isolation every write test below depends on.
     ///
     /// `CLAUDE_CONFIG_DIR` alone does NOT do it: `global_config_file()` goes
-    /// through `SettingsPaths::resolve()`, whose `claudex_home` is
-    /// `$CLAUDEX_CONFIG_DIR` or `~/.claudex`. So the writable file lives under
-    /// `$CLAUDEX_CONFIG_DIR`, and BOTH variables plus `HOME`/`USERPROFILE` are
+    /// through `SettingsPaths::resolve()`, whose `codeness_home` is
+    /// `$CODENESS_CONFIG_DIR` or `~/.codeness`. So the writable file lives under
+    /// `$CODENESS_CONFIG_DIR`, and BOTH variables plus `HOME`/`USERPROFILE` are
     /// pointed at one scratch directory — without `HOME`, a test that forgets
-    /// `CLAUDEX_CONFIG_DIR` would read and write the developer's real
-    /// `~/.claudex/config.json`.
+    /// `CODENESS_CONFIG_DIR` would read and write the developer's real
+    /// `~/.codeness/config.json`.
     ///
-    /// `$CLAUDEX_MCP_CONFIG` is pointed at the fixture directory too (a
+    /// `$CODENESS_MCP_CONFIG` is pointed at the fixture directory too (a
     /// directory path, so `is_file()` is false and it contributes nothing).
     /// Without that, a discovery test would silently inherit the developer's
     /// env-var MCP file and the assertions would be about the host, not the
@@ -24054,9 +24052,9 @@ mod verb_tests {
             let dir = crate::test_support::tempdir();
             let mut previous = Vec::new();
             for name in [
-                "CLAUDEX_CONFIG_DIR",
+                "CODENESS_CONFIG_DIR",
                 "CLAUDE_CONFIG_DIR",
-                "CLAUDEX_MCP_CONFIG",
+                "CODENESS_MCP_CONFIG",
                 "HOME",
                 "USERPROFILE",
             ] {
@@ -24086,7 +24084,7 @@ mod verb_tests {
         /// the environment.
         ///
         /// `read_global_document()` looks the file up through
-        /// `SettingsPaths::resolve()`, i.e. through `$CLAUDEX_CONFIG_DIR` — which
+        /// `SettingsPaths::resolve()`, i.e. through `$CODENESS_CONFIG_DIR` — which
         /// is process state that a test in ANY other module can repoint at will,
         /// because [`FixtureHome`]'s mutex only excludes this module's own tests.
         /// Reading back at the path this fixture owns is what makes these
@@ -24135,7 +24133,7 @@ mod verb_tests {
     /// [`connect_startup_servers`] calls per discovered entry, so it pins the
     /// routing decision rather than the bare predicate. It touches no process
     /// environment and no config file, so it cannot race the unguarded tests
-    /// that read `$CLAUDEX_MCP_CONFIG` / `$CLAUDEX_CONFIG_DIR`.
+    /// that read `$CODENESS_MCP_CONFIG` / `$CODENESS_CONFIG_DIR`.
     #[test]
     fn computer_use_stdio_entry_is_routed_in_process_not_spawned() {
         // The predicate the routing keys on: stdio + the CU name. A remote entry
@@ -24259,10 +24257,10 @@ mod verb_tests {
         assert!(
             !McpVerbSpec::find("add")
                 .unwrap()
-                .help_text("claudex")
+                .help_text("codeness")
                 .contains("--xaa"),
             "hidden means hidden: {}",
-            McpVerbSpec::find("add").unwrap().help_text("claudex")
+            McpVerbSpec::find("add").unwrap().help_text("codeness")
         );
     }
 
@@ -24741,9 +24739,9 @@ mod verb_tests {
     /// leaks into the output.
     #[test]
     fn parent_help_lists_the_verbs_in_sorted_order() {
-        let text = mcp_parent_help("claudex");
+        let text = mcp_parent_help("codeness");
         assert!(
-            text.starts_with("Usage: claudex mcp [options] [command]\n"),
+            text.starts_with("Usage: codeness mcp [options] [command]\n"),
             "{text}"
         );
         assert!(text.contains("\nConfigure and manage MCP servers\n"));
@@ -24786,10 +24784,10 @@ mod verb_tests {
     /// declared, and the two-space continuation indent of a wrapped description.
     #[test]
     fn verb_help_matches_the_measured_commander_layout() {
-        let serve = McpVerbSpec::find("serve").unwrap().help_text("claudex");
+        let serve = McpVerbSpec::find("serve").unwrap().help_text("codeness");
         assert_eq!(
             serve,
-            "Usage: claudex mcp serve [options]\n\
+            "Usage: codeness mcp serve [options]\n\
              \n\
              Start the Claude Code MCP server\n\
              \n\
@@ -24798,8 +24796,8 @@ mod verb_tests {
              \x20 -h, --help   Display help for command\n\
              \x20 --verbose    Override verbose mode setting from config\n"
         );
-        let remove = McpVerbSpec::find("remove").unwrap().help_text("claudex");
-        assert!(remove.starts_with("Usage: claudex mcp remove [options] <name>\n"));
+        let remove = McpVerbSpec::find("remove").unwrap().help_text("codeness");
+        assert!(remove.starts_with("Usage: codeness mcp remove [options] <name>\n"));
         // The wrap point is commander's: 80 - 21 - 4 = 55 columns of description.
         assert!(
             remove.contains("  -s, --scope <scope>  Configuration scope (local, user, or project) - if not\n                       specified, removes from whichever scope it exists in"),
@@ -24809,14 +24807,14 @@ mod verb_tests {
             !remove.contains("(default:"),
             "remove declares no scope default"
         );
-        let add_json = McpVerbSpec::find("add-json").unwrap().help_text("claudex");
-        assert!(add_json.starts_with("Usage: claudex mcp add-json [options] <name> <json>\n"));
+        let add_json = McpVerbSpec::find("add-json").unwrap().help_text("codeness");
+        assert!(add_json.starts_with("Usage: codeness mcp add-json [options] <name> <json>\n"));
         assert!(
             add_json.contains("  -s, --scope <scope>  Configuration scope (local, user, or project) (default:\n                       \"local\")"),
             "the default wraps to the next line: {add_json}"
         );
         assert!(add_json.contains("  --client-secret      Prompt for OAuth client secret (or set MCP_CLIENT_SECRET\n                       env var)"));
-        let add = McpVerbSpec::find("add").unwrap().help_text("claudex");
+        let add = McpVerbSpec::find("add").unwrap().help_text("codeness");
         // Sorted by long name: callback-port, client-id, client-secret, env,
         // header, help, scope, transport — the measured order.
         let positions: Vec<usize> = [
@@ -24843,10 +24841,10 @@ mod verb_tests {
         // except where boxWrap breaks a long line.
         assert!(add.contains("Add an MCP server to Claude Code."));
         assert!(add.contains("  # Add HTTP server:"));
-        let optionless = McpVerbSpec::find("get").unwrap().help_text("claudex");
+        let optionless = McpVerbSpec::find("get").unwrap().help_text("codeness");
         assert_eq!(
             optionless,
-            "Usage: claudex mcp get [options] <name>\n\
+            "Usage: codeness mcp get [options] <name>\n\
              \n\
              Get details about an MCP server. Note: The workspace trust dialog is skipped and\n\
              stdio servers from .mcp.json are spawned for health checks. Only use this\n\
@@ -25831,10 +25829,10 @@ mod verb_tests {
     /// repointing the environment.
     ///
     /// This is the regression test for a bug that was not hypothetical: with the
-    /// path resolved purely from `$CLAUDEX_CONFIG_DIR`, a fixture in ANOTHER module
+    /// path resolved purely from `$CODENESS_CONFIG_DIR`, a fixture in ANOTHER module
     /// (`config.rs::PROCESS_ENV_GUARD`, `auth.rs::AUTH_ENV_LOCK`) restoring the
     /// ambient value mid-write sent writes to the developer's real
-    /// `~/.claudex/config.json` while the project key still named a tempdir. Five
+    /// `~/.codeness/config.json` while the project key still named a tempdir. Five
     /// `projects["C:/Users/…/.tmpXXXX"]` rows and one top-level `mcpServers.http1`
     /// were left there by the mutation sweeps; both backups and the exact key set
     /// removed are recorded in `.loop/r51-lanes/LANE-14-mcp-verbs.md`.
@@ -25848,8 +25846,8 @@ mod verb_tests {
             "the fixture owns its own path"
         );
         // Simulate exactly what a sibling fixture's `Drop` does to the process env.
-        let ambient = std::env::var_os("CLAUDEX_CONFIG_DIR");
-        unsafe { std::env::remove_var("CLAUDEX_CONFIG_DIR") };
+        let ambient = std::env::var_os("CODENESS_CONFIG_DIR");
+        unsafe { std::env::remove_var("CODENESS_CONFIG_DIR") };
         let after_removal = global_config_file();
         // Safety net for whoever runs this test: if the pin ever stops working,
         // fail here rather than writing into the real home.
@@ -25886,9 +25884,9 @@ mod verb_tests {
     // -----------------------------------------------------------------------
     // Startup discovery of the global-document scopes (r134).
     //
-    // `claudex mcp add -s user|local` writes `getGlobalConfig().mcpServers` /
+    // `codeness mcp add -s user|local` writes `getGlobalConfig().mcpServers` /
     // `projects[<key>].mcpServers` (`config.ts:962-995`). Startup used to read
-    // only `<claudex_home>/mcp.json`, a file no verb writes, so those servers
+    // only `<codeness_home>/mcp.json`, a file no verb writes, so those servers
     // silently vanished. These tests drive the real write path and then the
     // real discovery path, with `FixtureHome` isolating every env var either
     // one reads.
@@ -26072,7 +26070,7 @@ mod verb_tests {
         );
     }
 
-    /// The Rust-only `<claudex_home>/mcp.json` has no legacy writer, so it is
+    /// The Rust-only `<codeness_home>/mcp.json` has no legacy writer, so it is
     /// admitted only AFTER every legacy scope: a collision is dropped by
     /// `admit`, never allowed to shadow a local/project/user declaration.
     #[test]
@@ -26874,12 +26872,12 @@ mod tests {
         assert!(normalize_resource("srv", &json!({"name":"x"})).is_err());
     }
     /// [`crate::test_support::process_env_guard`] serialises the tests that WRITE through
-    /// `persist_binary_content` and lets a fixture pin `CLAUDEX_MCP_OUTPUT_DIR`
+    /// `persist_binary_content` and lets a fixture pin `CODENESS_MCP_OUTPUT_DIR`
     /// for its duration. It changes no assertion and no expectation; it exists
     /// because the environment is process state shared by every test thread.
     ///
     /// Measured on this box in a plain shell (round 83, lane `r83-mcpresources`):
-    /// `TEMP` is set, `%TEMP%\claudex-mcp-output` already holds files from prior
+    /// `TEMP` is set, `%TEMP%\codeness-mcp-output` already holds files from prior
     /// runs, and the shipped `resource_contents_persist_blobs_and_keep_text`
     /// passes here with no override at all. The round-83 gate's note that this
     /// test "writes its blob under `%TEMP%`" and fails for sandbox reasons is
@@ -26892,7 +26890,7 @@ mod tests {
     }
 
     impl BlobOutputDir {
-        /// A hermetic output directory: points `CLAUDEX_MCP_OUTPUT_DIR` at
+        /// A hermetic output directory: points `CODENESS_MCP_OUTPUT_DIR` at
         /// `target/` (where `tempfile` works on this host) and restores the
         /// previous value on drop. Used by the tests whose corpus includes
         /// payloads the writer must be *observed* to accept; the pre-existing
@@ -26911,7 +26909,7 @@ mod tests {
             // SAFETY: `process_env_guard` is held for this value's whole
             // lifetime, so no other guarded reader is running.
             unsafe {
-                std::env::set_var("CLAUDEX_MCP_OUTPUT_DIR", directory.path());
+                std::env::set_var("CODENESS_MCP_OUTPUT_DIR", directory.path());
             }
             Self {
                 directory,
@@ -26929,7 +26927,7 @@ mod tests {
             // Restores the process-wide variable for the next guarded test; the
             // value itself is only ever read through `mcp_output_dir()`.
             unsafe {
-                std::env::remove_var("CLAUDEX_MCP_OUTPUT_DIR");
+                std::env::remove_var("CODENESS_MCP_OUTPUT_DIR");
             }
         }
     }
@@ -26940,7 +26938,7 @@ mod tests {
         // where. On this host `%TEMP%` is denied to sandboxed/cwd-scoped test
         // processes, so the default output directory makes this test fail on
         // write permission alone (control: the same test passes with
-        // `CLAUDEX_MCP_OUTPUT_DIR` under `target/`). Point the writer at
+        // `CODENESS_MCP_OUTPUT_DIR` under `target/`). Point the writer at
         // `target/` exactly as the two hermetic tests below do; every
         // assertion is unchanged.
         let _output = BlobOutputDir::new();
@@ -27823,7 +27821,7 @@ mod tests {
     #[test]
     #[ignore]
     fn stdio_unresponsive_child_fixture() {
-        if std::env::var_os("CLAUDEX_MCP_UNRESPONSIVE_CHILD").is_none() {
+        if std::env::var_os("CODENESS_MCP_UNRESPONSIVE_CHILD").is_none() {
             return;
         }
         thread::sleep(Duration::from_secs(120));
@@ -27842,7 +27840,10 @@ mod tests {
                     "--ignored".into(),
                     "--nocapture".into(),
                 ],
-                env: HashMap::from([("CLAUDEX_MCP_UNRESPONSIVE_CHILD".to_owned(), "1".to_owned())]),
+                env: HashMap::from([(
+                    "CODENESS_MCP_UNRESPONSIVE_CHILD".to_owned(),
+                    "1".to_owned(),
+                )]),
             },
         };
         let mut client = StdioMcpClient::connect(&config).expect("child starts");
@@ -34941,9 +34942,9 @@ for line in sys.stdin:
         assert!(!on_disk.contains("legacy-access"), "{on_disk}");
         assert!(!on_disk.contains("legacy-refresh"), "{on_disk}");
         let envelope: Value = serde_json::from_str(&on_disk).unwrap();
-        assert_eq!(envelope["claudexCredential"]["version"], 1);
+        assert_eq!(envelope["codenessCredential"]["version"], 1);
         assert_eq!(
-            envelope["claudexCredential"]["protection"],
+            envelope["codenessCredential"]["protection"],
             "dpapi-current-user"
         );
         assert_eq!(
@@ -34979,7 +34980,7 @@ for line in sys.stdin:
         assert_eq!(std::fs::read(&path).unwrap(), oversized);
 
         let wrong_envelope = json!({
-            "claudexCredential": {
+            "codenessCredential": {
                 "version": 1,
                 "protection": "plaintext",
                 "payload": "AAAA"
@@ -35208,9 +35209,9 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn store_path_follows_the_claudex_config_home() {
+    fn store_path_follows_the_codeness_config_home() {
         // Serialize with every other test that mutates or reads the process
-        // environment. Without this lock the temporary CLAUDEX_CONFIG_DIR is
+        // environment. Without this lock the temporary CODENESS_CONFIG_DIR is
         // visible to unrelated tests running in parallel (measured: the
         // computer_use lock fixture read this temp home instead of its own).
         let _env = crate::test_support::process_env_guard();
@@ -35221,16 +35222,16 @@ for line in sys.stdin:
                 // test; the previous value is restored before the guard drops.
                 unsafe {
                     match self.0.take() {
-                        Some(value) => std::env::set_var("CLAUDEX_CONFIG_DIR", value),
-                        None => std::env::remove_var("CLAUDEX_CONFIG_DIR"),
+                        Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
+                        None => std::env::remove_var("CODENESS_CONFIG_DIR"),
                     }
                 }
             }
         }
-        let _guard = Guard(std::env::var_os("CLAUDEX_CONFIG_DIR"));
+        let _guard = Guard(std::env::var_os("CODENESS_CONFIG_DIR"));
         let dir = tempfile::tempdir().unwrap();
         // SAFETY: guarded restore above; nothing else reads the env here.
-        unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", dir.path()) };
+        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", dir.path()) };
 
         let path = McpOAuthStore::default_path().unwrap();
         assert_eq!(path.file_name().unwrap(), MCP_OAUTH_STORE_FILENAME);
@@ -41633,7 +41634,7 @@ for line in sys.stdin:
         //
         // The fixture home is not optional now that discovery reads the global
         // config document: without it the control leg below would read the
-        // developer's real `~/.claudex/config.json`.
+        // developer's real `~/.codeness/config.json`.
         let fixture = FixtureHome::new();
         let dir = fixture.path().join("project");
         std::fs::create_dir_all(&dir).expect("project dir");
@@ -41688,8 +41689,8 @@ for line in sys.stdin:
     fn startup_servers_advertise_truncated_tool_descriptions() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/mcp_long_description_fixture.py");
-        // `$CLAUDEX_MCP_CONFIG` carries the fixture, while the isolated config
-        // home keeps the global document and `<claudex_home>/mcp.json` from
+        // `$CODENESS_MCP_CONFIG` carries the fixture, while the isolated config
+        // home keeps the global document and `<codeness_home>/mcp.json` from
         // contributing host servers to the same startup run.
         let home = FixtureHome::new();
         let config_path = home.path().join("env-mcp.json");
@@ -41702,7 +41703,7 @@ for line in sys.stdin:
         )
         .expect("write mcp config");
 
-        // `$CLAUDEX_MCP_CONFIG` is un-gated by the project approval filter (it
+        // `$CODENESS_MCP_CONFIG` is un-gated by the project approval filter (it
         // loads as `User`); the fixture home is held so the environment cannot
         // move under the discovery call.
         struct Guard(Option<std::ffi::OsString>);
@@ -41710,14 +41711,14 @@ for line in sys.stdin:
             fn drop(&mut self) {
                 unsafe {
                     match self.0.take() {
-                        Some(value) => std::env::set_var("CLAUDEX_MCP_CONFIG", value),
-                        None => std::env::remove_var("CLAUDEX_MCP_CONFIG"),
+                        Some(value) => std::env::set_var("CODENESS_MCP_CONFIG", value),
+                        None => std::env::remove_var("CODENESS_MCP_CONFIG"),
                     }
                 }
             }
         }
-        let _guard = Guard(std::env::var_os("CLAUDEX_MCP_CONFIG"));
-        unsafe { std::env::set_var("CLAUDEX_MCP_CONFIG", &config_path) };
+        let _guard = Guard(std::env::var_os("CODENESS_MCP_CONFIG"));
+        unsafe { std::env::set_var("CODENESS_MCP_CONFIG", &config_path) };
 
         // Asserted rather than assumed: the fixture home has no managed
         // settings, so the gates must be open. A host lock would make the

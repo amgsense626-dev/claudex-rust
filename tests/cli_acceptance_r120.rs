@@ -1,4 +1,4 @@
-//! Black-box acceptance of the REAL `claudex` binary — lane r120-cliaccept.
+//! Black-box acceptance of the REAL `codeness` binary — lane r120-cliaccept.
 //!
 //! Every other CLI fixture in this tree asserts one surface at a time: the
 //! parser in-process (`rust/cli_args.rs`), one help block (`tests/cli_fixture.rs`,
@@ -11,7 +11,7 @@
 //!
 //! Acceptance condition 4 is "CLI command names, parameters and exit behaviour
 //! are verified". This file is that verification: 36 cases over
-//! `env!("CARGO_BIN_EXE_claudex")`, no network, no credentials.
+//! `env!("CARGO_BIN_EXE_codeness")`, no network, no credentials.
 //!
 //! ## Oracle
 //!
@@ -31,7 +31,7 @@
 //!
 //! Variadic greed (`--tools`, `--allowed-tools`, `--disallowed-tools`,
 //! `--mcp-config`, `--add-dir`, `--file`, `--betas`) is legacy's own
-//! `option('<x...>')` shape: `claudex --tools Read mcp list` consumes `mcp`
+//! `option('<x...>')` shape: `codeness --tools Read mcp list` consumes `mcp`
 //! and `list` as tool names, so the `mcp list` subcommand never runs. That is a
 //! BUG-SHAPED behaviour with legacy on both sides of it (upstream de-greedied
 //! exactly one such flag, `--plugin-dir`, `src/main.tsx:1007-1016`, and this
@@ -56,28 +56,28 @@ struct Run {
 /// Run the real binary in an isolated temp cwd with an isolated config home and
 /// no credential-like environment. `env_remove` is the containment: the
 /// developer's shell cannot make a case pass by supplying a key, and a dead
-/// `CLAUDEX_CONFIG_DIR` means no case reads the operator's real config.
+/// `CODENESS_CONFIG_DIR` means no case reads the operator's real config.
 ///
 /// stdin is `/dev/null` (via `Stdio::null`) so `-p` shapes reach the
 /// missing-input gate instead of blocking on a terminal.
 fn run(args: &[&str]) -> (Run, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-config"))
-        .env_remove("CLAUDEX_API_KEY")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
         .stdin(std::process::Stdio::null())
         .args(args)
         .output()
-        .expect("the claudex binary under test runs");
+        .expect("the codeness binary under test runs");
     (
         Run {
             code: output.status.code(),
@@ -116,9 +116,9 @@ const CASES: &[Case] = &[
         name: "version/bare is legacy's zero-import fast path",
         argv: &["--version"],
         exit: 0,
-        // `src/entrypoints/cli.tsx:40` prints `${MACRO.VERSION} (Claudex Legacy)`
+        // `src/entrypoints/cli.tsx:40` prints `${MACRO.VERSION} (CodeNess Legacy)`
         // for a bare --version/-v/-V and nothing else; measured on the port.
-        stdout_has: Some("0.1.0-legacy (Claudex Legacy)"),
+        stdout_has: Some("0.1.0-legacy (CodeNess Legacy)"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -126,7 +126,7 @@ const CASES: &[Case] = &[
         name: "version/-v is the same fast path",
         argv: &["-v"],
         exit: 0,
-        stdout_has: Some("0.1.0-legacy (Claudex Legacy)"),
+        stdout_has: Some("0.1.0-legacy (CodeNess Legacy)"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -150,7 +150,7 @@ const CASES: &[Case] = &[
         // Both halves are separate cases (this one and `flags/-V with -p hi`).
         argv: &["-V"],
         exit: 0,
-        stdout_has: Some("0.1.0-legacy (Claudex Legacy)"),
+        stdout_has: Some("0.1.0-legacy (CodeNess Legacy)"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -161,7 +161,7 @@ const CASES: &[Case] = &[
         // expanded clap page; the 33-name check below moved to `--help-all`.
         argv: &["--help"],
         exit: 0,
-        stdout_has: Some("Usage: claudex [options] [command] [prompt]"),
+        stdout_has: Some("Usage: codeness [options] [command] [prompt]"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -171,7 +171,7 @@ const CASES: &[Case] = &[
         // only through this hidden spelling now that `--help` is legacy's page.
         argv: &["--help-all"],
         exit: 0,
-        stdout_has: Some("Usage: claudex.exe [OPTIONS] [PROMPT]... [COMMAND]"),
+        stdout_has: Some("Usage: codeness.exe [OPTIONS] [PROMPT]... [COMMAND]"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -179,7 +179,7 @@ const CASES: &[Case] = &[
         name: "help/-h prints help at rc 0 on stdout",
         argv: &["-h"],
         exit: 0,
-        stdout_has: Some("Legacy TypeScript CLI retained during the Claudex Rust migration"),
+        stdout_has: Some("Legacy TypeScript CLI retained during the CodeNess Rust migration"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -187,7 +187,7 @@ const CASES: &[Case] = &[
         name: "help/mcp --help",
         argv: &["mcp", "--help"],
         exit: 0,
-        stdout_has: Some("Usage: claudex mcp [options] [command]"),
+        stdout_has: Some("Usage: codeness mcp [options] [command]"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -195,7 +195,7 @@ const CASES: &[Case] = &[
         name: "help/auth --help",
         argv: &["auth", "--help"],
         exit: 0,
-        stdout_has: Some("Usage: claudex auth [options] [command]"),
+        stdout_has: Some("Usage: codeness auth [options] [command]"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -203,7 +203,7 @@ const CASES: &[Case] = &[
         name: "help/plugin --help",
         argv: &["plugin", "--help"],
         exit: 0,
-        stdout_has: Some("Usage: claudex plugin|plugins [options] [command]"),
+        stdout_has: Some("Usage: codeness plugin|plugins [options] [command]"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -211,7 +211,7 @@ const CASES: &[Case] = &[
         name: "help/agents --help is legacy's captured block",
         argv: &["agents", "--help"],
         exit: 0,
-        stdout_has: Some("Usage: claudex agents [options]"),
+        stdout_has: Some("Usage: codeness agents [options]"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -219,7 +219,7 @@ const CASES: &[Case] = &[
         name: "help/install --help is legacy's captured block",
         argv: &["install", "--help"],
         exit: 0,
-        stdout_has: Some("Usage: claudex install [options] [target]"),
+        stdout_has: Some("Usage: codeness install [options] [target]"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -227,7 +227,7 @@ const CASES: &[Case] = &[
         name: "help/doctor --help is legacy's captured block",
         argv: &["doctor", "--help"],
         exit: 0,
-        stdout_has: Some("Usage: claudex doctor [options]"),
+        stdout_has: Some("Usage: codeness doctor [options]"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -235,7 +235,7 @@ const CASES: &[Case] = &[
         name: "help/server --help (extension-named verb)",
         argv: &["server", "--help"],
         exit: 0,
-        stdout_has: Some("Usage: claudex server create <URL>"),
+        stdout_has: Some("Usage: codeness server create <URL>"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -243,7 +243,7 @@ const CASES: &[Case] = &[
         name: "help/completion --help (extension-named verb)",
         argv: &["completion", "--help"],
         exit: 0,
-        stdout_has: Some("Usage: claudex completion [bash|zsh|fish|powershell]"),
+        stdout_has: Some("Usage: codeness completion [bash|zsh|fish|powershell]"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -350,7 +350,7 @@ const CASES: &[Case] = &[
         argv: &["--no-chrome", "-p", "hi"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("CLAUDEX_API_KEY"),
+        stderr_has: Some("CODENESS_API_KEY"),
         stderr_lacks: Some("unexpected argument"),
     },
     Case {
@@ -358,7 +358,7 @@ const CASES: &[Case] = &[
         argv: &["-p", "hi", "--no-chrome"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("CLAUDEX_API_KEY"),
+        stderr_has: Some("CODENESS_API_KEY"),
         stderr_lacks: Some("unexpected argument"),
     },
     Case {
@@ -369,7 +369,7 @@ const CASES: &[Case] = &[
         argv: &["--chrome", "--no-chrome", "-p", "hi"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("CLAUDEX_API_KEY"),
+        stderr_has: Some("CODENESS_API_KEY"),
         stderr_lacks: Some("cannot be used with"),
     },
     Case {
@@ -381,7 +381,7 @@ const CASES: &[Case] = &[
         argv: &["--sdk-url", "http://x", "-p", "hi"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("CLAUDEX_API_KEY"),
+        stderr_has: Some("CODENESS_API_KEY"),
         stderr_lacks: Some("unexpected argument"),
     },
     Case {
@@ -389,7 +389,7 @@ const CASES: &[Case] = &[
         argv: &["-p", "hi", "--sdk-url", "http://x"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("CLAUDEX_API_KEY"),
+        stderr_has: Some("CODENESS_API_KEY"),
         stderr_lacks: Some("unexpected argument"),
     },
     Case {
@@ -409,31 +409,31 @@ const CASES: &[Case] = &[
         argv: &["--tools", "Read", "--no-chrome", "-p", "hi"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("CLAUDEX_API_KEY"),
+        stderr_has: Some("CODENESS_API_KEY"),
         stderr_lacks: Some("unexpected argument"),
     },
     Case {
         name: "unknown-subcommand/a bare unknown word becomes a PROMPT, not an error",
         // Legacy has no unknown-subcommand error at all for a bare word: `[prompt]`
-        // is a positional, so `claudex-legacy bogus-subcommand-xyz` starts a
+        // is a positional, so `codeness-legacy bogus-subcommand-xyz` starts a
         // session with that prompt. The port reaches the credential gate instead
         // (no key in this fixture). Pinned so a future "helpful" unknown-command
         // error is a visible divergence.
         argv: &["bogus-subcommand-xyz"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("set CLAUDEX_API_KEY"),
+        stderr_has: Some("set CODENESS_API_KEY"),
         stderr_lacks: None,
     },
     Case {
         name: "unknown-subcommand/an unknown word with --help gets the TOP-LEVEL help",
-        // Measured on legacy: `claudex-legacy status --help` (a word that is not a
+        // Measured on legacy: `codeness-legacy status --help` (a word that is not a
         // legacy command) prints the 8,491-byte top-level help at rc 0 (8,484 B
         // with this CLI's program token). Same here for any unknown word, which
         // is commander's unknown-command fallback.
         argv: &["bogus-subcommand-xyz", "--help"],
         exit: 0,
-        stdout_has: Some("Legacy TypeScript CLI retained during the Claudex Rust migration"),
+        stdout_has: Some("Legacy TypeScript CLI retained during the CodeNess Rust migration"),
         stderr_has: None,
         stderr_lacks: None,
     },
@@ -447,7 +447,7 @@ const CASES: &[Case] = &[
         argv: &["--tools", "Read", "mcp", "list"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("set CLAUDEX_API_KEY"),
+        stderr_has: Some("set CODENESS_API_KEY"),
         stderr_lacks: None,
     },
     Case {
@@ -497,7 +497,7 @@ const CASES: &[Case] = &[
         argv: &["session"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("usage: claudex session"),
+        stderr_has: Some("usage: codeness session"),
         stderr_lacks: None,
     },
     Case {
@@ -523,8 +523,8 @@ const CASES: &[Case] = &[
 /// fails:
 /// 1. rc 0 and stderr empty (clap's stub is rc 0 too, so this alone proves
 ///    nothing — it is the precondition for the other three);
-/// 2. `Usage: claudex <verb>` on stdout, i.e. the AUTHORED usage line, not
-///    clap's `Usage: claudex.exe <verb> [ARGS]...` (the `.exe` + `[ARGS]...`
+/// 2. `Usage: codeness <verb>` on stdout, i.e. the AUTHORED usage line, not
+///    clap's `Usage: codeness.exe <verb> [ARGS]...` (the `.exe` + `[ARGS]...`
 ///    pair is the stub's signature);
 /// 3. no `[ARGS]...` anywhere — clap's stub-generic placeholder;
 /// 4. at least 200 bytes of prose, which no stub reaches.
@@ -549,7 +549,7 @@ fn every_disclosed_extension_verb_has_substantive_help_not_a_clap_stub() {
     let mut failures: Vec<String> = Vec::new();
     for verb in EXTENSION_VERBS {
         let (run, _dir) = run(&[verb, "--help"]);
-        let call = format!("claudex {verb} --help");
+        let call = format!("codeness {verb} --help");
         if run.code != Some(0) {
             failures.push(format!(
                 "{call}: exited {:?}, stderr={:?}",
@@ -560,7 +560,7 @@ fn every_disclosed_extension_verb_has_substantive_help_not_a_clap_stub() {
         if !run.stderr.is_empty() {
             failures.push(format!("{call}: wrote to stderr: {:?}", run.stderr));
         }
-        // The stub signature: clap renders `Usage: claudex.exe <verb> [ARGS]...`
+        // The stub signature: clap renders `Usage: codeness.exe <verb> [ARGS]...`
         // and an `Arguments:` section. Neither may appear for an extension verb.
         if run.stdout.contains("[ARGS]...") {
             failures.push(format!(
@@ -568,14 +568,14 @@ fn every_disclosed_extension_verb_has_substantive_help_not_a_clap_stub() {
                 head(&run.stdout, 120)
             ));
         }
-        if run.stdout.contains("Usage: claudex.exe") {
+        if run.stdout.contains("Usage: codeness.exe") {
             failures.push(format!(
-                "{call}: program-name form is clap's, not the authored `Usage: claudex <verb>"
+                "{call}: program-name form is clap's, not the authored `Usage: codeness <verb>"
             ));
         }
         // `remote` is the one verb whose help is legacy's OWN bridge block
         // (`bridge_main::help_text`, which opens with a blank line then
-        // `Remote Control - Connect ...`), not this repo's `Usage: claudex <verb>`
+        // `Remote Control - Connect ...`), not this repo's `Usage: codeness <verb>`
         // shape. Asserting the authored usage line for it would force a rewrite of
         // legacy's bytes, so it is asserted on the Remote Control header instead —
         // still substantive, still not a stub.
@@ -590,7 +590,7 @@ fn every_disclosed_extension_verb_has_substantive_help_not_a_clap_stub() {
                 ));
             }
         } else {
-            let authored_usage = format!("Usage: claudex {verb}");
+            let authored_usage = format!("Usage: codeness {verb}");
             if !run.stdout.starts_with(&authored_usage) {
                 failures.push(format!(
                     "{call}: does not start with {authored_usage:?}; got {:?}",
@@ -645,14 +645,14 @@ fn extension_verb_help_agrees_between_the_long_and_short_spelling() {
         let (short, _dir_b) = run(&[verb, "-h"]);
         if short.code != Some(0) {
             failures.push(format!(
-                "claudex {verb} -h: exited {:?}, stderr={:?}",
+                "codeness {verb} -h: exited {:?}, stderr={:?}",
                 short.code, short.stderr
             ));
             continue;
         }
         if short.stdout != long.stdout {
             failures.push(format!(
-                "claudex {verb}: -h ({} B) and --help ({} B) disagree",
+                "codeness {verb}: -h ({} B) and --help ({} B) disagree",
                 short.stdout.len(),
                 long.stdout.len()
             ));
@@ -688,7 +688,7 @@ fn every_case_matches_its_anchors() {
         if run.code != Some(case.exit) {
             ok = false;
             failures.push(format!(
-                "`claudex {argv}` ({}): exit {:?}, expected {}; stderr={:?}",
+                "`codeness {argv}` ({}): exit {:?}, expected {}; stderr={:?}",
                 case.name, run.code, case.exit, run.stderr
             ));
         }
@@ -698,7 +698,7 @@ fn every_case_matches_its_anchors() {
                 if !run.stdout.is_empty() {
                     ok = false;
                     failures.push(format!(
-                        "`claudex {argv}` ({}): stdout must be EMPTY (a refusal writes to stderr only), got {:?}",
+                        "`codeness {argv}` ({}): stdout must be EMPTY (a refusal writes to stderr only), got {:?}",
                         case.name,
                         head(&run.stdout, 200)
                     ));
@@ -708,7 +708,7 @@ fn every_case_matches_its_anchors() {
                 if !run.stdout.contains(anchor) {
                     ok = false;
                     failures.push(format!(
-                        "`claudex {argv}` ({}): stdout is missing {anchor:?}; got {:?}",
+                        "`codeness {argv}` ({}): stdout is missing {anchor:?}; got {:?}",
                         case.name,
                         head(&run.stdout, 400)
                     ));
@@ -721,7 +721,7 @@ fn every_case_matches_its_anchors() {
                 if !run.stderr.is_empty() {
                     ok = false;
                     failures.push(format!(
-                        "`claudex {argv}` ({}): stderr must be EMPTY, got {:?}",
+                        "`codeness {argv}` ({}): stderr must be EMPTY, got {:?}",
                         case.name,
                         head(&run.stderr, 200)
                     ));
@@ -731,7 +731,7 @@ fn every_case_matches_its_anchors() {
                 if !run.stderr.contains(anchor) {
                     ok = false;
                     failures.push(format!(
-                        "`claudex {argv}` ({}): stderr is missing {anchor:?}; got {:?}",
+                        "`codeness {argv}` ({}): stderr is missing {anchor:?}; got {:?}",
                         case.name,
                         head(&run.stderr, 400)
                     ));
@@ -743,7 +743,7 @@ fn every_case_matches_its_anchors() {
             if run.stderr.contains(forbidden) {
                 ok = false;
                 failures.push(format!(
-                    "`claudex {argv}` ({}): stderr must NOT contain {forbidden:?}; got {:?}",
+                    "`codeness {argv}` ({}): stderr must NOT contain {forbidden:?}; got {:?}",
                     case.name,
                     head(&run.stderr, 400)
                 ));
@@ -875,25 +875,25 @@ fn every_advertised_subcommand_answers_its_own_help() {
         let (run, _dir) = run(&[name, "--help"]);
         if run.code != Some(0) {
             failures.push(format!(
-                "`claudex {name} --help`: exit {:?}, stderr={:?}",
+                "`codeness {name} --help`: exit {:?}, stderr={:?}",
                 run.code,
                 head(&run.stderr, 200)
             ));
         }
         if run.stdout.is_empty() {
-            failures.push(format!("`claudex {name} --help`: stdout EMPTY"));
+            failures.push(format!("`codeness {name} --help`: stdout EMPTY"));
         }
         if !run.stderr.is_empty() {
             failures.push(format!(
-                "`claudex {name} --help`: stderr={:?}",
+                "`codeness {name} --help`: stderr={:?}",
                 head(&run.stderr, 200)
             ));
         }
         // clap's stub is the shape this whole round is about: a verb whose help
-        // is `Usage: claudex.exe <verb> [ARGS]...` with nothing else.
+        // is `Usage: codeness.exe <verb> [ARGS]...` with nothing else.
         if run.stdout.contains("[ARGS]...") {
             failures.push(format!(
-                "`claudex {name} --help`: clap stub, {:?}",
+                "`codeness {name} --help`: clap stub, {:?}",
                 head(&run.stdout, 120)
             ));
         }

@@ -116,11 +116,11 @@ const LEGACY_PROMPT_CORPUS: &[(&str, u32, &str)] = &[
 /// `node_modules` (`bun install` has never run there), and a fixture that needed
 /// them could only ever run from mainline.
 fn legacy_root() -> PathBuf {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_ROOT") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_ROOT") {
         let candidate = PathBuf::from(&from_env);
         assert!(
             is_legacy_tree(&candidate),
-            "CLAUDEX_LEGACY_ROOT={} has no src/services/AgentSummary/agentSummary.ts",
+            "CODENESS_LEGACY_ROOT={} has no src/services/AgentSummary/agentSummary.ts",
             candidate.display()
         );
         return candidate;
@@ -133,7 +133,7 @@ fn legacy_root() -> PathBuf {
         .expect(
             "`git rev-parse --git-common-dir` must run: this fixture locates the \
              legacy tree that way. git is not on PATH — see PREFLIGHT §1 \
-             (export PATH=\"/e/tools/mingit/cmd:$PATH\") or set CLAUDEX_LEGACY_ROOT.",
+             (export PATH=\"/e/tools/mingit/cmd:$PATH\") or set CODENESS_LEGACY_ROOT.",
         );
     assert!(
         output.status.success(),
@@ -153,7 +153,7 @@ fn legacy_root() -> PathBuf {
     assert!(
         is_legacy_tree(&root),
         "{} is not a legacy tree (no src/services/AgentSummary/agentSummary.ts). \
-         Set CLAUDEX_LEGACY_ROOT to the checkout that has it.",
+         Set CODENESS_LEGACY_ROOT to the checkout that has it.",
         root.display()
     );
     root
@@ -172,7 +172,7 @@ fn is_legacy_tree(candidate: &Path) -> bool {
 /// FAIL-not-skip rule applies to a differential test that *can* run; it cannot
 /// manufacture a file the checkout does not contain.
 fn legacy_tree_available() -> bool {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_ROOT") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_ROOT") {
         return is_legacy_tree(Path::new(&from_env));
     }
     let Ok(output) = Command::new("git")
@@ -198,7 +198,7 @@ fn legacy_tree_available() -> bool {
 
 /// Whether a spawnable Bun exists for the live-legacy driver.
 fn bun_available() -> bool {
-    let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_BUN") else {
+    let Some(from_env) = std::env::var_os("CODENESS_LEGACY_BUN") else {
         return std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
             .any(|dir| dir.join("bun.exe").is_file());
     };
@@ -206,11 +206,11 @@ fn bun_available() -> bool {
 }
 
 fn bun_program() -> PathBuf {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_BUN") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_BUN") {
         let candidate = PathBuf::from(&from_env);
         assert!(
             candidate.is_file(),
-            "CLAUDEX_LEGACY_BUN={candidate:?} is not a file"
+            "CODENESS_LEGACY_BUN={candidate:?} is not a file"
         );
         return candidate;
     }
@@ -239,7 +239,7 @@ fn bun_program() -> PathBuf {
         }
     }
     panic!(
-        "no spawnable bun found on PATH. Set CLAUDEX_LEGACY_BUN to bun.exe — the \
+        "no spawnable bun found on PATH. Set CODENESS_LEGACY_BUN to bun.exe — the \
          live-legacy half of this fixture is not optional, because a differential \
          test that declines to differentiate reports a false green."
     )
@@ -332,14 +332,14 @@ fn utf16_units(text: &str) -> u32 {
 /// first with-previous render) — while rows 0 and 1, which never emit the
 /// paragraph, stay green. A fixture that went red on all six rows, or on none,
 /// would be measuring something other than the template. Set
-/// `CLAUDEX_LEGACY_ROOT` to such a copy to reproduce.
+/// `CODENESS_LEGACY_ROOT` to such a copy to reproduce.
 #[test]
 fn build_summary_prompt_matches_live_legacy_render() {
     if !legacy_tree_available() || !bun_available() {
         eprintln!(
             "SKIP build_summary_prompt_matches_live_legacy_render: this checkout \
              has no full legacy tree (src/services/AgentSummary/agentSummary.ts) \
-             and/or no Bun; set CLAUDEX_LEGACY_ROOT and CLAUDEX_LEGACY_BUN to run \
+             and/or no Bun; set CODENESS_LEGACY_ROOT and CODENESS_LEGACY_BUN to run \
              the live-legacy oracle."
         );
         return;
@@ -661,7 +661,7 @@ fn run_cli(root: &Path, config: &Path, stdin: &[u8]) -> Output {
         listener.local_addr().expect("local addr").port()
     };
     let base_url = format!("http://127.0.0.1:{dead_port}");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(name) {
@@ -670,7 +670,7 @@ fn run_cli(root: &Path, config: &Path, stdin: &[u8]) -> Output {
     }
     command
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", config)
+        .env("CODENESS_CONFIG_DIR", config)
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
@@ -684,8 +684,8 @@ fn run_cli(root: &Path, config: &Path, stdin: &[u8]) -> Output {
         // A syntactically valid but useless key, so the run gets past credential
         // resolution and the control arm's outcome is decided by the PARSER, which
         // is what this test is about. The endpoint is the dead port above.
-        .env("CLAUDEX_API_KEY", "fixture-only-not-a-real-key")
-        .env("CLAUDEX_BASE_URL", &base_url)
+        .env("CODENESS_API_KEY", "fixture-only-not-a-real-key")
+        .env("CODENESS_BASE_URL", &base_url)
         .args([
             "-p",
             "--input-format",
@@ -705,7 +705,7 @@ fn run_cli(root: &Path, config: &Path, stdin: &[u8]) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("the claudex binary spawns");
+        .expect("the codeness binary spawns");
     {
         use std::io::Write;
         let mut pipe = child.stdin.take().expect("stdin piped");

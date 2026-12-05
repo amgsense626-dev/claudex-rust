@@ -182,7 +182,7 @@ pub enum PathSafetyPattern {
     SuspiciousWindowsPattern,
     /// A Claude settings file (`isClaudeSettingsPath`, `filesystem.ts:200-222`)
     /// or a file under a project `.claude/{commands,agents,skills}` /
-    /// `.claudex/{commands,agents,skills}` directory (`isClaudeConfigFilePath`,
+    /// `.codeness/{commands,agents,skills}` directory (`isClaudeConfigFilePath`,
     /// `:225-241`), caught by the middle loop of `checkPathSafetyForAutoEdit`
     /// (`:641-650`).
     ClaudeConfig,
@@ -1826,7 +1826,7 @@ fn builtin_kind(name: &str) -> Option<ToolKind> {
 /// *where* the rule came from, so when the lookup fails the reader has to
 /// rediscover that themselves. A rule that fails here is far more often a
 /// swallowed positional than a typo, because legacy declares the tool flags as
-/// variadic `<tools...>` (`src/main.tsx:994`): `claudex -p --allowed-tools Bash
+/// variadic `<tools...>` (`src/main.tsx:994`): `codeness -p --allowed-tools Bash
 /// run it` parses `run` and `it` as *rules*, and the bail then blames the tool
 /// registry for what is really an argv-order mistake. Use
 /// [`validate_rule_with_origin`] at any new call site so the message names the
@@ -2207,15 +2207,15 @@ fn starts_with_unc_shape(path: &str) -> bool {
 const CLAUDE_SETTINGS_TAILS: &[&str] = &[".claude/settings.json", ".claude/settings.local.json"];
 
 /// The directories `isClaudeConfigFilePath` protects (`filesystem.ts:230-240`):
-/// the project's command, agent and skill folders. `.claudex` is the Rust CLI's
+/// the project's command, agent and skill folders. `.codeness` is the Rust CLI's
 /// own home name in a project, so its twins are protected too.
 const PROJECT_CLAUDE_CONFIG_DIRS: &[&str] = &[
     ".claude/commands",
     ".claude/agents",
     ".claude/skills",
-    ".claudex/commands",
-    ".claudex/agents",
-    ".claudex/skills",
+    ".codeness/commands",
+    ".codeness/agents",
+    ".codeness/skills",
 ];
 
 /// The form legacy compares settings and config paths in: `expandPath`
@@ -2304,7 +2304,7 @@ fn is_claude_config_path(path: &str, settings_files: &[String], project_dirs: &[
 
     // `getSettingsPaths().some(...)` (`:217-221`): equality with each source's
     // settings file, including the legacy fork's `~/.doge/settings.json`, the
-    // native `~/.claudex/config.json`, the canonical user file, project, local,
+    // native `~/.codeness/config.json`, the canonical user file, project, local,
     // managed and (when attached) the `--settings` file.
     if settings_files.iter().any(|file| file == &candidate) {
         return true;
@@ -3022,9 +3022,9 @@ pub(crate) fn file_subject_path_safety_block(
     }
     // `isClaudeConfigFilePath` (`filesystem.ts:641-650`). Leaving this loop out
     // let a Write/Edit to `~/.doge/settings.json`, a `--settings` file or a
-    // project `.claudex/{commands,agents,skills}` entry fall through to the
+    // project `.codeness/{commands,agents,skills}` entry fall through to the
     // grant/acceptEdits baseline and be auto-approved: those paths are missing
-    // from the dangerous-directory battery (`.claudex`, `settings.json` under
+    // from the dangerous-directory battery (`.codeness`, `settings.json` under
     // the config home), so no later check caught them. The mid-pipeline
     // position is load-bearing: a deny rule already won above, and the ask is
     // ahead of the ask rules and the mode allow.
@@ -5972,7 +5972,7 @@ impl PlanModeState {
 
 impl Default for PlanModeState {
     fn default() -> Self {
-        Self::new(std::env::temp_dir().join("claudex-plans"))
+        Self::new(std::env::temp_dir().join("codeness-plans"))
     }
 }
 
@@ -7213,7 +7213,7 @@ mod tests {
     fn powershell_path_constraints_outrank_the_read_only_allow() {
         let policy = Permissions::default();
         let context = PermissionContext::default();
-        let outside = std::env::temp_dir().join("claudex-r126-psh-outside.txt");
+        let outside = std::env::temp_dir().join("codeness-r126-psh-outside.txt");
         let command = format!("Get-Content {}", outside.display());
         assert!(
             crate::tools::parse_power_shell_command(&command).is_some(),
@@ -8624,7 +8624,7 @@ mod tests {
 
     /// The middle `isClaudeConfigFilePath` loop (`filesystem.ts:641-650`) is a
     /// write-only check that the dangerous-directory battery does NOT subsume:
-    /// `.claudex` is absent from `DANGEROUS_DIRECTORIES` and `foo.md` from
+    /// `.codeness` is absent from `DANGEROUS_DIRECTORIES` and `foo.md` from
     /// `DANGEROUS_FILES`, so without the middle loop these writes fell through
     /// to the grant/`acceptEdits` allow. The settings-file arm is covered by the
     /// `.claude/settings.json` row above; this test pins the config-directory
@@ -8641,7 +8641,7 @@ mod tests {
             let granted = Permissions::for_mode(mode)
                 .with_file_roots(probe_roots())
                 .with_grants(["Write".to_owned(), "Edit".to_owned()]);
-            for path in [".claudex/agents/reviewer.md", ".claudex/commands/run.md"] {
+            for path in [".codeness/agents/reviewer.md", ".codeness/commands/run.md"] {
                 let subject = write(path);
                 let decision = granted.decide_call(&subject, &context);
                 assert_eq!(

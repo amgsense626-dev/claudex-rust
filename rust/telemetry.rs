@@ -3006,7 +3006,7 @@ impl PerfettoTracer {
     /// `initializePerfettoTracing` (`:253-278`), applied to this tracer.
     ///
     /// `config_home` is the caller's `getClaudeConfigHomeDir()` equivalent —
-    /// `$CLAUDEX_CONFIG_DIR` / `~/.claudex` in this CLI, `~/.doge` in legacy.
+    /// `$CODENESS_CONFIG_DIR` / `~/.codeness` in this CLI, `~/.doge` in legacy.
     /// Returns `false` when tracing stays disabled, mirroring the early return
     /// at `:261-266`.
     pub fn initialize(
@@ -6326,7 +6326,7 @@ mod tests {
 
     #[test]
     fn default_trace_path_matches_the_legacy_filename() {
-        let path = default_trace_path(std::path::Path::new("/home/u/.claudex"), "abc-123");
+        let path = default_trace_path(std::path::Path::new("/home/u/.codeness"), "abc-123");
         assert!(path.ends_with(std::path::Path::new("traces/trace-abc-123.json")));
     }
 

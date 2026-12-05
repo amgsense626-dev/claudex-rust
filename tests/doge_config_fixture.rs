@@ -16,7 +16,7 @@ use std::{
 use serde_json::{Value, json};
 
 fn cli(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     // Keep only OS execution support, never inherited provider credentials.
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
@@ -26,7 +26,7 @@ fn cli(root: &Path) -> Command {
     }
     command
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", root.join("rust"))
+        .env("CODENESS_CONFIG_DIR", root.join("rust"))
         .env("CLAUDE_CONFIG_DIR", root.join("doge"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
@@ -275,8 +275,8 @@ fn explicit_native_key_and_cli_model_override_doge_values() {
             "model":"old-model","apiKey":"fake-stored"}}),
     );
     let output = cli(dir.path())
-        .env("CLAUDEX_API_KEY", "fake-native")
-        .env("CLAUDEX_MODEL", "env-model")
+        .env("CODENESS_API_KEY", "fake-native")
+        .env("CODENESS_MODEL", "env-model")
         .args(["--model", "cli-model"])
         .arg("hello")
         .output()
@@ -367,13 +367,13 @@ fn explicit_routes_and_settings_never_borrow_stored_doge_credentials() {
                 command.args(["--provider", "openai"]);
             }
             "env-url" => {
-                command.env("CLAUDEX_BASE_URL", &target);
+                command.env("CODENESS_BASE_URL", &target);
             }
             "env-format" => {
-                command.env("CLAUDEX_API_FORMAT", "openai");
+                command.env("CODENESS_API_FORMAT", "openai");
             }
             "env-provider" => {
-                command.env("CLAUDEX_PROVIDER", "openai");
+                command.env("CODENESS_PROVIDER", "openai");
             }
             "native-file" => {
                 fs::write(
@@ -397,7 +397,7 @@ fn explicit_routes_and_settings_never_borrow_stored_doge_credentials() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("set CLAUDEX_API_KEY"),
+            stderr.contains("set CODENESS_API_KEY"),
             "{scenario}: {stderr}"
         );
         assert!(
@@ -458,7 +458,7 @@ fn explicit_settings_file_never_reads_a_native_sidecar() {
         .unwrap();
     assert!(!output.status.success(), "unexpectedly succeeded");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("set CLAUDEX_API_KEY"), "{stderr}");
+    assert!(stderr.contains("set CODENESS_API_KEY"), "{stderr}");
     assert!(!stderr.contains("fake-default-home-key"), "{stderr}");
     assert!(!stderr.contains("fake-sibling-key"), "{stderr}");
     assert_eq!(
@@ -530,7 +530,7 @@ fn settings_file_run_reads_oauth_from_the_rust_home_not_the_files_directory() {
 /// Rust home's token is expired: a stale home token must fail resolution rather
 /// than silently borrow a fresher token stored beside the document. The CLI is a
 /// fresh process, so `auth::config_dir()` is exercised through the environment
-/// (`CLAUDEX_CONFIG_DIR`) exactly as in production — its unit-test thread-local
+/// (`CODENESS_CONFIG_DIR`) exactly as in production — its unit-test thread-local
 /// override is not involved and cannot leak across test threads.
 #[test]
 fn expired_home_oauth_never_falls_back_to_a_token_beside_the_settings_file() {
@@ -629,9 +629,9 @@ fn native_config_wins_and_keeps_its_own_key_source() {
 
 /// A run of the explicit import verb. No prompt and no provider flags: the verb
 /// is a standalone operation, and the source is named with `--from` so the
-/// isolated-home guard permits a pinned `CLAUDEX_CONFIG_DIR`.
+/// isolated-home guard permits a pinned `CODENESS_CONFIG_DIR`.
 fn import_cli(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(name) {
@@ -640,7 +640,7 @@ fn import_cli(root: &Path) -> Command {
     }
     command
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", root.join("rust"))
+        .env("CODENESS_CONFIG_DIR", root.join("rust"))
         .env("CLAUDE_CONFIG_DIR", root.join("doge"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
@@ -693,7 +693,7 @@ fn write_legacy_transcript(root: &Path, contents: &str) -> Vec<std::path::PathBu
 }
 
 /// The explicit-import round trip: read the two legacy `.doge` stores, write
-/// `.claudex` native documents, read those back field by field, and prove the
+/// `.codeness` native documents, read those back field by field, and prove the
 /// imported profile is actually usable — the request must reach the legacy
 /// endpoint with the imported key.
 #[test]
@@ -788,7 +788,7 @@ fn legacy_import_round_trips_profiles_and_keys_through_the_native_home() {
         "a repeated import must not change the native sidecar"
     );
 
-    // Read the written `.claudex` documents back through the real provider
+    // Read the written `.codeness` documents back through the real provider
     // resolution: the imported key must authenticate the request. Before the
     // native sidecar reader existed this run failed with
     // `selected provider has no API key`.
@@ -883,7 +883,7 @@ fn legacy_doge_config_and_damaged_session_resume_through_the_cli() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .env_clear()
         .current_dir(dir.path())
         // Windows needs `SystemRoot`/`WINDIR`/`TEMP` even for a CLI that only
@@ -898,7 +898,7 @@ fn legacy_doge_config_and_damaged_session_resume_through_the_cli() {
         .env("WINDIR", std::env::var_os("WINDIR").unwrap_or_default())
         .env("TEMP", std::env::var_os("TEMP").unwrap_or_default())
         .env("TMP", std::env::var_os("TMP").unwrap_or_default())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("rust"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("rust"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("doge"))
         .env("HOME", dir.path().join("home"))
         .env("USERPROFILE", dir.path().join("home"))
@@ -920,7 +920,7 @@ fn legacy_doge_config_and_damaged_session_resume_through_the_cli() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let warnings: Vec<&str> = stderr
         .lines()
-        .filter(|line| line.starts_with("claudex: migration warning:"))
+        .filter(|line| line.starts_with("codeness: migration warning:"))
         .collect();
     assert_eq!(warnings.len(), 1, "stderr={stderr:?}");
     assert!(

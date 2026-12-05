@@ -27,7 +27,7 @@
 //! `getClaudeConfigHomeDir()/stats-cache.json`, where the config home is
 //! `CLAUDE_CONFIG_DIR ?? ~/.doge` (`src/utils/envUtils.ts:7-14`). Rust models
 //! that same read-only root as [`crate::session::legacy_config_home`]; the
-//! native `~/.claudex` store is a different tree and is not mixed in here.
+//! native `~/.codeness` store is a different tree and is not mixed in here.
 //!
 //! ## Date and timezone assumptions (load-bearing; do not "fix")
 //!

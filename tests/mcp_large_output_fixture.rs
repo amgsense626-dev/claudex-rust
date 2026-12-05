@@ -239,7 +239,7 @@ fn cli(
     mcp: &Path,
     read_back: bool,
 ) -> std::process::Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codeness"));
     cmd.env_clear();
     for key in ["PATH", "SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(key) {
@@ -261,11 +261,11 @@ fn cli(
     }
     cmd.current_dir(work_dir)
         .env("CLAUDE_CONFIG_DIR", &homes.legacy)
-        .env("CLAUDEX_CONFIG_DIR", &homes.native)
-        .env("CLAUDEX_API_KEY", "mcpcap-fixture-key")
-        .env("CLAUDEX_MCP_OUTPUT_DIR", homes.native.join("mcp-blobs"))
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env("CLAUDEX_BASE_URL", api)
+        .env("CODENESS_CONFIG_DIR", &homes.native)
+        .env("CODENESS_API_KEY", "mcpcap-fixture-key")
+        .env("CODENESS_MCP_OUTPUT_DIR", homes.native.join("mcp-blobs"))
+        .env("CODENESS_MAX_RETRIES", "0")
+        .env("CODENESS_BASE_URL", api)
         .env("ANTHROPIC_BASE_URL", api)
         .env("ENABLE_TOOL_SEARCH", "false")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
@@ -305,7 +305,7 @@ fn cli(
         &tools,
     ])
     .output()
-    .expect("the claudex binary runs")
+    .expect("the codeness binary runs")
 }
 
 #[derive(Clone)]
@@ -332,7 +332,7 @@ const MODES: [Retention; 3] = [
 impl Homes {
     fn new(dir: &Path, mode: Retention) -> Self {
         let homes = Self {
-            native: dir.join("claudex-home"),
+            native: dir.join("codeness-home"),
             legacy: dir.join("legacy-home"),
             temp: dir.join("temp"),
             home: dir.join("home"),
@@ -430,7 +430,7 @@ fn drive_with(
                                 .file_name()
                                 .unwrap()
                                 .to_string_lossy()
-                                .starts_with("claudex-agent-session-")
+                                .starts_with("codeness-agent-session-")
                         );
                     }
                     let content: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();

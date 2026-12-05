@@ -27,7 +27,7 @@
 //! ## Why the assertions run the real binary and read the wire
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so an integration target
-//! cannot `use claudex::commands::…` — the structural fact
+//! cannot `use codeness::commands::…` — the structural fact
 //! `tests/api_protocol_verification.rs:9`, `tests/colour_band_fixture.rs:6` and
 //! `tests/memory_file_wiring_fixture.rs:6` each record for their own subject. A
 //! source-text fixture (the shape `colour_band_fixture.rs` uses) would also have
@@ -36,7 +36,7 @@
 //! re-zeroes it one statement later — precisely the mutation this file must
 //! catch.
 //!
-//! So the seam is `claudex -p /commit-push-pr` for a session whose transcript is
+//! So the seam is `codeness -p /commit-push-pr` for a session whose transcript is
 //! on disk. `/commit-push-pr` builds the prompt and hands it to the model
 //! (`rust/main.rs:661-692` dispatches, `handle_action`'s `Action::Prompt` arm at
 //! `:2270` calls `ask`), so the rendered attribution line is asserted where it
@@ -216,21 +216,21 @@ impl Run {
 
     /// `/commit-push-pr` against the loopback provider at `base_url`.
     fn commit_push_pr(&self, base_url: &str) -> std::process::Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
         command
             .current_dir(&self.root)
-            .env("CLAUDEX_CONFIG_DIR", &self.config)
+            .env("CODENESS_CONFIG_DIR", &self.config)
             // The Rust port reads `~/.doge` for legacy scopes only; here it is a
             // fixture directory, and it is ALSO what
             // `MemoryDetectionEnv::config_dir` becomes (`session.rs:1361`, via
             // `legacy_config_home()`) — the root the `session-memory` arm of the
             // predicate tests against.
             .env("CLAUDE_CONFIG_DIR", &self.legacy)
-            .env("CLAUDEX_API_KEY", "pairwire-fixture-key")
+            .env("CODENESS_API_KEY", "pairwire-fixture-key")
             // Containment, not a live leg: the base URL is pinned so a
             // regression reaches a closed port instead of the host proxy this box
             // inherits (PREFLIGHT §1a).
-            .env("CLAUDEX_BASE_URL", base_url)
+            .env("CODENESS_BASE_URL", base_url)
             .env("ANTHROPIC_BASE_URL", base_url)
             // `context.rs:31-33` suppresses injected meta context under
             // `NODE_ENV=test`; an inherited value would change the request.
@@ -264,7 +264,7 @@ impl Run {
             "--session-id",
             SESSION_ID,
         ]);
-        let output = command.output().expect("the claudex binary runs");
+        let output = command.output().expect("the codeness binary runs");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(
@@ -434,7 +434,7 @@ fn write_transcript(path: &Path, lines: &[Value]) {
 
 /// A plain-JSON (non-SSE) chat completion with no tool calls, so the run makes
 /// exactly one request and ends. The shape and the reason for it are
-/// `tests/git_operation_wiring_fixture.rs:47-56`: `claudex -p` in openai format
+/// `tests/git_operation_wiring_fixture.rs:47-56`: `codeness -p` in openai format
 /// reads `choices[].message`, and a `data:`-framed body is rejected.
 fn stop_reply() -> String {
     json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}).to_string()

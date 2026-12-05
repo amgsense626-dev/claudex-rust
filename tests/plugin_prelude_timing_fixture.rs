@@ -2,7 +2,7 @@
 //!
 //! ## What this pins
 //!
-//! `claudex plugin install demo@tools` prints `Installing plugin "demo@tools"...`
+//! `codeness plugin install demo@tools` prints `Installing plugin "demo@tools"...`
 //! from the callback in `rust/commands.rs:1321`, fired once scope validation has
 //! passed (`:1412`). Everything the install then does to the disk comes later:
 //! the first state-file read is `:1437`/`:1446`, staging is `:2016`, and the three
@@ -13,7 +13,7 @@
 //! not prove that: both lines are written by the same process, and any buffering
 //! change could reorder the *observation* without changing the *sequence*. The
 //! oracle here is process liveness instead. A fake git, injected through
-//! `CLAUDEX_PLUGIN_GIT_EXE` (`rust/plugins.rs:4250`, resolved at `:4739-4761`),
+//! `CODENESS_PLUGIN_GIT_EXE` (`rust/plugins.rs:4250`, resolved at `:4739-4761`),
 //! blocks inside the clone until the test releases it. While the install is
 //! therefore provably stuck mid-fetch — the fake git has signalled that it
 //! started and has not exited — the test checks:
@@ -38,7 +38,7 @@
 //! directly (verified), and `run_git` treats it like any other git executable.
 //! Roots live under `CARGO_TARGET_TMPDIR` (the cargo target tree), because this
 //! host's sandbox denies a cwd-scoped process writes into the OS temp dir.
-//! `CLAUDEX_CONFIG_DIR`, `HOME` and `USERPROFILE` are all isolated, so nothing
+//! `CODENESS_CONFIG_DIR`, `HOME` and `USERPROFILE` are all isolated, so nothing
 //! here can touch the real user profile.
 
 use std::{
@@ -157,9 +157,9 @@ fn write_marketplace(dir: &Path) -> PathBuf {
 }
 
 fn add_marketplace(config: &Path, work: &Path, marketplace: &Path) {
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work)
-        .env("CLAUDEX_CONFIG_DIR", config)
+        .env("CODENESS_CONFIG_DIR", config)
         .env("CLAUDE_CONFIG_DIR", config.join("legacy-absent"))
         .args([
             "plugin",
@@ -168,7 +168,7 @@ fn add_marketplace(config: &Path, work: &Path, marketplace: &Path) {
             marketplace.to_str().expect("utf-8 path"),
         ])
         .output()
-        .expect("the claudex binary runs");
+        .expect("the codeness binary runs");
     assert!(
         output.status.success(),
         "marketplace add failed: stdout={} stderr={}",
@@ -232,15 +232,15 @@ fn the_install_prelude_is_printed_before_the_fetch_and_before_any_artifact() {
     // the assertions below would be measuring the wrong thing.
     assert_no_install_artifacts(&config, "after marketplace add");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(&work)
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .env("CLAUDE_CONFIG_DIR", config.join("legacy-absent"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         // The injected git is the whole point: the fetch can never succeed, so
         // the only way to observe the install is to observe it in flight.
-        .env("CLAUDEX_PLUGIN_GIT_EXE", &fake_git)
+        .env("CODENESS_PLUGIN_GIT_EXE", &fake_git)
         // Room to assert while the clone is blocked. The port waits 120 s by
         // default (`rust/plugins.rs:4834-4840`); being explicit keeps a future
         // default change from turning the block into a timeout.
@@ -259,7 +259,7 @@ fn the_install_prelude_is_printed_before_the_fetch_and_before_any_artifact() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("the claudex binary runs");
+        .expect("the codeness binary runs");
 
     let mut stdout = child.stdout.take().expect("stdout pipe");
     let stderr = child.stderr.take().expect("stderr pipe");

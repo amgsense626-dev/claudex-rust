@@ -50,11 +50,28 @@ struct MessageRows<'a> {
     marker_style: Style,
     indent: String,
     body_room: usize,
+    /// The message body already began before these rows (a retained stream
+    /// tail cut out of a fenced block). The first row must use the hanging
+    /// gutter rather than redrawing the message marker mid-answer.
+    continued: bool,
     lines: Vec<MessageRow>,
 }
 
 impl<'a> MessageRows<'a> {
     fn new(room: usize, marker: &'a str, marker_style: Style) -> Self {
+        Self::with_continuation(room, marker, marker_style, false)
+    }
+
+    fn continued(room: usize, marker: &'a str, marker_style: Style) -> Self {
+        Self::with_continuation(room, marker, marker_style, true)
+    }
+
+    fn with_continuation(
+        room: usize,
+        marker: &'a str,
+        marker_style: Style,
+        continued: bool,
+    ) -> Self {
         let room = room.max(1);
         // A later wide glyph in a delta must not move any earlier row's gutter.
         let marker = if Span::raw(marker).width() + 2 <= room {
@@ -70,6 +87,7 @@ impl<'a> MessageRows<'a> {
             marker_style,
             indent: " ".repeat(marker_width),
             body_room: room - marker_width,
+            continued,
             lines: Vec::new(),
         }
     }
@@ -102,15 +120,12 @@ impl<'a> MessageRows<'a> {
             self.body_room - hanging,
             wrap,
             |part, before| {
-                let lead = if self.lines.is_empty() {
-                    self.marker
-                } else {
-                    &self.indent
-                };
+                let first_row = self.lines.is_empty() && !self.continued;
+                let lead = if first_row { self.marker } else { &self.indent };
                 let mut row = Vec::with_capacity(1 + usize::from(hanging > 0) + part.spans.len());
                 row.push(Span::styled(
                     lead.to_owned(),
-                    if self.lines.is_empty() {
+                    if first_row {
                         self.marker_style
                     } else {
                         Style::default()
@@ -342,11 +357,19 @@ pub(in crate::tty) fn assistant_tail_rows(
     theme: &Theme,
     lead: Lead,
 ) -> Vec<MessageRow> {
-    let mut rows = MessageRows::new(
-        usize::from(width.max(1)),
+    let (marker, marker_style) = (
         TranscriptKind::Assistant.marker(),
         design::message_marker(theme, MessageRole::Assistant),
     );
+    let room = usize::from(width.max(1));
+    // Only a labelled opener has already painted a row. An unlabelled or
+    // unknown fence consumed no row, so its first retained body row still
+    // owns the message marker.
+    let mut rows = if lead.fence.is_some_and(|fence| !fence.lang.is_empty()) {
+        MessageRows::continued(room, marker, marker_style)
+    } else {
+        MessageRows::new(room, marker, marker_style)
+    };
     let text = match lead {
         Lead {
             first: None,
@@ -546,6 +569,30 @@ mod tests {
     }
 
     #[test]
+    fn inherited_fence_tail_keeps_its_gutter_after_a_blank_line() {
+        let theme = Theme::from_name("dark");
+        let lead = Lead {
+            first: None,
+            fence: Some(RUST_FENCE),
+        };
+        let rows = ui::assistant_tail_rows("\n    let n = 2;\n````\n**after**", 40, &theme, lead);
+        // The opener's label row is above the retained window, so the blank
+        // code row and the body must continue under the gutter instead of
+        // redrawing the answer marker in the middle of a fenced block.
+        assert_eq!(rows[0].line.to_string(), "  ");
+        assert_eq!(rows[1].line.to_string(), "      let n = 2;");
+        assert!(
+            rows.iter()
+                .all(|row| !row.line.to_string().starts_with('●')),
+            "{:?}",
+            rows.iter()
+                .map(|row| row.line.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(rows.last().unwrap().line.to_string(), "  after");
+    }
+
+    #[test]
     fn stream_tail_matches_the_full_fence_styles_wrapping_and_following_blocks() {
         let tail = concat!(
             "    let s = \"**甲👩‍💻**\"; // note\n",
@@ -565,11 +612,17 @@ mod tests {
                 // `┌─ RuSt` label row (`2bfa380`); the mid-fence tail has no
                 // opener to label. Compare everything after that row.
                 let full = assistant_themed_rows(&complete, width, &theme);
-                assert!(
-                    full[0].line.to_string().starts_with("● ┌─"),
-                    "{name}: {}",
-                    full[0].line
-                );
+                let label = full[0].line.to_string();
+                // A one-column frame can only show the truncation ellipsis;
+                // wider frames keep the label glyph and stay one row.
+                if width >= 2 {
+                    assert!(label.contains('┌'), "{name}: {label}");
+                } else {
+                    assert_eq!(label, "…", "{name}");
+                }
+                if width >= 8 {
+                    assert!(label.starts_with("● ┌─"), "{name}: {label}");
+                }
                 assert_eq!(rows, full[1..], "{name}, {width} columns");
                 assert!(rows.iter().all(|r| r.line.width() <= usize::from(width)));
                 if width != 80 {
@@ -577,7 +630,7 @@ mod tests {
                 }
                 assert_eq!(
                     rows[0].line.to_string(),
-                    "●     let s = \"**甲👩‍💻**\"; // note"
+                    "      let s = \"**甲👩‍💻**\"; // note"
                 );
                 for (token, role) in [
                     ("let", "syntaxKeyword"),
@@ -667,7 +720,10 @@ mod tests {
         // its first row is the literal fence line. Skip each side's own opener
         // and the rest must agree.
         assert_eq!(full[0].line.to_string(), "● ┌─ rust");
-        assert_eq!(&rows[1..], &full[1..]);
+        // `rows[0]` is only the retained suffix of the first source line;
+        // `full[1]` still carries the dropped `literal before ` prefix.
+        // Compare from the next intact line onward.
+        assert_eq!(&rows[1..], &full[2..]);
         assert_eq!(rows[0].line.spans[1].content, "````");
         assert_eq!(
             rows[0].line.spans[1].style.bg,
@@ -772,7 +828,7 @@ mod tests {
             assert!(ui::assistant_tail_rows("", 30, &theme, lead).is_empty());
             assert_eq!(
                 ui::assistant_tail_rows("\nlet n = 3;", 30, &theme, lead),
-                assistant_themed_rows("````rust\nlet n = 3;", 30, &theme)
+                assistant_themed_rows("````rust\nlet n = 3;", 30, &theme)[1..]
             );
         }
         let opening = Lead {
@@ -781,7 +837,7 @@ mod tests {
         };
         assert_eq!(
             ui::assistant_tail_rows("st\nlet x = 1;", 30, &theme, opening),
-            assistant_themed_rows("````rust\nlet x = 1;", 30, &theme)
+            assistant_themed_rows("````rust\nlet x = 1;", 30, &theme)[1..]
         );
         let closing = Lead {
             first: Some(FirstLine::Delimiter),

@@ -853,12 +853,12 @@ pub fn pr_link_for_command(command: &str, exit_code: i32, stdout: Option<&str>) 
 /// subagent transcript (`rust/subagent_runner.rs:590`) — is
 /// `<data_dir>/projects/<sanitizePath(cwd)>/<session id>.jsonl`: the legacy
 /// *shape*, under the **Rust-native** root, never `~/.doge`. `data_dir` is
-/// `claudex_home()/data`, matching `SettingsSource::DefaultDir`'s own
+/// `codeness_home()/data`, matching `SettingsSource::DefaultDir`'s own
 /// `data_dir()` (`rust/config.rs:1087`–`:1090`) for the default settings source.
 ///
 /// Known divergence: `--settings <file>` moves `data_dir` to
-/// `dirs::data_local_dir()/.claudex` in legacy resolution while this stays on
-/// `claudex_home()`. Under that flag the link therefore lands in a different
+/// `dirs::data_local_dir()/.codeness` in legacy resolution while this stays on
+/// `codeness_home()`. Under that flag the link therefore lands in a different
 /// directory from where a `/color` in the same run writes. Not invented here —
 /// it is the same approximation `/color`'s sibling writer already makes, and
 /// fixing it needs the resolved `Settings` threaded into the tool layer, which

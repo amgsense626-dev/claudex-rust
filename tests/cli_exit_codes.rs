@@ -11,14 +11,14 @@
 //! Legacy was run as
 //! `bun run ./src/bootstrap-entry.ts <argv>` (bun 1.4.0) with an isolated
 //! `CLAUDE_CONFIG_DIR` (scratch dir), `CLAUDE_CODE_GIT_BASH_PATH` set to a real
-//! `bash.exe`, and a DEAD loopback provider (`ANTHROPIC_BASE_URL=CLAUDEX_BASE_URL=
+//! `bash.exe`, and a DEAD loopback provider (`ANTHROPIC_BASE_URL=CODENESS_BASE_URL=
 //! http://127.0.0.1:9`) so nothing reached a provider. Exact commands and full
 //! captured bytes: `.loop/r99-exitcodes/LANE-NOTE.md`.
 //!
 //! ## The one allowed byte difference
 //!
-//! Legacy's program name is `claudex-legacy` (`src/main.tsx:974`); this port's
-//! is `claudex`. That token is normalised on the LEGACY side (never on both),
+//! Legacy's program name is `codeness-legacy` (`src/main.tsx:974`); this port's
+//! is `codeness`. That token is normalised on the LEGACY side (never on both),
 //! so a port printing some other name still fails. Every `expect_*` below that
 //! compares bytes applies it through [`legacy_to_port`].
 //!
@@ -26,7 +26,7 @@
 //!
 //! * It does not assert the CONTENT of clap-class error text (`unknown option`,
 //!   `invalid value`, …). Legacy emits commander's `error: <text>`, this port
-//!   emits `claudex: error: <clap text>` plus a tip/usage trailer — a recorded
+//!   emits `codeness: error: <clap text>` plus a tip/usage trailer — a recorded
 //!   text divergence (see the low-level `cli_usage_error_shape_*` tests and the
 //!   LANE-NOTE hand-back). rc + stream ARE asserted, because those are the
 //!   contract.
@@ -52,21 +52,21 @@ impl Run {
     }
 }
 
-/// Run the real port binary with an isolated config home. `CLAUDEX_CONFIG_DIR`
+/// Run the real port binary with an isolated config home. `CODENESS_CONFIG_DIR`
 /// pins every write into the temp dir, and the two host env vars that change
 /// output shape are removed (the recorded session-env distortion) so the result
 /// does not depend on the developer's shell.
 fn rust(args: &[&str]) -> Run {
     let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-absent"))
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
         .env_remove("NODE_ENV")
         .args(args)
         .output()
-        .expect("the claudex binary runs");
+        .expect("the codeness binary runs");
     Run {
         code: output.status.code(),
         out: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -76,7 +76,7 @@ fn rust(args: &[&str]) -> Run {
 
 /// The only permitted byte difference: legacy's program token.
 fn legacy_to_port(text: &str) -> String {
-    text.replace("claudex-legacy", "claudex")
+    text.replace("codeness-legacy", "codeness")
 }
 
 // ---------------------------------------------------------------------------
@@ -229,9 +229,9 @@ fn root_help_and_version_are_stdout_rc_zero() {
 #[test]
 fn version_line_is_legacy_exact_for_a_bare_version_run() {
     // The zero-import fast path (`bootstrap::classify`) prints legacy's own
-    // `(Claudex Legacy)` label; a bare run is byte-identical to legacy.
+    // `(CodeNess Legacy)` label; a bare run is byte-identical to legacy.
     let run = rust(&["--version"]);
-    assert_eq!(run.out, "0.1.0-legacy (Claudex Legacy)\n");
+    assert_eq!(run.out, "0.1.0-legacy (CodeNess Legacy)\n");
     assert_eq!(run.code, Some(0));
 }
 
@@ -243,7 +243,7 @@ fn subcommand_help_is_stdout_rc_zero_and_matches_legacy_body() {
     // inline — NOT an `include_str!` fixture — because this checkout has
     // `core.autocrlf=true`, which would check a text fixture out with CRLF and
     // break a byte comparison; explicit `\n` escapes are edge-safe.
-    let legacy_body = "Usage: claudex-legacy agents [options]\n\
+    let legacy_body = "Usage: codeness-legacy agents [options]\n\
          \n\
          List configured agents\n\
          \n\
@@ -298,7 +298,7 @@ fn bare_parent_verb_table_is_stderr_rc_one() {
             run.out
         );
         assert!(
-            run.err.starts_with("Usage: claudex "),
+            run.err.starts_with("Usage: codeness "),
             "`{verb}` must print its verb table to stderr: {:?}",
             run.err
         );
@@ -343,12 +343,12 @@ fn print_stream_json_requires_verbose_on_stderr() {
 #[test]
 fn credentialless_print_run_fails_on_stderr() {
     let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-absent"))
-        .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
-        .env_remove("CLAUDEX_API_KEY")
+        .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
@@ -356,7 +356,7 @@ fn credentialless_print_run_fails_on_stderr() {
         .env_remove("NODE_ENV")
         .args(["-p", "hi"])
         .output()
-        .expect("claudex runs");
+        .expect("codeness runs");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(

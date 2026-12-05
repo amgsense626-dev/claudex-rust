@@ -1,6 +1,6 @@
-Usage: claudex-legacy [options] [command] [prompt]
+Usage: codeness-legacy [options] [command] [prompt]
 
-Legacy TypeScript CLI retained during the Claudex Rust migration
+Legacy TypeScript CLI retained during the CodeNess Rust migration
 
 Arguments:
   prompt                                            Your prompt

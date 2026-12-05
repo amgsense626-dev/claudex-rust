@@ -1,5 +1,5 @@
 //! WEB-CLI lane — `/web-setup`'s explicit Continue argument, driven through the
-//! shipped `claudex` binary against a loopback mock this file starts itself.
+//! shipped `codeness` binary against a loopback mock this file starts itself.
 //!
 //! ## What the command does
 //!
@@ -26,7 +26,7 @@
 //!
 //! ## What this file proves, and what it cannot
 //!
-//! Proven end to end through `CARGO_BIN_EXE_claudex`:
+//! Proven end to end through `CARGO_BIN_EXE_codeness`:
 //!
 //! 1. `/web-setup` with no argument prints the legacy dialog text and sends no
 //!    HTTP request whatsoever.
@@ -68,7 +68,7 @@
 //!
 //! Everything lives under the crate's own `target/`, never `%TEMP%` (this host
 //! denies `tempfile::tempdir()` there — see `tests/cli_lane_r80.rs`): the working
-//! directory, the `CLAUDEX_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` homes, `HOME`,
+//! directory, the `CODENESS_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` homes, `HOME`,
 //! `USERPROFILE` and the fake `gh`. Trust is pre-accepted in
 //! `config/config.json` for the git root, the shape
 //! `tests/busy_turn_interrupt_fixture.rs:280-303` established. Credentials are a
@@ -227,7 +227,7 @@ fn sample(bytes: &[u8]) -> String {
 }
 
 fn binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_claudex"))
+    PathBuf::from(env!("CARGO_BIN_EXE_codeness"))
 }
 
 /// Scratch under the crate's own `target/`, never `%TEMP%`.
@@ -281,7 +281,7 @@ fn command_line(args: &[&str]) -> String {
 /// Every credential variable is REMOVED rather than blanked, so a saved key in
 /// the operator's own environment can never be inherited by this run; the
 /// config home and the home directory both point at the scratch dir, so nothing
-/// reads the real `~/.claudex`. `CLAUDE_*`/`CLAUDEX_*` switches are dropped too;
+/// reads the real `~/.codeness`. `CLAUDE_*`/`CODENESS_*` switches are dropped too;
 /// the only credentials the child gets are the fixture bearer/GH token and the
 /// loopback endpoints pushed through `extra`.
 fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) -> Option<Vec<u16>> {
@@ -289,7 +289,7 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
         .filter(|(key, _)| {
             !matches!(
                 key.as_str(),
-                "CLAUDEX_API_KEY"
+                "CODENESS_API_KEY"
                     | "ANTHROPIC_API_KEY"
                     | "ANTHROPIC_AUTH_TOKEN"
                     | "ANTHROPIC_BASE_URL"
@@ -305,11 +305,11 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
                     | "ALL_PROXY"
                     | "NO_PROXY"
             ) && !key.starts_with("CLAUDE_")
-                && !key.starts_with("CLAUDEX_")
+                && !key.starts_with("CODENESS_")
         })
         .collect();
     pairs.push((
-        "CLAUDEX_CONFIG_DIR".into(),
+        "CODENESS_CONFIG_DIR".into(),
         config_home.to_string_lossy().into_owned(),
     ));
     pairs.push((
@@ -711,15 +711,15 @@ impl WebSetupRun {
             &[
                 // A local fake credential, never a real key: the only endpoint
                 // it can authorise is a loopback probe.
-                ("CLAUDEX_API_KEY", "sk-ant-fake-web-cli"),
+                ("CODENESS_API_KEY", "sk-ant-fake-web-cli"),
                 ("ANTHROPIC_BASE_URL", model.url().as_str()),
-                ("CLAUDEX_BASE_URL", model.url().as_str()),
+                ("CODENESS_BASE_URL", model.url().as_str()),
                 ("CLAUDE_CODE_OAUTH_API_BASE_URL", model.url().as_str()),
                 ("CLAUDE_CODE_OAUTH_TOKEN_URL", model.url().as_str()),
-                ("CLAUDEX_MAX_RETRIES", "0"),
+                ("CODENESS_MAX_RETRIES", "0"),
                 // The GrowthBook / policy stand-in (`rust/commands.rs:14438-14447`,
                 // `:14520`, `rust/commands.rs:16057-16060`).
-                ("CLAUDEX_WEB_SETUP_ALLOWED", "1"),
+                ("CODENESS_WEB_SETUP_ALLOWED", "1"),
                 // The signed-in fixture: `first_party_oauth`
                 // (`rust/commands.rs:14744-14746`).
                 ("CLAUDE_CODE_OAUTH_TOKEN", credentials.bearer),

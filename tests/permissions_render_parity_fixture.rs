@@ -3,7 +3,7 @@
 //!
 //! ## What was wrong
 //!
-//! `claudex permissions` (`commands::permissions_command`) printed
+//! `codeness permissions` (`commands::permissions_command`) printed
 //! `summary()` **and** `effective_report()`. The interactive `/permissions` arm
 //! (`main.rs`, `handle_action`'s `slash::Action::Permissions`) printed
 //! `summary()` alone — on a value built by the same `crate::tool_permissions`. So a
@@ -94,25 +94,25 @@ const NEUTRAL_ARGS: &[&str] = &[
 ];
 
 /// Run the real binary. Both config scopes point at fresh empty directories
-/// because `SettingsPaths::resolve` reads `CLAUDEX_CONFIG_DIR` for the user scope
+/// because `SettingsPaths::resolve` reads `CODENESS_CONFIG_DIR` for the user scope
 /// and `CLAUDE_CONFIG_DIR` for the legacy scope: an inherited value would add the
 /// developer's own rules — and their own validation errors — to every arm here.
 /// `NODE_ENV` is removed rather than overridden; `context.rs` suppresses meta
 /// context under `NODE_ENV=test`, which changes the request wire shape and is
 /// irrelevant to these assertions but must not be an invisible input.
 fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("claudex-home"))
+        .env("CODENESS_CONFIG_DIR", dir.join("codeness-home"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-home"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
-        .env("CLAUDEX_API_KEY", "render-parity-key")
+        .env("CODENESS_API_KEY", "render-parity-key")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_ENABLE_TASKS")
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 fn stdout(out: &std::process::Output) -> String {
@@ -128,7 +128,7 @@ fn verb(dir: &std::path::Path) -> String {
     let out = run(dir, &["permissions"]);
     assert!(
         out.status.success(),
-        "`claudex permissions` exited {}: stderr {}",
+        "`codeness permissions` exited {}: stderr {}",
         out.status,
         stderr(&out)
     );
@@ -156,7 +156,7 @@ fn slash(dir: &std::path::Path) -> String {
     let text = stdout(&out);
     assert!(
         out.status.success() && text.contains("Permissions\n"),
-        "`claudex -p /permissions` did not print the report (exit {}, stdout {text:?}, \
+        "`codeness -p /permissions` did not print the report (exit {}, stdout {text:?}, \
          stderr {}); the slash arm must answer locally, not fall through to the provider",
         out.status,
         stderr(&out)
@@ -281,7 +281,7 @@ fn the_two_reports_differ_only_by_the_interactive_tool_gate() {
             .collect();
         let tail: Vec<String> = if verb_body.len() != slash_body.len() {
             let (long, short, long_surface) = if verb_body.len() > slash_body.len() {
-                (&verb_body, &slash_body, "claudex permissions")
+                (&verb_body, &slash_body, "codeness permissions")
             } else {
                 (&slash_body, &verb_body, "slash /permissions")
             };
@@ -313,7 +313,7 @@ fn the_slash_report_carries_the_per_tool_block_the_verb_reports() {
 
     assert!(
         verb_report.contains(EFFECTIVE_HEADER),
-        "surface `claudex permissions` lost the per-tool block; the report is back to \
+        "surface `codeness permissions` lost the per-tool block; the report is back to \
          shape-only: {verb_report:?}"
     );
     assert!(
@@ -350,7 +350,7 @@ fn a_settings_rule_moves_both_reports_the_same_way() {
     let treated = (verb(with.path()), slash(with.path()));
 
     for (surface, before, after) in [
-        ("claudex permissions", &baseline.0, &treated.0),
+        ("codeness permissions", &baseline.0, &treated.0),
         ("slash /permissions", &baseline.1, &treated.1),
     ] {
         assert_eq!(
@@ -435,7 +435,7 @@ fn a_refused_document_is_inert_on_both_surfaces_and_the_notice_stays_off_stdout(
     let slash_report = slash(dir.path());
 
     for (surface, report) in [
-        ("claudex permissions", &verb_report),
+        ("codeness permissions", &verb_report),
         ("slash /permissions", &slash_report),
     ] {
         assert_eq!(
@@ -476,7 +476,7 @@ fn neither_report_echoes_what_it_was_not_asked_about() {
     let verb_report = verb(dir.path());
     let slash_report = slash(dir.path());
     for (surface, report) in [
-        ("claudex permissions", &verb_report),
+        ("codeness permissions", &verb_report),
         ("slash /permissions", &slash_report),
     ] {
         assert_eq!(field(report, "Grep"), "Grep: deny", "{surface}");

@@ -36,7 +36,7 @@
 use std::process::Command;
 
 /// Legacy's captured size for each verb MINUS 7 bytes: legacy's program name is
-/// `claudex-legacy` (`src/main.tsx:974`) and this CLI's is `claudex`, so the two
+/// `codeness-legacy` (`src/main.tsx:974`) and this CLI's is `codeness`, so the two
 /// listings differ by exactly that token and nothing else — the same arithmetic
 /// the auth goldens record (`tests/cli_fixture.rs:2519-2523`) and the same
 /// substitution `mcp_command` documents at `rust/commands.rs:616-618`.
@@ -59,7 +59,7 @@ fn subcommand_help_sizes_are_legacy_minus_the_program_token() {
 
 /// The five verbs answer `--help` and `-h` with legacy's own bytes on stdout at
 /// rc 0, where they previously answered clap's
-/// `Usage: claudex[.exe] <verb> [ARGS]...`.
+/// `Usage: codeness[.exe] <verb> [ARGS]...`.
 ///
 /// This is the gate for the `disable_help_flag = true` attributes on `Agents`,
 /// `Doctor`, `Install`, `SetupToken` and `Update` (`rust/cli_args.rs`) and for
@@ -85,12 +85,12 @@ fn five_legacy_verbs_print_captured_help_on_both_flag_spellings() {
             assert_eq!(
                 out.status.code(),
                 Some(0),
-                "`claudex {verb} {spelling}` exited {:?}, stderr={stderr:?}",
+                "`codeness {verb} {spelling}` exited {:?}, stderr={stderr:?}",
                 out.status.code()
             );
             assert_eq!(
                 &stdout, wanted,
-                "`claudex {verb} {spelling}` printed the wrong bytes"
+                "`codeness {verb} {spelling}` printed the wrong bytes"
             );
             assert!(
                 !stdout.contains("[ARGS]"),
@@ -98,14 +98,14 @@ fn five_legacy_verbs_print_captured_help_on_both_flag_spellings() {
             );
             assert!(
                 stderr.is_empty(),
-                "`claudex {verb} {spelling}` also wrote to stderr: {stderr:?}"
+                "`codeness {verb} {spelling}` also wrote to stderr: {stderr:?}"
             );
         }
     }
 }
 
 /// The `upgrade` alias shares `update`'s variant, so it must share its bytes.
-/// Left to clap, the alias path prints `Usage: claudex.exe upgrade [ARGS]...`
+/// Left to clap, the alias path prints `Usage: codeness.exe upgrade [ARGS]...`
 /// while `update --help` prints commander's block — the same split the `plugins`
 /// alias had to be fixed for (`rust/cli_args.rs:687-692`).
 #[test]
@@ -145,12 +145,12 @@ fn help_beats_a_positional_or_a_sibling_flag_after_the_verb() {
         assert_eq!(
             out.status.code(),
             Some(0),
-            "`claudex {argv:?}` exited {:?}, stdout={stdout:?}",
+            "`codeness {argv:?}` exited {:?}, stdout={stdout:?}",
             out.status.code()
         );
         assert_eq!(
             &stdout, wanted,
-            "`claudex {argv:?}` did not print the help block"
+            "`codeness {argv:?}` did not print the help block"
         );
     }
 }
@@ -167,7 +167,7 @@ fn help_beats_a_positional_or_a_sibling_flag_after_the_verb() {
 /// Valid options are: user, project, local` and write nothing to stdout. The
 /// `=` spelling is a single argv token (`--setting-sources=-h`), so commander
 /// splits on the first `=` and validates `-h` as the value. This CLI reaches the
-/// same decision with its own envelope (`claudex: Invalid setting source: ...`,
+/// same decision with its own envelope (`codeness: Invalid setting source: ...`,
 /// the pre-existing prefix difference on this surface, asserted by substring);
 /// what matters for the parse is that the value is rejected and help is NOT
 /// printed. Remove the `tokens.next()` from `subcommand_help_text` and the first
@@ -185,20 +185,20 @@ fn a_help_flag_in_the_setting_sources_value_position_is_not_help() {
         assert_eq!(
             out.status.code(),
             Some(1),
-            "`claudex {argv:?}` exited {:?}, not the refusal rc 1; stdout={stdout:?} stderr={stderr:?}",
+            "`codeness {argv:?}` exited {:?}, not the refusal rc 1; stdout={stdout:?} stderr={stderr:?}",
             out.status.code()
         );
         assert!(
             stdout.is_empty(),
-            "`claudex {argv:?}` wrote to stdout instead of refusing on stderr: {stdout:?}"
+            "`codeness {argv:?}` wrote to stdout instead of refusing on stderr: {stdout:?}"
         );
         assert!(
             !stdout.contains(AGENTS_HELP),
-            "`claudex {argv:?}` printed the help block; the value position was read as a help flag: {stdout:?}"
+            "`codeness {argv:?}` printed the help block; the value position was read as a help flag: {stdout:?}"
         );
         assert!(
             stderr.contains(&format!("Invalid setting source: {value}")),
-            "`claudex {argv:?}` did not reject {value} as a setting source: {stderr:?}"
+            "`codeness {argv:?}` did not reject {value} as a setting source: {stderr:?}"
         );
     }
 }
@@ -221,22 +221,22 @@ fn bare_help_word_still_refuses_rather_than_printing_help() {
         assert_eq!(
             out.status.code(),
             Some(1),
-            "`claudex {verb} help` exited {:?}, stderr={stderr:?}",
+            "`codeness {verb} help` exited {:?}, stderr={stderr:?}",
             out.status.code()
         );
         assert!(
             stdout.is_empty(),
-            "`claudex {verb} help` wrote to stdout: {stdout:?}"
+            "`codeness {verb} help` wrote to stdout: {stdout:?}"
         );
         assert!(
-            !stderr.contains("Usage: claudex"),
-            "`claudex {verb} help` printed a help block instead of refusing: {stderr:?}"
+            !stderr.contains("Usage: codeness"),
+            "`codeness {verb} help` printed a help block instead of refusing: {stderr:?}"
         );
     }
 }
 
 /// A global `--help` placed BEFORE the verb is legacy's top-level help
-/// (`claudex-legacy --help agents` prints 8491 bytes of it, measured), never the
+/// (`codeness-legacy --help agents` prints 8491 bytes of it, measured), never the
 /// verb's own block. The interception lives in `dispatch_command`, downstream of
 /// clap's global flag, so this asserts that enabling the five variants did not
 /// let a subcommand block leak into the global-help path.
@@ -249,7 +249,7 @@ fn global_help_before_the_verb_does_not_print_a_subcommand_block() {
         assert_eq!(
             out.status.code(),
             Some(0),
-            "`claudex --help {verb}` must exit 0"
+            "`codeness --help {verb}` must exit 0"
         );
         for (block_verb, block) in [
             ("agents", AGENTS_HELP),
@@ -260,7 +260,7 @@ fn global_help_before_the_verb_does_not_print_a_subcommand_block() {
         ] {
             assert!(
                 !stdout.contains(block),
-                "`claudex --help {verb}` leaked the `{block_verb}` help block into the top-level help"
+                "`codeness --help {verb}` leaked the `{block_verb}` help block into the top-level help"
             );
         }
     }
@@ -291,7 +291,7 @@ fn the_five_verbs_keep_their_non_help_behaviour() {
         "bare `doctor` must still run"
     );
     assert!(
-        !String::from_utf8_lossy(&doctor.stdout).starts_with("Usage: claudex doctor"),
+        !String::from_utf8_lossy(&doctor.stdout).starts_with("Usage: codeness doctor"),
         "bare `doctor` printed help instead of its availability line"
     );
     for verb in ["agents", "install", "setup-token", "update"] {
@@ -299,23 +299,23 @@ fn the_five_verbs_keep_their_non_help_behaviour() {
         assert_eq!(
             out.status.code(),
             Some(1),
-            "`claudex {verb} --definitely-not-an-option` must still be refused"
+            "`codeness {verb} --definitely-not-an-option` must still be refused"
         );
         assert!(
             String::from_utf8_lossy(&out.stdout).is_empty(),
-            "`claudex {verb}` printed help on a refused option"
+            "`codeness {verb}` printed help on a refused option"
         );
     }
 }
 
 fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env_remove("NODE_ENV")
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 // The five goldens, written with explicit `\n` escapes rather than multi-line
@@ -324,12 +324,12 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
 // comparison should depend on; an escaped literal is the form the auth goldens
 // already use (`tests/cli_fixture.rs:2466-2513`).
 //
-// Each block is legacy's captured output with `claudex-legacy` replaced by
-// `claudex` and nothing else changed: same blank lines, same option-column
+// Each block is legacy's captured output with `codeness-legacy` replaced by
+// `codeness` and nothing else changed: same blank lines, same option-column
 // padding, same wrap of the two long descriptions, same `-h, --help` row.
 
 const AGENTS_HELP: &str = concat!(
-    "Usage: claudex agents [options]\n",
+    "Usage: codeness agents [options]\n",
     "\n",
     "List configured agents\n",
     "\n",
@@ -340,7 +340,7 @@ const AGENTS_HELP: &str = concat!(
 );
 
 const DOCTOR_HELP: &str = concat!(
-    "Usage: claudex doctor [options]\n",
+    "Usage: codeness doctor [options]\n",
     "\n",
     "Check the health of your Claude Code auto-updater. Note: The workspace trust\n",
     "dialog is skipped and stdio servers from .mcp.json are spawned for health\n",
@@ -351,7 +351,7 @@ const DOCTOR_HELP: &str = concat!(
 );
 
 const INSTALL_HELP: &str = concat!(
-    "Usage: claudex install [options] [target]\n",
+    "Usage: codeness install [options] [target]\n",
     "\n",
     "Install Claude Code native build. Use [target] to specify version (stable,\n",
     "latest, or specific version)\n",
@@ -362,7 +362,7 @@ const INSTALL_HELP: &str = concat!(
 );
 
 const SETUP_TOKEN_HELP: &str = concat!(
-    "Usage: claudex setup-token [options]\n",
+    "Usage: codeness setup-token [options]\n",
     "\n",
     "Set up a long-lived authentication token (requires Claude subscription)\n",
     "\n",
@@ -371,7 +371,7 @@ const SETUP_TOKEN_HELP: &str = concat!(
 );
 
 const UPDATE_HELP: &str = concat!(
-    "Usage: claudex update|upgrade [options]\n",
+    "Usage: codeness update|upgrade [options]\n",
     "\n",
     "Check for updates and install if available\n",
     "\n",

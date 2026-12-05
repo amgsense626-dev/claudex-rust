@@ -211,12 +211,12 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 /// The binary with the ambient provider environment cleared, then pointed at the
-/// loopback mock. `CLAUDEX_BASE_URL` is what the resolver reads for the Claudex
+/// loopback mock. `CODENESS_BASE_URL` is what the resolver reads for the CodeNess
 /// dialect; `ANTHROPIC_BASE_URL` is set as well because both are consulted.
 fn run_against(port: u16, scratch: &Path, extra: &[&str]) -> (Option<i32>, String, String) {
     let home = scratch.join("home");
-    std::fs::create_dir_all(home.join(".claudex")).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    std::fs::create_dir_all(home.join(".codeness")).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     for name in [
         "ANTHROPIC_MODEL",
         "ANTHROPIC_AUTH_TOKEN",
@@ -230,13 +230,13 @@ fn run_against(port: u16, scratch: &Path, extra: &[&str]) -> (Option<i32>, Strin
         .current_dir(scratch)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env("CLAUDEX_CONFIG_DIR", home.join(".claudex"))
-        .env("CLAUDEX_BASE_URL", format!("http://127.0.0.1:{port}"))
+        .env("CODENESS_CONFIG_DIR", home.join(".codeness"))
+        .env("CODENESS_BASE_URL", format!("http://127.0.0.1:{port}"))
         .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
         .env("ANTHROPIC_API_KEY", "mock-key")
-        .env("CLAUDEX_API_KEY", "mock-key")
+        .env("CODENESS_API_KEY", "mock-key")
         .output()
-        .expect("spawn claudex");
+        .expect("spawn codeness");
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),

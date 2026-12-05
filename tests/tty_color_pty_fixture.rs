@@ -107,8 +107,8 @@
 //! an empty value would silently turn colour ON. `NO_COLOR`/`CLICOLOR` are
 //! removed too even though the ladder ignores them, and all credential
 //! variables are removed so a saved key in the operator's environment can never
-//! be inherited. `CLAUDEX_CONFIG_DIR`/`HOME` point at a scratch directory under
-//! `target/`, never the real `~/.claudex`.
+//! be inherited. `CODENESS_CONFIG_DIR`/`HOME` point at a scratch directory under
+//! `target/`, never the real `~/.codeness`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -153,7 +153,7 @@ const LADDER_AND_COLOUR_KEYS: &[&str] = &[
 /// operator's environment must not be able to supply a credential, an endpoint
 /// or a config home to a child this fixture spawns.
 const CREDENTIAL_KEYS: &[&str] = &[
-    "CLAUDEX_API_KEY",
+    "CODENESS_API_KEY",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
@@ -172,7 +172,7 @@ const CREDENTIAL_KEYS: &[&str] = &[
 const REFUSAL_WORDS: [&str; 4] = ["Error:", "--tmux", "requires", "--worktree"];
 
 fn binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_claudex"))
+    PathBuf::from(env!("CARGO_BIN_EXE_codeness"))
 }
 
 /// Scratch under the crate's own `target/`, the convention the other PTY
@@ -232,7 +232,7 @@ fn isolated_env(config_home: &Path, home: &Path, extra: &[(&str, &str)]) -> Opti
         })
         .collect();
     pairs.push((
-        "CLAUDEX_CONFIG_DIR".into(),
+        "CODENESS_CONFIG_DIR".into(),
         config_home.to_string_lossy().into_owned(),
     ));
     pairs.push((
@@ -331,7 +331,7 @@ fn parameterised_sgr(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Spawn `claudex --tmux` under the pseudo-console, collect everything the
+/// Spawn `codeness --tmux` under the pseudo-console, collect everything the
 /// console relayed, and make sure the child is gone.
 ///
 /// `read_until_exit` already terminates a child that overruns the timeout, and

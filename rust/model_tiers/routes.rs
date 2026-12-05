@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn agent_model_names_are_opaque_until_an_alias_is_configured() {
-        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
         let routes = AgentModelRoutes::from_settings(
             &json!({
                 "modelSelection": {
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn custom_model_ids_remain_literal_and_unmapped_tiers_inherit() {
-        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
         // `model` is an opaque deployment reference; only `model_tier` (or a
         // configured alias) selects a capability.
         let routes = AgentModelRoutes::from_settings(&json!({}), &settings());
@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn retired_family_names_are_rejected_until_the_migration_switch_is_on() {
-        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
         let routes = AgentModelRoutes::from_settings(
             &json!({"modelSelection": {"balance": "Org/Balance"}}),
             &settings(),
@@ -426,7 +426,7 @@ mod tests {
             "without migration a retired family name is refused, not sent verbatim"
         );
         drop(_migration);
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         assert_eq!(
             routes
                 .resolve(

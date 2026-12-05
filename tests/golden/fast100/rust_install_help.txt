@@ -1,4 +1,4 @@
-Usage: claudex install [options] [target]
+Usage: codeness install [options] [target]
 
 Install Claude Code native build. Use [target] to specify version (stable,
 latest, or specific version)

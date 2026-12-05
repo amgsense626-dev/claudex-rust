@@ -35,10 +35,10 @@ use crate::words::Rng;
 
 /// Test-only seam: when set, [`ExternalEditor::open`] appends the plan path to
 /// this file instead of launching a process. Never read by legacy; the name is
-/// deliberately `CLAUDEX_`-prefixed so it cannot collide with `$EDITOR` or a
+/// deliberately `CODENESS_`-prefixed so it cannot collide with `$EDITOR` or a
 /// legacy variable. The fixture asserts the launch target through this file,
 /// which is why no test opens a real editor.
-pub const OPEN_RECORD_ENV: &str = "CLAUDEX_PLAN_OPEN_RECORD";
+pub const OPEN_RECORD_ENV: &str = "CODENESS_PLAN_OPEN_RECORD";
 
 /// Where a resumed or fresh session found its plan slug.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

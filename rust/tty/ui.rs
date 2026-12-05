@@ -1,4 +1,4 @@
-﻿use std::{ops::Range, time::Instant};
+use std::{ops::Range, time::Instant};
 
 use ratatui::{
     buffer::Buffer,
@@ -487,6 +487,11 @@ fn surface_row_limit(state: &InteractiveState) -> usize {
     inline_row_limit(state.size.1)
 }
 
+/// Below this many content rows, a collapsed request footer is less useful
+/// than the welcome identity. The footer summary can still name the model, but
+/// it cannot show the project, while the header shows both.
+const TINY_WELCOME_LIMIT: usize = 4;
+
 /// The inline surface's row budget, derived in one place so [`render`] and
 /// [`viewport_height`] cannot disagree about how many rows the frame occupies.
 ///
@@ -617,12 +622,18 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     let remaining = limit - input_rows;
     let progress_rows = progress.len().min(remaining.saturating_sub(minimum_footer));
     let available_footer = remaining - progress_rows;
+    let welcome_identity_floor =
+        if state.chrome && state.show_welcome && limit <= TINY_WELCOME_LIMIT {
+            limit.saturating_sub(input_rows + minimum_footer).min(2)
+        } else {
+            0
+        };
     let metrics = if state.chrome && !state.help_open && !suggestions && !state.multiline.active() {
         state.identity.request_footer().rows(
             &state.identity.effort,
             now,
             width,
-            available_footer.saturating_sub(1),
+            available_footer.saturating_sub(1 + welcome_identity_floor),
             &state.theme,
         )
     } else {
@@ -2841,21 +2852,69 @@ fn submit_key(state: &InteractiveState) -> Option<String> {
     .then(|| "Enter".to_owned())
 }
 
-/// Status messages carry severity without widening every setter's signature.
-/// Failure prefixes the CLI already emits (`Failed to save …`, `history not
-/// saved: …`, `Voice error: …`) render in the error role instead of the
-/// interactive accent; everything else keeps the neutral suggestion colour.
-fn status_style(state: &InteractiveState, status: &str) -> Style {
-    let role = if status.starts_with("Failed")
-        || status.starts_with("Error")
-        || status.starts_with("Voice error")
-        || status.starts_with("history not saved")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusSeverity {
+    Neutral,
+    Warning,
+    Error,
+}
+
+/// Classify the status row's message by the shape the CLI actually emits.
+///
+/// The renderer receives a single untyped string, so the words are the only
+/// severity channel available. Keep this broader than a handful of exact
+/// prefixes: failures also arrive as `Could not …`, `Model picker failed`,
+/// `Permissions dialog unavailable`, and `Found N keybinding errors`, none of
+/// which should keep the interactive accent used for ordinary notices.
+fn status_severity(status: &str) -> StatusSeverity {
+    let text = status.trim_start().to_ascii_lowercase();
+    let prefix_error = [
+        "error",
+        "failed",
+        "failure",
+        "cannot",
+        "can't",
+        "could not",
+        "unable to",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix));
+    let embedded_error = [
+        " failed",
+        " error",
+        " unavailable",
+        " invalid ",
+        " not saved",
+        " timed out",
+        " rejected",
+        " denied",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker));
+    if prefix_error || embedded_error {
+        return StatusSeverity::Error;
+    }
+    if text.starts_with("warning")
+        || text.starts_with("interrupting")
+        || text.contains("interrupted")
+        || text.contains("request cancelled")
+        || text.contains("queue full")
+        || text.contains("already queued")
     {
-        "error"
-    } else if status.starts_with("Warning") || status.contains("not saved") {
-        "warning"
-    } else {
-        "suggestion"
+        return StatusSeverity::Warning;
+    }
+    StatusSeverity::Neutral
+}
+
+/// Status messages carry severity without widening every setter's signature.
+/// Failures render in the error role and recoverable interruptions or
+/// rejected queue operations in the warning role; ordinary notices keep the
+/// neutral suggestion colour.
+fn status_style(state: &InteractiveState, status: &str) -> Style {
+    let role = match status_severity(status) {
+        StatusSeverity::Error => "error",
+        StatusSeverity::Warning => "warning",
+        StatusSeverity::Neutral => "suggestion",
     };
     state.theme.style(role).unwrap_or_default()
 }
@@ -3886,7 +3945,10 @@ mod composer_frame_tests {
             }
             match h {
                 24 => {
-                    assert_eq!(header[0], format!("Claudex v{}", env!("CARGO_PKG_VERSION")));
+                    assert_eq!(
+                        header[0],
+                        format!("CodeNess v{}", env!("CARGO_PKG_VERSION"))
+                    );
                     let project_column = header[1].find("Project").unwrap();
                     assert_eq!(
                         header[1].trim_start().split_whitespace().next(),
@@ -3916,7 +3978,39 @@ mod composer_frame_tests {
         state.resize(80, 24);
         state.show_welcome = false;
         assert!(header_plain_rows(&state, now).is_empty());
-        assert!(!draw(&state).1.join("\n").contains("Claudex v"));
+        assert!(!draw(&state).1.join("\n").contains("CodeNess v"));
+    }
+
+    #[test]
+    fn tiny_welcome_prefers_identity_over_collapsed_telemetry() {
+        let mut state = editor();
+        state.show_welcome = true;
+        state.identity.model = "Sonnet 4.6".into();
+        state.identity.billing = "Team API".into();
+        state.project = r"E:\工作\小站".into();
+        let now = Instant::now();
+        for (height, expected) in [
+            (
+                5,
+                vec![
+                    "Sonnet 4.6 · Team API".to_owned(),
+                    r"E:\工作\小站".to_owned(),
+                ],
+            ),
+            (4, vec!["Sonnet 4.6 · 小站".to_owned()]),
+        ] {
+            state.resize(32, height);
+            let rows = draw(&state).1;
+            assert_eq!(
+                header_plain_rows(&state, now),
+                expected,
+                "height={height}: {rows:?}"
+            );
+            assert!(
+                !rows.iter().any(|row| row.contains("Model ")),
+                "collapsed telemetry displaced the welcome identity: {rows:?}"
+            );
+        }
     }
 
     #[test]
@@ -4001,6 +4095,40 @@ mod composer_frame_tests {
         state.show_shortcut_hint = false;
         let rows = draw(&state).1.join("\n");
         assert!(rows.contains("Draft") && !rows.contains("shortcuts") && !rows.contains("to send"));
+    }
+
+    #[test]
+    fn status_row_colours_cli_failures_and_recoverable_warnings() {
+        let state = editor();
+        let style = |status: &str| status_style(&state, status).fg;
+        let error = state.theme.color("error").expect("dark has an error role");
+        let warning = state
+            .theme
+            .color("warning")
+            .expect("dark has a warning role");
+        for status in [
+            "Could not apply session controls: provider unavailable",
+            "Model picker failed: network error",
+            "Permissions dialog unavailable: boom",
+            "Found 1 keybinding error \u{b7} /doctor for details",
+            "history not saved: disk full",
+        ] {
+            assert_eq!(style(status), Some(error), "{status}");
+        }
+        for status in [
+            "interrupting\u{2026}",
+            "turn interrupted - queued prompts kept",
+            "Request cancelled by user",
+            "queue full - prompt kept in the editor",
+        ] {
+            assert_eq!(style(status), Some(warning), "{status}");
+        }
+        assert_ne!(
+            style("ordinary host notice"),
+            Some(error),
+            "a neutral notice must not be painted as a failure"
+        );
+        assert_ne!(style("ordinary host notice"), Some(warning));
     }
 
     #[test]

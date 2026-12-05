@@ -14,7 +14,7 @@
 //! `commands::ApiSideQuestionRunner` issues one streamed, tool-free turn over
 //! that client. This fixture measures the consequence, not the wiring:
 //!
-//! 1. It spawns the real `claudex` binary inside a ConPTY so the TUI's
+//! 1. It spawns the real `codeness` binary inside a ConPTY so the TUI's
 //!    `non_interactive == false` dispatch path is reachable — the same harness
 //!    `tests/tui_pty_acceptance.rs` uses.
 //! 2. It types `/btw what is a mutex`.
@@ -56,13 +56,13 @@ mod pty;
 use pty::{PtySession, PtySize};
 
 fn binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_claudex"))
+    PathBuf::from(env!("CARGO_BIN_EXE_codeness"))
 }
 
 /// Scratch under the crate's own `target/`, never `%TEMP%`.
 fn scratch(tag: &str) -> PathBuf {
     let path = std::env::temp_dir()
-        .join("claudex-tests")
+        .join("codeness-tests")
         .join(std::process::id().to_string())
         .join("lane-r144-queries2")
         .join(tag);
@@ -144,7 +144,7 @@ fn isolated_env(config_home: &Path, home: &Path, extra: &[(&str, &str)]) -> Opti
         .filter(|(key, _)| {
             !matches!(
                 key.as_str(),
-                "CLAUDEX_API_KEY"
+                "CODENESS_API_KEY"
                     | "ANTHROPIC_API_KEY"
                     | "ANTHROPIC_AUTH_TOKEN"
                     | "ANTHROPIC_BASE_URL"
@@ -169,7 +169,7 @@ fn isolated_env(config_home: &Path, home: &Path, extra: &[(&str, &str)]) -> Opti
         })
         .collect();
     pairs.push((
-        "CLAUDEX_CONFIG_DIR".into(),
+        "CODENESS_CONFIG_DIR".into(),
         config_home.to_string_lossy().into_owned(),
     ));
     pairs.push((
@@ -346,13 +346,13 @@ fn btw_answers_through_the_production_runner_over_a_loopback_provider() {
         &config,
         &cwd,
         &[
-            ("CLAUDEX_API_KEY", "sk-ant-fake-lane-r144"),
+            ("CODENESS_API_KEY", "sk-ant-fake-lane-r144"),
             ("ANTHROPIC_API_KEY", "sk-ant-fake-lane-r144"),
             ("ANTHROPIC_BASE_URL", provider.address.as_str()),
-            ("CLAUDEX_BASE_URL", provider.address.as_str()),
+            ("CODENESS_BASE_URL", provider.address.as_str()),
             ("OPENAI_BASE_URL", provider.address.as_str()),
             ("GEMINI_BASE_URL", provider.address.as_str()),
-            ("CLAUDEX_MAX_RETRIES", "0"),
+            ("CODENESS_MAX_RETRIES", "0"),
             ("API_TIMEOUT_MS", "15000"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("HTTP_PROXY", "http://127.0.0.1:9"),

@@ -637,7 +637,7 @@ fn global_config_ladder() -> Result<(PathBuf, Value, PathBuf)> {
     Ok((
         paths.legacy_global_config_file(),
         crate::config::default_global_config(),
-        paths.claudex_home.join("backups"),
+        paths.codeness_home.join("backups"),
     ))
 }
 

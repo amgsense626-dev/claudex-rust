@@ -1,4 +1,4 @@
-//! `claudex permissions` must report the policy the resolver actually computes,
+//! `codeness permissions` must report the policy the resolver actually computes,
 //! not a compiled-in constant — lane r56-perms.
 //!
 //! ## What the defect was
@@ -35,19 +35,19 @@ use std::process::Command;
 /// Run the binary in a clean home with `cwd` as the working directory.
 ///
 /// Both config-dir env vars are pointed at a fresh empty directory per run:
-/// `SettingsPaths::resolve` (rust/config.rs:2192) reads `CLAUDEX_CONFIG_DIR` for
+/// `SettingsPaths::resolve` (rust/config.rs:2192) reads `CODENESS_CONFIG_DIR` for
 /// the user scope and `CLAUDE_CONFIG_DIR` for the legacy scope, so an inherited
 /// value from the developer's shell would silently add rules to the "control" arm
 /// and make every assertion below vacuous.
-fn claudex(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+fn codeness(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("claudex-home"))
+        .env("CODENESS_CONFIG_DIR", dir.join("codeness-home"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-home"))
         .env_remove("NODE_ENV")
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 fn stdout(out: &std::process::Output) -> String {
@@ -79,7 +79,7 @@ fn a_deny_rule_in_settings_moves_the_report_that_previously_ignored_it() {
     let control = with_project_settings("{}");
     let treated = with_project_settings(r#"{"permissions":{"deny":["Read"]}}"#);
 
-    let before = claudex(control.path(), &["permissions"]);
+    let before = codeness(control.path(), &["permissions"]);
     assert!(
         before.status.success(),
         "{}",
@@ -89,7 +89,7 @@ fn a_deny_rule_in_settings_moves_the_report_that_previously_ignored_it() {
     assert_eq!(line(&before, "denied rules"), "denied rules: 0");
     assert_eq!(line(&before, "Read"), "Read: allow");
 
-    let after = claudex(treated.path(), &["permissions"]);
+    let after = codeness(treated.path(), &["permissions"]);
     assert!(
         after.status.success(),
         "{}",
@@ -125,7 +125,7 @@ fn deny_ask_and_allow_each_move_their_own_tool() {
     let dir = with_project_settings(
         r#"{"permissions":{"deny":["Read"],"ask":["Bash"],"allow":["Write"]}}"#,
     );
-    let out = claudex(dir.path(), &["permissions"]);
+    let out = codeness(dir.path(), &["permissions"]);
     assert!(
         out.status.success(),
         "{}",
@@ -152,10 +152,10 @@ fn deny_ask_and_allow_each_move_their_own_tool() {
 #[test]
 fn setting_source_isolation_drops_the_project_rule() {
     let dir = with_project_settings(r#"{"permissions":{"deny":["Read"]}}"#);
-    let plain = stdout(&claudex(dir.path(), &["permissions"]));
+    let plain = stdout(&codeness(dir.path(), &["permissions"]));
     assert_eq!(line(&plain, "Read"), "Read: deny");
 
-    let isolated = claudex(dir.path(), &["--setting-sources", "", "permissions"]);
+    let isolated = codeness(dir.path(), &["--setting-sources", "", "permissions"]);
     assert!(
         isolated.status.success(),
         "{}",
@@ -180,7 +180,7 @@ fn setting_source_isolation_drops_the_project_rule() {
 #[test]
 fn a_deny_rule_outranks_bypass_mode_in_the_report() {
     let dir = with_project_settings(r#"{"permissions":{"deny":["Read"]}}"#);
-    let out = claudex(
+    let out = codeness(
         dir.path(),
         &["--dangerously-skip-permissions", "permissions"],
     );
@@ -208,7 +208,7 @@ fn a_deny_rule_outranks_bypass_mode_in_the_report() {
 #[test]
 fn settings_default_mode_is_not_reported_because_the_resolver_does_not_apply_it() {
     let dir = with_project_settings(r#"{"permissions":{"deny":["Read"],"defaultMode":"plan"}}"#);
-    let out = claudex(dir.path(), &["permissions"]);
+    let out = codeness(dir.path(), &["permissions"]);
     assert!(
         out.status.success(),
         "{}",
@@ -228,14 +228,14 @@ fn settings_default_mode_is_not_reported_because_the_resolver_does_not_apply_it(
 #[test]
 fn a_user_scope_rule_moves_the_report_and_no_secret_leaks() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let home = dir.path().join("claudex-home");
+    let home = dir.path().join("codeness-home");
     std::fs::create_dir_all(&home).expect("user config dir");
     std::fs::write(
         home.join("settings.json"),
         r#"{"permissions":{"deny":["Grep"],"env":{"API_KEY":"sk-should-not-appear"}}}"#,
     )
     .expect("write user settings");
-    let out = claudex(dir.path(), &["permissions"]);
+    let out = codeness(dir.path(), &["permissions"]);
     assert!(
         out.status.success(),
         "{}",
@@ -259,11 +259,11 @@ fn a_user_scope_rule_moves_the_report_and_no_secret_leaks() {
 #[test]
 fn extra_positional_arguments_are_still_refused() {
     let dir = with_project_settings("{}");
-    let out = claudex(dir.path(), &["permissions", "anything"]);
+    let out = codeness(dir.path(), &["permissions", "anything"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        stdout(&out).contains("usage: claudex permissions")
-            || String::from_utf8_lossy(&out.stderr).contains("usage: claudex permissions"),
+        stdout(&out).contains("usage: codeness permissions")
+            || String::from_utf8_lossy(&out.stderr).contains("usage: codeness permissions"),
         "expected the usage refusal, got {:?}",
         stdout(&out)
     );

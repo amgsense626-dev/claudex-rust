@@ -1402,7 +1402,7 @@ mod tests {
             text.contains("and 15 more\u{2026}"),
             "legacy spells the overflow hint with one U+2026 (`ModelPicker.tsx:316`): {text}"
         );
-        assert!(!text.contains("claudex>"));
+        assert!(!text.contains("codeness>"));
         // The full frame, chrome included, in order. This is the assertion the
         // legacy comparison is about: a reader of the buffer sees the Pane's
         // leading row and divider, the title, the header, the pointer-rows, the

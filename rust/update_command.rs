@@ -1,9 +1,9 @@
-//! `claudex update` — the real self-update command for this Rust build.
+//! `codeness update` — the real self-update command for this Rust build.
 //!
 //! Legacy is `src/cli/update.ts` (`program.command('update')`, `src/main.tsx:4368`).
 //! That file has three shapes: a package-manager notice, a native-install GCS
 //! download, and an npm install. This build is not any of those: it ships one
-//! self-contained `claudex` binary and the only transport a self-install can use
+//! self-contained `codeness` binary and the only transport a self-install can use
 //! is the binary itself (`install` copies the running executable). The command
 //! therefore preserves every part of legacy that is observable for such a
 //! build — the header lines, the doctor diagnostic, the config install-method
@@ -55,7 +55,7 @@
 //! # Outcomes
 //!
 //! Every branch ends the process, matching legacy's `gracefulShutdown(code)`:
-//! 0 when up to date, when an update was installed, and when another `claudex`
+//! 0 when up to date, when an update was installed, and when another `codeness`
 //! process holds the install; 1 for a failed version check, an unrecognised
 //! installation, and a failed install. The exit is issued by the entry function
 //! rather than returned, so the library halves stay testable.
@@ -79,7 +79,7 @@
 //!   remainder of the process and releases the registry before the exit.
 //! - The `cleanupOldVersions` sweep runs over this build's own versions and
 //!   staging trees (`<config home>/data`, `<config home>/cache`) instead of the
-//!   legacy `~/.local/share/claude` layout, so a `claudex` update never deletes
+//!   legacy `~/.local/share/claude` layout, so a `codeness` update never deletes
 //!   a legacy `claude` installation's binaries. Locks stay in the shared state
 //!   directory because that is where `doctor` and the legacy installer look.
 
@@ -136,7 +136,7 @@ fn package_name() -> String {
     doc.get("name")
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
-        .unwrap_or("@claudex/cli")
+        .unwrap_or("@codeness/cli")
         .to_owned()
 }
 
@@ -144,7 +144,7 @@ fn package_name() -> String {
 /// installation; a self-contained binary IS its own install, so its path is
 /// the destination an update replaces.
 fn installed_path() -> Result<PathBuf> {
-    std::env::current_exe().context("could not locate the running claudex executable")
+    std::env::current_exe().context("could not locate the running codeness executable")
 }
 
 /// `get_package_manager` over the ambient facts, the same construction
@@ -327,11 +327,11 @@ pub(crate) fn installer_platform() -> String {
 
 /// The installer layout this command coordinates on.
 ///
-/// Locks live where the legacy installer and `claudex doctor`
+/// Locks live where the legacy installer and `codeness doctor`
 /// (`commands.rs::version_lock_summary`) already look — `<state
 /// home>/claude/locks`, honouring `XDG_STATE_HOME` — so a lock taken here is
 /// visible to both. The versions and staging trees stay inside this build's own
-/// config home (`CLAUDEX_CONFIG_DIR`, default `~/.claudex`): this build never
+/// config home (`CODENESS_CONFIG_DIR`, default `~/.codeness`): this build never
 /// populates the legacy `~/.local/share/claude/versions` tree, and the retention
 /// sweep below must not delete another installation's binaries from it.
 ///
@@ -339,9 +339,9 @@ pub(crate) fn installer_platform() -> String {
 /// an unrecognised installation.
 pub(crate) fn install_directories(executable: &Path) -> Option<BaseDirectories> {
     let home = crate::config::home_dir()?;
-    let config_dir = match std::env::var_os("CLAUDEX_CONFIG_DIR") {
+    let config_dir = match std::env::var_os("CODENESS_CONFIG_DIR") {
         Some(value) => PathBuf::from(value),
-        None => home.join(".claudex"),
+        None => home.join(".codeness"),
     };
     let state_home = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -452,7 +452,7 @@ fn install_into_place(destination: &Path) -> Result<()> {
 /// this build's own executable name: the ported
 /// [`crate::native_installer::cleanup_windows_old_executables`] matches the
 /// fixed legacy spelling `claude.exe.old.{n}`, while this binary is
-/// `claudex.exe`. A file still mapped by a running process cannot be removed,
+/// `codeness.exe`. A file still mapped by a running process cannot be removed,
 /// which is why the count is best-effort and why the next update retries it.
 fn cleanup_renamed_executables(directory: &Path, executable: &Path) -> usize {
     let Some(executable_name) = executable.file_name().and_then(|value| value.to_str()) else {
@@ -531,7 +531,7 @@ fn post_install_housekeeping(
     );
 }
 
-/// [`post_install_housekeeping`] over the live process, for `claudex install`:
+/// [`post_install_housekeeping`] over the live process, for `codeness install`:
 /// legacy's `/install` reaches `cleanupOldVersions` the same way, through
 /// `installLatest` (`installer.ts:1009`), so a stale renamed executable in the
 /// bin directory is collected by an install as well as by an update.
@@ -651,7 +651,7 @@ fn package_manager_notice(manager: crate::native_installer::PackageManager, chan
     }
 }
 
-/// `claudex update` — check the published version and install it if newer.
+/// `codeness update` — check the published version and install it if newer.
 ///
 /// The function owns the process exit, exactly as legacy's `gracefulShutdown`
 /// does, so the branches below read as sequences ending in an exit code
@@ -808,7 +808,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn exe(name: &str) -> PathBuf {
-        PathBuf::from(format!("C:\\Claudex\\{name}"))
+        PathBuf::from(format!("C:\\CodeNess\\{name}"))
     }
 
     #[test]
@@ -871,8 +871,8 @@ mod tests {
 
     #[test]
     fn staging_temp_name_is_beside_the_destination() {
-        let destination = exe("claudex.exe");
-        assert_eq!(destination.parent(), Some(Path::new("C:\\Claudex")));
+        let destination = exe("codeness.exe");
+        assert_eq!(destination.parent(), Some(Path::new("C:\\CodeNess")));
     }
 
     // -----------------------------------------------------------------------
@@ -901,13 +901,13 @@ mod tests {
         }
     }
 
-    /// `C:\Claudex\claudex.exe`-shaped lock facts for a fixture whose locks
+    /// `C:\CodeNess\codeness.exe`-shaped lock facts for a fixture whose locks
     /// directory is a temp tree.
     fn fixture_env<'a>(probe: &'a FakeProbe, quiet: &'a dyn Fn(&str), now: i64) -> LockEnv<'a> {
         LockEnv {
             probe,
             current_pid: 999,
-            current_exec_path: "C:\\Claudex\\claudex.exe".to_owned(),
+            current_exec_path: "C:\\CodeNess\\codeness.exe".to_owned(),
             now_ms: now,
             log: quiet,
             log_error: quiet,
@@ -918,7 +918,7 @@ mod tests {
     fn version_lock_surrounds_the_install_and_releases() {
         let dir = crate::test_support::tempdir();
         let locks = dir.path().join("locks");
-        let destination = dir.path().join("claudex.exe");
+        let destination = dir.path().join("codeness.exe");
         let probe = FakeProbe {
             alive: Vec::new(),
             command: None,
@@ -950,14 +950,14 @@ mod tests {
         let dir = crate::test_support::tempdir();
         let locks = dir.path().join("locks");
         std::fs::create_dir_all(&locks).unwrap();
-        let destination = dir.path().join("claudex.exe");
+        let destination = dir.path().join("codeness.exe");
         let lock_file = crate::native_installer::lock_file_path_for_version(&locks, &destination);
         std::fs::write(
             &lock_file,
             serde_json::json!({
                 "pid": 4321,
-                "version": "claudex.exe",
-                "execPath": "C:\\Claudex\\claudex.exe",
+                "version": "codeness.exe",
+                "execPath": "C:\\CodeNess\\codeness.exe",
                 "acquiredAt": 1_700_000_000_000i64,
             })
             .to_string(),
@@ -965,7 +965,7 @@ mod tests {
         .unwrap();
         let probe = FakeProbe {
             alive: vec![4321],
-            command: Some("C:\\Claudex\\claudex.exe".to_owned()),
+            command: Some("C:\\CodeNess\\codeness.exe".to_owned()),
         };
         let quiet = |_: &str| {};
         let env = fixture_env(&probe, &quiet, 1_700_000_000_000);
@@ -991,7 +991,7 @@ mod tests {
         let dir = crate::test_support::tempdir();
         let locks = dir.path().join("locks");
         std::fs::create_dir_all(&locks).unwrap();
-        let destination = dir.path().join("claudex.exe");
+        let destination = dir.path().join("codeness.exe");
         let probe = FakeProbe {
             alive: Vec::new(),
             command: None,
@@ -1075,23 +1075,23 @@ mod tests {
         let dir = crate::test_support::tempdir();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let executable = bin.join("claudex.exe");
+        let executable = bin.join("codeness.exe");
         for name in [
-            "claudex.exe",
-            "claudex.exe.old.123",
-            "claudex.exe.old.abc",
-            "claudex.exe.old.",
+            "codeness.exe",
+            "codeness.exe.old.123",
+            "codeness.exe.old.abc",
+            "codeness.exe.old.",
             "other.exe.old.9",
         ] {
             std::fs::write(bin.join(name), b"x").unwrap();
         }
 
         assert_eq!(cleanup_renamed_executables(&bin, &executable), 1);
-        assert!(!bin.join("claudex.exe.old.123").exists());
+        assert!(!bin.join("codeness.exe.old.123").exists());
         for kept in [
-            "claudex.exe",
-            "claudex.exe.old.abc",
-            "claudex.exe.old.",
+            "codeness.exe",
+            "codeness.exe.old.abc",
+            "codeness.exe.old.",
             "other.exe.old.9",
         ] {
             assert!(bin.join(kept).exists(), "{kept} must not be swept");
@@ -1131,7 +1131,7 @@ mod tests {
         let staging_entry = staging.join("old-download");
         std::fs::create_dir_all(&staging_entry).unwrap();
         std::fs::write(staging_entry.join("blob"), b"x").unwrap();
-        let executable = bin.join("claudex.exe");
+        let executable = bin.join("codeness.exe");
         std::fs::write(&executable, b"binary").unwrap();
         let dirs = BaseDirectories {
             versions: versions.clone(),

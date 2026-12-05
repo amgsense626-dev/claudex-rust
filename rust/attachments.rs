@@ -10022,13 +10022,13 @@ mod tests {
     use super::*;
 
     /// A fresh directory under the OS temp root. Never the operator's home: no
-    /// test here reads `~/.claude`, `~/.claudex` or `CLAUDEX_CONFIG_DIR`, and the
+    /// test here reads `~/.claude`, `~/.codeness` or `CODENESS_CONFIG_DIR`, and the
     /// path helpers take cwd/home/platform as arguments instead of reading them.
     fn temp_case_dir(tag: &str) -> PathBuf {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "claudex-attachments-{tag}-{}-{n}",
+            "codeness-attachments-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -10961,7 +10961,7 @@ mod reminder_wiring_tests {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "claudex-reminder-wiring-{tag}-{}-{n}",
+            "codeness-reminder-wiring-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -11585,7 +11585,7 @@ mod turn_history_tests {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "claudex-turn-history-{tag}-{}-{n}",
+            "codeness-turn-history-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -12269,7 +12269,7 @@ mod read_snapshot_bridge_tests {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("claudex-bridge-{tag}-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("codeness-bridge-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp case dir");
         dir
@@ -15134,7 +15134,7 @@ mod mcp_resource_and_skill_listing_tests {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "claudex-skill-listing-{tag}-{}-{n}",
+            "codeness-skill-listing-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

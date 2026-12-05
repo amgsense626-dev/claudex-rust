@@ -4491,6 +4491,11 @@ pub(crate) const VALIDATE_TABLE: &[(&str, &str, &str)] = &[
         "{\"allowed\":true,\"resolvedPath\":\"E:\\\\agent\\\\doge-code-main\\\\.tmp-readonly-probe\\\\work\\\\foo.txt\"}",
     ),
     (
+        "file.txt",
+        "read",
+        "{\"allowed\":true,\"resolvedPath\":\"E:\\\\agent\\\\doge-code-main\\\\.tmp-readonly-probe\\\\work\\\\file.txt\"}",
+    ),
+    (
         "C:\\Users\\Administrator",
         "read",
         "{\"allowed\":false,\"resolvedPath\":\"C:\\\\Users\\\\Administrator\"}",
@@ -4534,6 +4539,21 @@ pub(crate) const VALIDATE_TABLE: &[(&str, &str, &str)] = &[
         "/tmp",
         "write",
         "{\"allowed\":false,\"resolvedPath\":\"E:\\\\tmp\"}",
+    ),
+    (
+        "/usr",
+        "write",
+        "{\"allowed\":false,\"resolvedPath\":\"E:\\\\usr\"}",
+    ),
+    (
+        "/etc",
+        "write",
+        "{\"allowed\":false,\"resolvedPath\":\"E:\\\\etc\"}",
+    ),
+    (
+        "~",
+        "write",
+        "{\"allowed\":false,\"resolvedPath\":\"E:\\\\Users\\\\Administrator\"}",
     ),
     (
         "a",

@@ -1,3 +1,5 @@
+use super::code_ink::LANGUAGES;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tty) struct Fence {
     pub(in crate::tty) marker: u8,
@@ -19,25 +21,6 @@ pub(in crate::tty) struct Lead {
     pub(in crate::tty) first: Option<FirstLine>,
     pub(in crate::tty) fence: Option<Fence>,
 }
-
-// CodeInk reads only the first whitespace-separated word, ASCII case-insensitively.
-const LANGUAGES: &[&str] = &[
-    "rust",
-    "rs",
-    "javascript",
-    "js",
-    "typescript",
-    "ts",
-    "tsx",
-    "jsx",
-    "python",
-    "py",
-    "json",
-    "html",
-    "htm",
-    "svg",
-    "xml",
-];
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Language {

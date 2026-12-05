@@ -245,7 +245,7 @@ fn known_paths_from_global_config(repo: &str) -> Vec<String> {
     };
     let file = paths.legacy_global_config_file();
     let defaults = crate::config::default_global_config();
-    let backup_dir = paths.claudex_home.join("backups");
+    let backup_dir = paths.codeness_home.join("backups");
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -287,7 +287,7 @@ pub fn handle_uri_with(
         Ok(()) => 0,
         Err(error) => {
             eprintln!(
-                "Deep link error: failed to launch claudex in \"{}\": {error}",
+                "Deep link error: failed to launch codeness in \"{}\": {error}",
                 handoff.cwd
             );
             1
@@ -843,12 +843,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            handle_uri_from_argv(&argv(&["claudex", "--handle-uri", "http://open"])),
+            handle_uri_from_argv(&argv(&["codeness", "--handle-uri", "http://open"])),
             Some(1)
         );
         assert_eq!(
             handle_uri_from_argv(&argv(&[
-                "claudex",
+                "codeness",
                 "-p",
                 "hi",
                 "--handle-uri",
@@ -857,9 +857,9 @@ mod tests {
             Some(1)
         );
         assert_eq!(
-            handle_uri_from_argv(&argv(&["claudex", "--handle-uri"])),
+            handle_uri_from_argv(&argv(&["codeness", "--handle-uri"])),
             None
         );
-        assert_eq!(handle_uri_from_argv(&argv(&["claudex", "-p", "hi"])), None);
+        assert_eq!(handle_uri_from_argv(&argv(&["codeness", "-p", "hi"])), None);
     }
 }

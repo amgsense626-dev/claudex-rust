@@ -4,7 +4,7 @@ REM Quick development workflow script
 setlocal
 
 echo ========================================
-echo Claudex Development Helper
+echo CodeNess Development Helper
 echo ========================================
 echo.
 

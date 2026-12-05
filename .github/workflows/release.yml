@@ -89,7 +89,7 @@ jobs:
           node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install ripgrep --no-progress -y
-          "CLAUDEX_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CODENESS_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Clear host-injected Claude environment
         shell: pwsh
@@ -114,13 +114,13 @@ jobs:
             'ANTHROPIC_VERTEX_PROJECT_ID',
             'ANTHROPIC_FOUNDRY_BASE_URL',
             'ANTHROPIC_FOUNDRY_RESOURCE',
-            'CLAUDEX_API_KEY',
-            'CLAUDEX_API_FORMAT',
-            'CLAUDEX_BASE_URL',
-            'CLAUDEX_MODEL',
-            'CLAUDEX_CONFIG_DIR',
-            'CLAUDEX_BEDROCK_BEARER_TOKEN',
-            'CLAUDEX_VERTEX_ACCESS_TOKEN',
+            'CODENESS_API_KEY',
+            'CODENESS_API_FORMAT',
+            'CODENESS_BASE_URL',
+            'CODENESS_MODEL',
+            'CODENESS_CONFIG_DIR',
+            'CODENESS_BEDROCK_BEARER_TOKEN',
+            'CODENESS_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
             'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'
@@ -168,12 +168,12 @@ jobs:
           fi
           for group in "${groups[@]}"; do
             echo "::group::$group"
-            cargo test --locked --all-features --bin claudex "$group" -- --test-threads=1
+            cargo test --locked --all-features --bin codeness "$group" -- --test-threads=1
             echo "::endgroup::"
           done
 
       - name: Verify packaged launcher against debug binary
-        run: node scripts/prepare-package.cjs --verify-only --binary target/debug/claudex.exe
+        run: node scripts/prepare-package.cjs --verify-only --binary target/debug/codeness.exe
 
   build:
     name: Build Release
@@ -223,7 +223,7 @@ jobs:
           key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release binary
-        run: cargo build --locked --release --bin claudex --target ${{ env.TARGET }}
+        run: cargo build --locked --release --bin codeness --target ${{ env.TARGET }}
 
       - name: Verify release metadata and asset name
         env:
@@ -233,14 +233,14 @@ jobs:
       - name: Verify packaged launcher against release binary
         run: >-
           node scripts/prepare-package.cjs --verify-only
-          --binary "target/${{ env.TARGET }}/release/claudex.exe"
+          --binary "target/${{ env.TARGET }}/release/codeness.exe"
 
       - name: Smoke-test and checksum the Windows asset
         shell: bash
         run: |
-          test -s "target/$TARGET/release/claudex.exe"
+          test -s "target/$TARGET/release/codeness.exe"
           mkdir -p dist
-          cp "target/$TARGET/release/claudex.exe" "dist/$ASSET"
+          cp "target/$TARGET/release/codeness.exe" "dist/$ASSET"
           cd dist
           "./$ASSET" --help > /dev/null
           "./$ASSET" --version | grep -F "$SEMVER"
@@ -249,7 +249,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: claudex-${{ env.TARGET }}
+          name: codeness-${{ env.TARGET }}
           path: |
             dist/${{ env.ASSET }}
             dist/${{ env.ASSET }}.sha256
@@ -291,7 +291,7 @@ jobs:
       - name: Download Windows artifact
         uses: actions/download-artifact@v4
         with:
-          name: claudex-x86_64-pc-windows-msvc
+          name: codeness-x86_64-pc-windows-msvc
           path: artifacts
 
       - name: Verify downloaded release assets

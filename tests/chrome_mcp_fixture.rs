@@ -23,9 +23,9 @@
 //!   `Settings::load`, so this run reads no configuration and starts no
 //!   service.
 //! * `rust/main.rs:5802`: the stub tail bails with
-//!   `Claudex {service} is unavailable in this build`.
+//!   `CodeNess {service} is unavailable in this build`.
 //! * `rust/main.rs:354`: `main` routes that error through the generic arm,
-//!   which prints `claudex: {error}` on stderr and exits 1. stdout stays empty.
+//!   which prints `codeness: {error}` on stderr and exits 1. stdout stays empty.
 //!
 //! ## The `--chrome` half
 //!
@@ -45,7 +45,7 @@
 //! ## Containment
 //!
 //! No Chrome, no provider, no pipe, no stdin. Both runs get `Stdio::null()` for
-//! stdin, an isolated `CLAUDEX_CONFIG_DIR`/`CLAUDE_CONFIG_DIR`, and a scrub of
+//! stdin, an isolated `CODENESS_CONFIG_DIR`/`CLAUDE_CONFIG_DIR`, and a scrub of
 //! every credential/provider/Chrome-gate variable, so neither can reach the
 //! operator's home or the network. Each child is bounded by a deadline and
 //! killed on expiry instead of hanging the suite.
@@ -77,16 +77,16 @@ struct Observed {
 fn run(args: &[&str]) -> (Observed, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     let started = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(args)
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-config"))
-        .env_remove("CLAUDEX_API_KEY")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("OPENAI_API_KEY")
         .env_remove("GEMINI_API_KEY")
@@ -99,17 +99,17 @@ fn run(args: &[&str]) -> (Observed, tempfile::TempDir) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn the claudex binary under test");
+        .expect("spawn the codeness binary under test");
 
     let status = loop {
-        if let Some(status) = child.try_wait().expect("poll claudex child") {
+        if let Some(status) = child.try_wait().expect("poll codeness child") {
             break status;
         }
         if started.elapsed() >= DEADLINE {
             let _ = child.kill();
             let _ = child.wait();
             panic!(
-                "claudex {args:?} did not exit within {DEADLINE:?}; it is probably waiting on \
+                "codeness {args:?} did not exit within {DEADLINE:?}; it is probably waiting on \
                  stdin or on an MCP transport that has no peer"
             );
         }
@@ -143,10 +143,10 @@ fn run(args: &[&str]) -> (Observed, tempfile::TempDir) {
     )
 }
 
-/// `claudex --claude-in-chrome-mcp` is the honest refusal, not a zombie MCP
+/// `codeness --claude-in-chrome-mcp` is the honest refusal, not a zombie MCP
 /// server.
 ///
-/// The refusal is a run error, so it carries the CLI's `claudex:` prefix
+/// The refusal is a run error, so it carries the CLI's `codeness:` prefix
 /// (`rust/main.rs:354`), lands on stderr, prints NOTHING on stdout (an MCP
 /// server would put its JSON-RPC frames there), and exits 1. The legacy text
 /// inside the sentence is the stub's own (`rust/main.rs:5802`); pinning it
@@ -168,7 +168,7 @@ fn claude_in_chrome_mcp_stub_refuses_honestly_and_keeps_stdout_empty() {
         run.stdout
     );
 
-    let expected = "claudex: Claudex Chrome MCP server is unavailable in this build";
+    let expected = "codeness: CodeNess Chrome MCP server is unavailable in this build";
     let lines: Vec<&str> = run.stderr.lines().filter(|line| !line.is_empty()).collect();
     assert_eq!(
         lines,
@@ -231,7 +231,7 @@ fn chrome_flag_does_not_divert_into_the_stub_or_start_a_shim() {
         run.stdout
     );
     assert!(
-        run.stderr.contains("CLAUDEX_API_KEY"),
+        run.stderr.contains("CODENESS_API_KEY"),
         "expected legacy's credential refusal, got {:?}",
         run.stderr
     );

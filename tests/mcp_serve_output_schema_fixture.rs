@@ -1,7 +1,7 @@
-//! `claudex mcp serve` → the `tools/list` rows carry legacy's captured
+//! `codeness mcp serve` → the `tools/list` rows carry legacy's captured
 //! `outputSchema`, on the SHIPPED binary.
 //!
-//! Driven through `CARGO_BIN_EXE_claudex mcp serve` over stdio with
+//! Driven through `CARGO_BIN_EXE_codeness mcp serve` over stdio with
 //! newline-delimited JSON-RPC (`initialize` → `notifications/initialized` →
 //! `tools/list`), not through the in-process loop: `rust/mcp.rs`'s `serve_tests`
 //! already cover `serve_advertise_tool` as a function, and what they cannot see
@@ -14,8 +14,8 @@
 //! (`rust/tools/mod.rs:1671`) plus the eight `*_OUTPUT_SCHEMA` string constants
 //! beside it (`:1603`, `:1616`, `:1635-1660`), served to `rust/mcp.rs:18796` via
 //! `crate::tools::output_schema_for`. This package has no library target
-//! (`Cargo.toml:17-19` declares `[[bin]] claudex` and nothing else), so an
-//! integration test cannot `use claudex::tools::...`. The table is therefore
+//! (`Cargo.toml:17-19` declares `[[bin]] codeness` and nothing else), so an
+//! integration test cannot `use codeness::tools::...`. The table is therefore
 //! lifted from that file's own text with `include_str!` and parsed here, which
 //! keeps the comparison against the shipped source's bytes rather than against a
 //! second transcription that could drift from it.
@@ -42,8 +42,8 @@
 //!
 //! # Hermetic
 //!
-//! Scratch cwd and scratch `CLAUDEX_CONFIG_DIR` under `target/`, with
-//! `CLAUDE_CONFIG_DIR` / `HOME` / `USERPROFILE` / `CLAUDEX_MCP_CONFIG` pointed at
+//! Scratch cwd and scratch `CODENESS_CONFIG_DIR` under `target/`, with
+//! `CLAUDE_CONFIG_DIR` / `HOME` / `USERPROFILE` / `CODENESS_MCP_CONFIG` pointed at
 //! the same directory — the set `rust/mcp.rs`'s `FixtureHome` pins (`:21478`).
 //! The env inputs that decide the advertised pool (`ENABLE_TOOL_SEARCH`,
 //! `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`,
@@ -145,7 +145,7 @@ struct Session {
 /// newline-delimited JSON-RPC, close stdin (which is what ends the serve loop)
 /// and collect every frame it answered with.
 fn serve_session(home: &Path, cwd: &Path, requests: &[Value]) -> Session {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .arg("mcp")
         .arg("serve")
@@ -157,11 +157,11 @@ fn serve_session(home: &Path, cwd: &Path, requests: &[Value]) -> Session {
         command.env_remove(name);
     }
     command
-        .env("CLAUDEX_CONFIG_DIR", home)
+        .env("CODENESS_CONFIG_DIR", home)
         .env("CLAUDE_CONFIG_DIR", home)
         .env("HOME", home)
         .env("USERPROFILE", home)
-        .env("CLAUDEX_MCP_CONFIG", home)
+        .env("CODENESS_MCP_CONFIG", home)
         // The ToolSearch gate: `getToolSearchMode() != 'standard'`
         // (`rust/mcp.rs:18852`) — "1" is `Tst`, i.e. the gate the captured pool
         // has `ToolSearch` under.
@@ -174,7 +174,7 @@ fn serve_session(home: &Path, cwd: &Path, requests: &[Value]) -> Session {
     let mut child = command.spawn().unwrap_or_else(|error| {
         panic!(
             "cannot spawn {} mcp serve: {error}",
-            env!("CARGO_BIN_EXE_claudex")
+            env!("CARGO_BIN_EXE_codeness")
         )
     });
     {

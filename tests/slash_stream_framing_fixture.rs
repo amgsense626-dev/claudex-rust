@@ -61,15 +61,15 @@ const RESULT_KEYS: [&str; 15] = [
 
 fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
     std::fs::create_dir_all(dir.join("home")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-doge"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
         .env("TMP", dir.join("home"))
         .env("TEMP", dir.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .args([
             "--api-format",
             "openai",

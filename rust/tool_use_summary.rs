@@ -459,7 +459,7 @@ impl SummaryTarget {
         let kind = parent.provider();
         settings.provider = Some(kind);
         let read = |key| env(key).filter(|id| !id.trim().is_empty());
-        let explicit = read("CLAUDEX_TOOL_USE_SUMMARY_MODEL")
+        let explicit = read("CODENESS_TOOL_USE_SUMMARY_MODEL")
             .or_else(|| read("ANTHROPIC_SMALL_FAST_MODEL"))
             .or_else(|| {
                 if config["modelSelection"]["fast"].is_null() {
@@ -773,7 +773,7 @@ mod effecting_tests {
             SummaryTarget::resolve_with(
                 &json!({"modelSelection":{"fast":"valid"}}),
                 &parent,
-                |key| (key == "CLAUDEX_TOOL_USE_SUMMARY_MODEL").then(|| "broken id".to_owned())
+                |key| (key == "CODENESS_TOOL_USE_SUMMARY_MODEL").then(|| "broken id".to_owned())
             )
             .is_none()
         );

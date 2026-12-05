@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn cache_round_trips_and_marks_negatives() {
         let dir = std::env::temp_dir().join(format!(
-            "claudex-deployment-limits-{}-{}",
+            "codeness-deployment-limits-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -530,7 +530,7 @@ mod tests {
     #[test]
     fn a_partial_store_preserves_the_window_it_does_not_mention() {
         let dir = std::env::temp_dir().join(format!(
-            "claudex-deployment-merge-{}-{}",
+            "codeness-deployment-merge-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

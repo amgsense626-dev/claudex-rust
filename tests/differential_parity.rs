@@ -25,15 +25,15 @@
 //!
 //! # Rust runner
 //!
-//! Resolution order: `CLAUDEX_BIN`, Cargo's `CARGO_BIN_EXE_claudex`,
-//! `$CARGO_TARGET_DIR/debug/claudex.exe`, then `<repo>/target/debug/claudex.exe`.
+//! Resolution order: `CODENESS_BIN`, Cargo's `CARGO_BIN_EXE_codeness`,
+//! `$CARGO_TARGET_DIR/debug/codeness.exe`, then `<repo>/target/debug/codeness.exe`.
 //! This workspace sets `CARGO_TARGET_DIR=E:\cargo-target`, so the build does not
 //! land under the repo's `target/debug`. If no binary is found the test fails
 //! with the exact mutex build command instead of skipping.
 //!
 //! # Isolation and normalization
 //!
-//! Both children get a fresh `HOME`/`USERPROFILE`, `CLAUDEX_CONFIG_DIR`,
+//! Both children get a fresh `HOME`/`USERPROFILE`, `CODENESS_CONFIG_DIR`,
 //! `CLAUDE_CONFIG_DIR`, a temp cwd, `NO_COLOR=1`, stdin `/dev/null`, and the
 //! credential variables removed. Before comparison the harness replaces the
 //! pinned paths, ANSI SGR sequences, UUIDs and `NNms`/`NNs` durations with
@@ -57,7 +57,7 @@ use tempfile::TempDir;
 
 const LEGACY_ENTRY: &str = "src/bootstrap-entry.ts";
 const GOLDEN_DIR: &str = "tests/golden/differential";
-const BUILD_HINT: &str = "powershell -NoProfile -ExecutionPolicy Bypass -File .loop\\cargo-run.ps1 -Note L3 -Cmd 'build --bin claudex'";
+const BUILD_HINT: &str = "powershell -NoProfile -ExecutionPolicy Bypass -File .loop\\cargo-run.ps1 -Note L3 -Cmd 'build --bin codeness'";
 
 #[derive(Debug, Clone)]
 struct Observed {
@@ -93,7 +93,7 @@ impl Pins {
     fn new() -> Self {
         let home = tempfile::tempdir().expect("temp home");
         let cwd = tempfile::tempdir().expect("temp cwd");
-        let config = home.path().join("claudex-config");
+        let config = home.path().join("codeness-config");
         let legacy_config = home.path().join("claude-config");
         Self {
             home,
@@ -105,7 +105,7 @@ impl Pins {
 
     /// Paths that must never reach an assertion. The config roots are longer
     /// than the home root they live under, so replacing them first keeps
-    /// `<TMP_HOME>/claudex-config` from collapsing into `<TMP_HOME>/claudex-config`
+    /// `<TMP_HOME>/codeness-config` from collapsing into `<TMP_HOME>/codeness-config`
     /// under two different placeholders.
     fn replacements(&self) -> Vec<(String, &'static str)> {
         let mut pairs = vec![
@@ -146,14 +146,14 @@ fn isolate(command: &mut Command, pins: &Pins) {
         .current_dir(pins.cwd.path())
         .env("HOME", pins.home.path())
         .env("USERPROFILE", pins.home.path())
-        .env("CLAUDEX_CONFIG_DIR", &pins.config)
+        .env("CODENESS_CONFIG_DIR", &pins.config)
         .env("CLAUDE_CONFIG_DIR", &pins.legacy_config)
         .env("NO_COLOR", "1")
-        .env_remove("CLAUDEX_API_KEY")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("NODE_ENV")
         .stdin(Stdio::null());
@@ -259,28 +259,28 @@ fn run_legacy(args: &[&str], pins: &Pins) -> Result<Observed, String> {
 }
 
 fn rust_binary() -> Result<PathBuf, String> {
-    if let Some(value) = env::var_os("CLAUDEX_BIN") {
+    if let Some(value) = env::var_os("CODENESS_BIN") {
         let path = PathBuf::from(value);
         if path.is_file() {
             return Ok(path);
         }
         return Err(format!(
-            "CLAUDEX_BIN points at {} but that file does not exist",
+            "CODENESS_BIN points at {} but that file does not exist",
             path.display()
         ));
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(built) = option_env!("CARGO_BIN_EXE_claudex") {
+    if let Some(built) = option_env!("CARGO_BIN_EXE_codeness") {
         candidates.push(PathBuf::from(built));
     }
     if let Some(target) = env::var_os("CARGO_TARGET_DIR") {
-        candidates.push(PathBuf::from(&target).join("debug").join("claudex.exe"));
-        candidates.push(PathBuf::from(&target).join("debug").join("claudex"));
+        candidates.push(PathBuf::from(&target).join("debug").join("codeness.exe"));
+        candidates.push(PathBuf::from(&target).join("debug").join("codeness"));
     }
     let repo = repo_root();
-    candidates.push(repo.join("target").join("debug").join("claudex.exe"));
-    candidates.push(repo.join("target").join("debug").join("claudex"));
+    candidates.push(repo.join("target").join("debug").join("codeness.exe"));
+    candidates.push(repo.join("target").join("debug").join("codeness"));
 
     for candidate in &candidates {
         if candidate.is_file() {
@@ -288,7 +288,7 @@ fn rust_binary() -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "no claudex binary found (tried {}). Build once through the mutex:\n  {BUILD_HINT}",
+        "no codeness binary found (tried {}). Build once through the mutex:\n  {BUILD_HINT}",
         candidates
             .iter()
             .map(|path| path.display().to_string())
@@ -679,14 +679,14 @@ fn divergence_mechanism_rejects_undeclared_or_stale_bytes() {
     let table = vec![Divergence {
         case: "help".to_string(),
         stream: "stdout".to_string(),
-        legacy: "Usage: claudex-legacy".to_string(),
-        rust: "Usage: claudex".to_string(),
+        legacy: "Usage: codeness-legacy".to_string(),
+        rust: "Usage: codeness".to_string(),
         reason: "unit-test fixture".to_string(),
     }];
     assert_eq!(
-        reconciled_expectation("help", "stdout", "Usage: claudex-legacy [options]", &table)
+        reconciled_expectation("help", "stdout", "Usage: codeness-legacy [options]", &table)
             .expect("declared row reconciles"),
-        "Usage: claudex [options]"
+        "Usage: codeness [options]"
     );
     // The row only reconciles the declared bytes: an unrelated change on the
     // same stream still has no documented expectation.

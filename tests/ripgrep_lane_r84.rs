@@ -147,15 +147,15 @@ const BASE_ARGS: &[&str] = &[
 /// scrubbed for the reason `tests/doctor_lane_r83.rs:37-52` records.
 fn run(dir: &Path, env: &[(&str, &str)], argv: &[&str]) -> (Option<i32>, String, String) {
     let home = dir.join("home");
-    std::fs::create_dir_all(home.join(".claudex")).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    std::fs::create_dir_all(home.join(".codeness")).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     for name in [
-        "CLAUDEX_MODEL",
+        "CODENESS_MODEL",
         "ANTHROPIC_MODEL",
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_API_KEY",
         "DOGE_API_KEY",
-        "CLAUDEX_API_KEY",
+        "CODENESS_API_KEY",
         "OPENAI_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_AUTH_TOKEN",
@@ -169,12 +169,12 @@ fn run(dir: &Path, env: &[(&str, &str)], argv: &[&str]) -> (Option<i32>, String,
         .current_dir(dir)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env("CLAUDEX_CONFIG_DIR", home.join(".claudex"))
+        .env("CODENESS_CONFIG_DIR", home.join(".codeness"))
         .env("CLAUDE_CONFIG_DIR", home.join("legacy-home"));
     for (name, value) in env {
         command.env(name, value);
     }
-    let output = command.output().expect("spawn claudex");
+    let output = command.output().expect("spawn codeness");
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -186,15 +186,15 @@ fn run(dir: &Path, env: &[(&str, &str)], argv: &[&str]) -> (Option<i32>, String,
 /// variables supplied per case.
 fn run_against(port: u16, dir: &Path, env: &[(&str, &str)]) -> (Option<i32>, String, String) {
     let home = dir.join("home");
-    std::fs::create_dir_all(home.join(".claudex")).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    std::fs::create_dir_all(home.join(".codeness")).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     for name in [
         "ANTHROPIC_MODEL",
         "ANTHROPIC_AUTH_TOKEN",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
         "USE_BUILTIN_RIPGREP",
-        "CLAUDEX_RIPGREP_PATH",
+        "CODENESS_RIPGREP_PATH",
     ] {
         command.env_remove(name);
     }
@@ -205,16 +205,16 @@ fn run_against(port: u16, dir: &Path, env: &[(&str, &str)]) -> (Option<i32>, Str
         .current_dir(dir)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env("CLAUDEX_CONFIG_DIR", home.join(".claudex"))
+        .env("CODENESS_CONFIG_DIR", home.join(".codeness"))
         .env("CLAUDE_CONFIG_DIR", home.join("legacy-home"))
-        .env("CLAUDEX_BASE_URL", format!("http://127.0.0.1:{port}"))
+        .env("CODENESS_BASE_URL", format!("http://127.0.0.1:{port}"))
         .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
         .env("ANTHROPIC_API_KEY", "mock-key")
-        .env("CLAUDEX_API_KEY", "mock-key");
+        .env("CODENESS_API_KEY", "mock-key");
     for (name, value) in env {
         command.env(name, value);
     }
-    let output = command.output().expect("spawn claudex");
+    let output = command.output().expect("spawn codeness");
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -343,7 +343,7 @@ fn grep_finds_the_needle_with_the_host_path_intact() {
     );
 }
 
-/// `CLAUDEX_RIPGREP_PATH` wins over the vendored tree. The override is pointed
+/// `CODENESS_RIPGREP_PATH` wins over the vendored tree. The override is pointed
 /// at a real copy of the VENDORED binary (never a new vendoring, never a fake),
 /// and the assertion is that the search still succeeds — the arm selected is
 /// proven separately by `rust/ripgrep.rs`'s unit tests, which inject every input
@@ -392,7 +392,7 @@ fn the_explicit_override_reaches_the_real_executor() {
     let (code, stdout, stderr) = run_against(
         mock.port,
         &dir,
-        &[("CLAUDEX_RIPGREP_PATH", &vendored.display().to_string())],
+        &[("CODENESS_RIPGREP_PATH", &vendored.display().to_string())],
     );
     assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
     assert!(

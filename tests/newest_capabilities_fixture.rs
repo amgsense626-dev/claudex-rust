@@ -1,7 +1,7 @@
 //! Black-box coverage for the newest CLI capabilities, driven against the real
-//! `claudex` binary.
+//! `codeness` binary.
 //!
-//! Every run gets a tempdir home: `CLAUDEX_CONFIG_DIR` pins the `~/.claudex`
+//! Every run gets a tempdir home: `CODENESS_CONFIG_DIR` pins the `~/.codeness`
 //! chain, `CLAUDE_CONFIG_DIR` pins the legacy `~/.doge` chain, and
 //! `HOME`/`USERPROFILE` pin the process home, so no real user settings leak in.
 //! Assertions inspect process output and files under the tempdir only.
@@ -13,13 +13,13 @@ use std::process::{Command, Output};
 /// these commands must exit before any request.
 fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
     std::fs::create_dir_all(dir.join("home")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-doge"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .args([
             "--api-format",
             "openai",
@@ -40,13 +40,13 @@ fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
 /// legacy declares ARE accepted alongside a service command.
 fn cli_bare(dir: &std::path::Path, args: &[&str]) -> Output {
     std::fs::create_dir_all(dir.join("home")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-doge"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .args(args)
         .output()
         .unwrap()
@@ -103,7 +103,7 @@ fn doctor_reports_no_sandbox_section_with_sandbox_settings_absent() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("Claudex doctor: Rust CLI core is available."),
+        stdout.contains("CodeNess doctor: Rust CLI core is available."),
         "stdout={stdout:?}"
     );
     assert!(stdout.contains("core: available"), "stdout={stdout:?}");

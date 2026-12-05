@@ -54,7 +54,7 @@ jobs:
           node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install ripgrep --no-progress -y
-          "CLAUDEX_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CODENESS_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -106,13 +106,13 @@ jobs:
             'ANTHROPIC_VERTEX_PROJECT_ID',
             'ANTHROPIC_FOUNDRY_BASE_URL',
             'ANTHROPIC_FOUNDRY_RESOURCE',
-            'CLAUDEX_API_KEY',
-            'CLAUDEX_API_FORMAT',
-            'CLAUDEX_BASE_URL',
-            'CLAUDEX_MODEL',
-            'CLAUDEX_CONFIG_DIR',
-            'CLAUDEX_BEDROCK_BEARER_TOKEN',
-            'CLAUDEX_VERTEX_ACCESS_TOKEN',
+            'CODENESS_API_KEY',
+            'CODENESS_API_FORMAT',
+            'CODENESS_BASE_URL',
+            'CODENESS_MODEL',
+            'CODENESS_CONFIG_DIR',
+            'CODENESS_BEDROCK_BEARER_TOKEN',
+            'CODENESS_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
             'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'
@@ -178,10 +178,10 @@ jobs:
             'package.json',
             'README.md',
             'LICENSE',
-            'bin/claudex.cjs',
-            'target/release/claudex.exe'
+            'bin/codeness.cjs',
+            'target/release/codeness.exe'
           )
-          $required = @('bin/claudex.cjs', 'target/release/claudex.exe')
+          $required = @('bin/codeness.cjs', 'target/release/codeness.exe')
           foreach ($path in $required) {
             if ($paths -notcontains $path) {
               Write-Error "npm package is missing $path"
@@ -198,8 +198,8 @@ jobs:
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
-          name: claudex-windows-latest
-          path: target/release/claudex.exe
+          name: codeness-windows-latest
+          path: target/release/codeness.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -235,7 +235,7 @@ jobs:
           node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install ripgrep --no-progress -y
-          "CLAUDEX_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CODENESS_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked
@@ -263,13 +263,13 @@ jobs:
             'ANTHROPIC_VERTEX_PROJECT_ID',
             'ANTHROPIC_FOUNDRY_BASE_URL',
             'ANTHROPIC_FOUNDRY_RESOURCE',
-            'CLAUDEX_API_KEY',
-            'CLAUDEX_API_FORMAT',
-            'CLAUDEX_BASE_URL',
-            'CLAUDEX_MODEL',
-            'CLAUDEX_CONFIG_DIR',
-            'CLAUDEX_BEDROCK_BEARER_TOKEN',
-            'CLAUDEX_VERTEX_ACCESS_TOKEN',
+            'CODENESS_API_KEY',
+            'CODENESS_API_FORMAT',
+            'CODENESS_BASE_URL',
+            'CODENESS_MODEL',
+            'CODENESS_CONFIG_DIR',
+            'CODENESS_BEDROCK_BEARER_TOKEN',
+            'CODENESS_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
             'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'
@@ -326,7 +326,7 @@ jobs:
           RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links
 
       - name: Build binary documentation
-        run: cargo doc --locked --all-features --no-deps --document-private-items --bin claudex
+        run: cargo doc --locked --all-features --no-deps --document-private-items --bin codeness
 
   integration:
     name: Integration Tests
@@ -359,7 +359,7 @@ jobs:
           node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install ripgrep --no-progress -y
-          "CLAUDEX_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CODENESS_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Clear host-injected Claude environment
         shell: pwsh
@@ -384,13 +384,13 @@ jobs:
             'ANTHROPIC_VERTEX_PROJECT_ID',
             'ANTHROPIC_FOUNDRY_BASE_URL',
             'ANTHROPIC_FOUNDRY_RESOURCE',
-            'CLAUDEX_API_KEY',
-            'CLAUDEX_API_FORMAT',
-            'CLAUDEX_BASE_URL',
-            'CLAUDEX_MODEL',
-            'CLAUDEX_CONFIG_DIR',
-            'CLAUDEX_BEDROCK_BEARER_TOKEN',
-            'CLAUDEX_VERTEX_ACCESS_TOKEN',
+            'CODENESS_API_KEY',
+            'CODENESS_API_FORMAT',
+            'CODENESS_BASE_URL',
+            'CODENESS_MODEL',
+            'CODENESS_CONFIG_DIR',
+            'CODENESS_BEDROCK_BEARER_TOKEN',
+            'CODENESS_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
             'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'
@@ -454,7 +454,7 @@ jobs:
           node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install ripgrep --no-progress -y
-          "CLAUDEX_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CODENESS_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -490,13 +490,13 @@ jobs:
             'ANTHROPIC_VERTEX_PROJECT_ID',
             'ANTHROPIC_FOUNDRY_BASE_URL',
             'ANTHROPIC_FOUNDRY_RESOURCE',
-            'CLAUDEX_API_KEY',
-            'CLAUDEX_API_FORMAT',
-            'CLAUDEX_BASE_URL',
-            'CLAUDEX_MODEL',
-            'CLAUDEX_CONFIG_DIR',
-            'CLAUDEX_BEDROCK_BEARER_TOKEN',
-            'CLAUDEX_VERTEX_ACCESS_TOKEN',
+            'CODENESS_API_KEY',
+            'CODENESS_API_FORMAT',
+            'CODENESS_BASE_URL',
+            'CODENESS_MODEL',
+            'CODENESS_CONFIG_DIR',
+            'CODENESS_BEDROCK_BEARER_TOKEN',
+            'CODENESS_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
             'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'
@@ -531,12 +531,12 @@ jobs:
           fi
           for group in "${groups[@]}"; do
             echo "::group::$group"
-            cargo test --locked --all-features --bin claudex "$group" -- --test-threads=1
+            cargo test --locked --all-features --bin codeness "$group" -- --test-threads=1
             echo "::endgroup::"
           done
 
   # cargo-nextest owns the slow-timeouts and serial groups declared in
-  # .config/nextest.toml. It runs the claudex binary's unit tests (the shell
+  # .config/nextest.toml. It runs the codeness binary's unit tests (the shell
   # background, plan, worktree, voice and MCP-loopback groups live there);
   # integration harnesses stay in the cargo lanes above. No retries: a flaky
   # test must fail this job.
@@ -571,7 +571,7 @@ jobs:
           node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install ripgrep --no-progress -y
-          "CLAUDEX_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CODENESS_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -607,13 +607,13 @@ jobs:
             'ANTHROPIC_VERTEX_PROJECT_ID',
             'ANTHROPIC_FOUNDRY_BASE_URL',
             'ANTHROPIC_FOUNDRY_RESOURCE',
-            'CLAUDEX_API_KEY',
-            'CLAUDEX_API_FORMAT',
-            'CLAUDEX_BASE_URL',
-            'CLAUDEX_MODEL',
-            'CLAUDEX_CONFIG_DIR',
-            'CLAUDEX_BEDROCK_BEARER_TOKEN',
-            'CLAUDEX_VERTEX_ACCESS_TOKEN',
+            'CODENESS_API_KEY',
+            'CODENESS_API_FORMAT',
+            'CODENESS_BASE_URL',
+            'CODENESS_MODEL',
+            'CODENESS_CONFIG_DIR',
+            'CODENESS_BEDROCK_BEARER_TOKEN',
+            'CODENESS_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
             'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'
@@ -633,7 +633,7 @@ jobs:
       - name: Run unit tests under nextest
         shell: bash
         timeout-minutes: 25
-        run: cargo nextest run --locked --all-features -E 'binary(claudex)'
+        run: cargo nextest run --locked --all-features -E 'binary(codeness)'
 
       - name: Upload nextest results
         if: always()

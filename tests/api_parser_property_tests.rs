@@ -25,7 +25,7 @@ proptest! {
     /// parse_prompt_too_long_token_counts should never panic on arbitrary input
     #[test]
     fn parse_prompt_too_long_never_panics(s in "\\PC*") {
-        // Will call: claudex::api::parse_prompt_too_long_token_counts(&s)
+        // Will call: codeness::api::parse_prompt_too_long_token_counts(&s)
         // For now, just verify the test framework works
         let _ = s.len();
     }

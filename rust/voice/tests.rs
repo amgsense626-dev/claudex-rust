@@ -860,7 +860,7 @@ fn session_config_threads_language_and_keyterms() {
             Some(legacy.path().to_string_lossy().into_owned()),
         ),
         (
-            "CLAUDEX_CONFIG_DIR",
+            "CODENESS_CONFIG_DIR",
             Some(home.path().to_string_lossy().into_owned()),
         ),
         ("CLAUDE_CODE_USE_COWORK_PLUGINS", Some("0".to_owned())),
@@ -1050,7 +1050,7 @@ fn session_config_sends_the_language_setting_and_defaults_to_legacy_en() {
             Some(legacy.path().to_string_lossy().into_owned()),
         ),
         (
-            "CLAUDEX_CONFIG_DIR",
+            "CODENESS_CONFIG_DIR",
             Some(home.path().to_string_lossy().into_owned()),
         ),
     ]);
@@ -1120,7 +1120,7 @@ fn session_config_reads_language_from_the_merged_chain_not_only_the_user_source(
             Some(legacy.path().to_string_lossy().into_owned()),
         ),
         (
-            "CLAUDEX_CONFIG_DIR",
+            "CODENESS_CONFIG_DIR",
             Some(home.path().to_string_lossy().into_owned()),
         ),
     ]);
@@ -1789,7 +1789,7 @@ fn enable_note_persists_legacys_language_hint_counter() {
             Some(legacy.path().to_string_lossy().into_owned()),
         ),
         (
-            "CLAUDEX_CONFIG_DIR",
+            "CODENESS_CONFIG_DIR",
             Some(home.path().to_string_lossy().into_owned()),
         ),
     ]);

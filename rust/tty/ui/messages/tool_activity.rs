@@ -66,9 +66,20 @@ impl Call {
     ) -> Vec<Line<'static>> {
         let room = usize::from(width);
         let marker = TranscriptKind::ToolUse.marker_for_width(room);
-        let status = (room >= 56)
-            .then(|| design::tool_status(theme, failed.map(|failed| !failed)))
-            .flatten();
+        let status = if room >= 56 {
+            design::tool_status(theme, failed.map(|failed| !failed))
+        } else if failed == Some(true) && room >= 20 {
+            // The full chip is dropped on narrow rows to protect the command
+            // text. Keep a one-cell failure mark: colour alone disappears on
+            // monochrome terminals, leaving a failed call indistinguishable
+            // from a completed one.
+            Some((
+                "\u{2717}".to_owned(),
+                theme.style("error").unwrap_or_default(),
+            ))
+        } else {
+            None
+        };
         let status_width = status.as_ref().map_or(0, |(text, _)| band_width(text) + 2);
         let mut label_style = theme
             .style(match failed {
@@ -295,6 +306,11 @@ mod tests {
                             head.trim_end().ends_with(expected_status),
                             "{width}: {head:?}"
                         );
+                    } else if failed == Some(true) {
+                        assert!(
+                            head.trim_end().ends_with('\u{2717}'),
+                            "{width}: a failed call lost its narrow error mark: {head:?}"
+                        );
                     } else {
                         assert_eq!(head, format!("{marker}PowerShell(one"));
                     }
@@ -307,6 +323,47 @@ mod tests {
                     assert!(rows[0].spans[2].style.add_modifier.is_empty());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn narrow_failed_calls_keep_their_error_state_visible() {
+        let entry = TranscriptEntry::tool_call(
+            "Bash",
+            &serde_json::json!({"command": "cargo test --all-targets"}),
+        );
+        let call = Call::new(&entry);
+        let theme = Theme::from_name("dark");
+        for width in [20, 32, 47, 48, 55] {
+            let failed = call.rows(width, &theme, 3, Some(true));
+            let success = call.rows(width, &theme, 3, Some(false));
+            assert!(
+                failed[0].to_string().trim_end().ends_with('\u{2717}'),
+                "{width}: {failed:?}"
+            );
+            assert!(
+                failed[0]
+                    .spans
+                    .last()
+                    .is_some_and(|span| span.style.fg == theme.color("error")),
+                "{width}: the error mark is not in the error role: {failed:?}"
+            );
+            assert!(
+                !success[0].to_string().contains('\u{2717}'),
+                "{width}: a completed call claimed failure: {success:?}"
+            );
+            assert!(
+                failed.iter().all(|row| row.width() <= usize::from(width)),
+                "{width}: {failed:?}"
+            );
+        }
+        for width in [8, 12, 19] {
+            assert!(
+                !call.rows(width, &theme, 3, Some(true))[0]
+                    .to_string()
+                    .contains('\u{2717}'),
+                "{width}: the mark crowded out the command identity"
+            );
         }
     }
 

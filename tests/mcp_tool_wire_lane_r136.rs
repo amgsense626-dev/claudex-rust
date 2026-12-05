@@ -7,7 +7,7 @@
 //! collisions only; the in-crate tests beside `McpRegistry` pin the mapping
 //! directly. This file is the black-box half.
 //!
-//! It drives the REAL `claudex` binary against a REAL stdio MCP server
+//! It drives the REAL `codeness` binary against a REAL stdio MCP server
 //! (`tests/mcp_stdio_fixture.py`, mode `tool_wire`) and a loopback mock of the
 //! Anthropic API, then asserts BOTH sides of the contract:
 //!
@@ -185,16 +185,16 @@ struct Homes {
 }
 
 fn cli(work: &Path, homes: &Homes, api: &str, mcp: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work)
         .env("CLAUDE_CONFIG_DIR", &homes.legacy)
-        .env("CLAUDEX_CONFIG_DIR", &homes.native)
-        .env("CLAUDEX_API_KEY", "tool-wire-fixture-key")
-        .env("CLAUDEX_MCP_OUTPUT_DIR", &homes.blobs)
+        .env("CODENESS_CONFIG_DIR", &homes.native)
+        .env("CODENESS_API_KEY", "tool-wire-fixture-key")
+        .env("CODENESS_MCP_OUTPUT_DIR", &homes.blobs)
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env("CLAUDEX_BASE_URL", api)
+        .env("CODENESS_MAX_RETRIES", "0")
+        .env("CODENESS_BASE_URL", api)
         .env("ANTHROPIC_BASE_URL", api)
         .args([
             "--api-format",
@@ -221,7 +221,7 @@ fn cli(work: &Path, homes: &Homes, api: &str, mcp: &Path) -> std::process::Outpu
             READ,
         ])
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 /// Every `tool_result` block in every captured request, keyed by tool-use id.
@@ -283,7 +283,7 @@ fn mcp_tool_and_resource_wire_round_trip_through_the_binary() {
         .expect("fixture tempdir");
     let wire = dir.path().join("wire.jsonl");
     let homes = Homes {
-        native: dir.path().join("claudex-home"),
+        native: dir.path().join("codeness-home"),
         legacy: dir.path().join("legacy-home"),
         blobs: dir.path().join("blobs"),
     };

@@ -1,6 +1,6 @@
 //! Gates and endpoint resolution for `/voice`.
 //!
-//! * `voice_allowed()` reads `CLAUDEX_VOICE_ALLOWED`, the same presence-and-on
+//! * `voice_allowed()` reads `CODENESS_VOICE_ALLOWED`, the same presence-and-on
 //!   rule `SlashGates::resolve` applies (`src/voice/voiceModeEnabled.ts:20-27`
 //!   is the legacy build feature/kill switch this stands in for).
 //! * `stream_base_url()` prefers `VOICE_STREAM_BASE_URL`, then
@@ -22,11 +22,11 @@ pub const LOGIN_HINT: &str =
 /// `getOauthConfig().BASE_API_URL` fallback.
 pub const DEFAULT_STREAM_BASE_URL: &str = "https://api.anthropic.com";
 
-/// `CLAUDEX_VOICE_ALLOWED` with the presence-and-on rule used by
+/// `CODENESS_VOICE_ALLOWED` with the presence-and-on rule used by
 /// [`crate::commands::SlashGates`]: empty, `0`, `false`, `no` and `off` close
 /// the surface; anything else opens it.
 pub fn voice_allowed() -> bool {
-    voice_allowed_value(std::env::var("CLAUDEX_VOICE_ALLOWED").ok().as_deref())
+    voice_allowed_value(std::env::var("CODENESS_VOICE_ALLOWED").ok().as_deref())
 }
 
 /// Whether the push-to-talk key may start a recording, which is legacy's

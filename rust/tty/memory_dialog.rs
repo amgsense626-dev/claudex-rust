@@ -88,7 +88,7 @@ impl MemoryDialogState {
         let project = project.to_path_buf();
         let config_home = config_home
             .map(Path::to_path_buf)
-            .or_else(crate::config::claudex_home)
+            .or_else(crate::config::codeness_home)
             .unwrap_or_else(|| project.join(".claude"));
         let settings = read_settings(&config_home);
         let auto_memory_enabled = setting_bool(&settings, AUTO_MEMORY_KEY).unwrap_or(true);
@@ -410,10 +410,10 @@ fn custom_memory_files<'a>(
     let mut candidates = vec![
         project.join("CLAUDE.local.md"),
         project.join(".claude").join("CLAUDE.md"),
-        project.join(".claudex").join("CLAUDE.md"),
+        project.join(".codeness").join("CLAUDE.md"),
     ];
     candidates.extend(markdown_files(&project.join(".claude").join("rules")));
-    candidates.extend(markdown_files(&project.join(".claudex").join("rules")));
+    candidates.extend(markdown_files(&project.join(".codeness").join("rules")));
     candidates.extend(markdown_files(&config_home.join("rules")));
 
     let mut entries = candidates
@@ -485,7 +485,9 @@ mod tests {
     use super::*;
 
     fn rendered_text(state: &MemoryDialogState) -> String {
-        ui::plain_rows(&state.render(100, &Theme::default()).buffer).join("\n")
+        ui::plain_rows(&state.render(100, &Theme::default()).buffer)
+            .join("\n")
+            .replace('\u{a0}', " ")
     }
 
     fn fixture() -> (tempfile::TempDir, tempfile::TempDir) {
@@ -512,7 +514,7 @@ mod tests {
         assert!(text.contains("Auto-memory: on"), "{text}");
         assert!(text.contains("Auto-dream: off · never"), "{text}");
         assert!(text.contains("Project memory"), "{text}");
-        assert!(text.contains("Saved in ./CLAUDE.md"), "{text}");
+        assert!(text.contains("Checked in at ./CLAUDE.md"), "{text}");
         assert!(text.contains("User memory"), "{text}");
         assert!(text.contains("Saved in ~/.claude/CLAUDE.md"), "{text}");
         assert!(text.contains("Open auto-memory folder"), "{text}");

@@ -15,7 +15,7 @@
 //!
 //! 1. `--help`/`-h` reach the ported renderer at rc 0 instead of clap's stub (the
 //!    attribute is doing its job);
-//! 2. every block carries the "Claudex (Rust) extension" disclosure, so shipped help
+//! 2. every block carries the "CodeNess (Rust) extension" disclosure, so shipped help
 //!    never implies parity (the failure mode this whole round is fighting — here it
 //!    would ship to users);
 //! 3. no block reuses commander's wording `Display help for command`, which would
@@ -26,7 +26,7 @@
 //!
 //! ## Provenance of the classification (measured, not argued)
 //!
-//! `claudex-legacy <verb> --help` for each of these nine produced 8491 bytes that are
+//! `codeness-legacy <verb> --help` for each of these nine produced 8491 bytes that are
 //! byte-identical to legacy's TOP-LEVEL help and to the same output for a control
 //! verb (`zzz-not-a-verb`) that exists nowhere in the source — commander's
 //! unknown-command path. Captures, hashes and the validation run against the
@@ -40,7 +40,7 @@ const VERBS: &str =
 
 /// The nine extension verbs answer `--help` and `-h` with the renderer's block on
 /// stdout at rc 0, where they previously answered clap's
-/// `Usage: claudex.exe <verb> [ARGS]...`.
+/// `Usage: codeness.exe <verb> [ARGS]...`.
 ///
 /// This is the gate for the `disable_help_flag = true` attributes on `Status`,
 /// `Context`, `Permissions`, `Effort`, `AddModel`, `RemoveModel`, `Config`,
@@ -58,22 +58,22 @@ fn nine_extension_verbs_print_help_on_both_flag_spellings() {
             assert_eq!(
                 out.status.code(),
                 Some(0),
-                "`claudex {verb} {spelling}` exited {:?}, stderr={:?}",
+                "`codeness {verb} {spelling}` exited {:?}, stderr={:?}",
                 out.status.code(),
                 String::from_utf8_lossy(&out.stderr)
             );
             assert!(
                 !stdout.contains("[ARGS]..."),
-                "`claudex {verb} {spelling}` still printed clap's stub: {stdout:?}"
+                "`codeness {verb} {spelling}` still printed clap's stub: {stdout:?}"
             );
             assert_eq!(
                 stdout, wanted,
-                "`claudex {verb} {spelling}` did not print the pinned block byte-for-byte"
+                "`codeness {verb} {spelling}` did not print the pinned block byte-for-byte"
             );
             assert_eq!(
                 stdout.len(),
                 wanted.len(),
-                "`claudex {verb} {spelling}` block length drifted"
+                "`codeness {verb} {spelling}` block length drifted"
             );
         }
     }
@@ -87,7 +87,7 @@ fn every_block_discloses_the_extension_and_mimics_no_legacy_wording() {
     let dir = tempfile::tempdir().unwrap();
     for (verb, wanted) in blocks() {
         assert!(
-            wanted.contains("Claudex (Rust) extension"),
+            wanted.contains("CodeNess (Rust) extension"),
             "`{verb}` help does not disclose that it is a Rust extension: {wanted:?}"
         );
         assert!(
@@ -95,14 +95,14 @@ fn every_block_discloses_the_extension_and_mimics_no_legacy_wording() {
             "`{verb}` help reuses commander's exact help-row wording: {wanted:?}"
         );
         assert!(
-            !wanted.contains("Usage: claudex-legacy"),
+            !wanted.contains("Usage: codeness-legacy"),
             "`{verb}` help claims the legacy program name it never ran: {wanted:?}"
         );
         let out = run(dir.path(), &[verb, "--help"]);
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
-            stdout.contains("Claudex (Rust) extension"),
-            "`claudex {verb} --help` shipped without the disclosure line: {stdout:?}"
+            stdout.contains("CodeNess (Rust) extension"),
+            "`codeness {verb} --help` shipped without the disclosure line: {stdout:?}"
         );
     }
 }
@@ -121,11 +121,11 @@ fn the_nine_verbs_keep_their_non_help_behaviour() {
     );
     let stdout = String::from_utf8_lossy(&status.stdout).into_owned();
     assert!(
-        stdout.starts_with("Claudex ") && stdout.contains("working directory:"),
+        stdout.starts_with("CodeNess ") && stdout.contains("working directory:"),
         "bare `status` stopped reporting: {stdout:?}"
     );
     assert!(
-        !stdout.starts_with("Usage: claudex status"),
+        !stdout.starts_with("Usage: codeness status"),
         "bare `status` printed help"
     );
 
@@ -142,7 +142,7 @@ fn the_nine_verbs_keep_their_non_help_behaviour() {
         let out = run(dir.path(), &[verb]);
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
-            !stdout.starts_with("Usage: claudex "),
+            !stdout.starts_with("Usage: codeness "),
             "bare `{verb}` printed the help block instead of running: {stdout:?}"
         );
     }
@@ -182,16 +182,16 @@ fn bare_help_word_still_refuses_rather_than_printing_help() {
         assert_eq!(
             out.status.code(),
             Some(1),
-            "`claudex {verb} help` exited {:?}, stdout={stdout:?}, stderr={stderr:?}",
+            "`codeness {verb} help` exited {:?}, stdout={stdout:?}, stderr={stderr:?}",
             out.status.code()
         );
         assert!(
             stdout.is_empty(),
-            "`claudex {verb} help` wrote to stdout: {stdout:?}"
+            "`codeness {verb} help` wrote to stdout: {stdout:?}"
         );
         assert!(
-            !stderr.contains("Usage: claudex"),
-            "`claudex {verb} help` printed a help block instead of refusing: {stderr:?}"
+            !stderr.contains("Usage: codeness"),
+            "`codeness {verb} help` printed a help block instead of refusing: {stderr:?}"
         );
     }
 }
@@ -211,7 +211,7 @@ fn help_flag_anywhere_after_the_verb_prints_the_block() {
             assert_eq!(
                 out.status.code(),
                 Some(0),
-                "`claudex {}` exited {:?}, stderr={:?}",
+                "`codeness {}` exited {:?}, stderr={:?}",
                 argv.join(" "),
                 out.status.code(),
                 String::from_utf8_lossy(&out.stderr)
@@ -219,7 +219,7 @@ fn help_flag_anywhere_after_the_verb_prints_the_block() {
             assert_eq!(
                 stdout,
                 wanted,
-                "`claudex {}` did not print the pinned block",
+                "`codeness {}` did not print the pinned block",
                 argv.join(" ")
             );
         }
@@ -239,12 +239,12 @@ fn global_help_before_the_verb_does_not_print_a_subcommand_block() {
         assert_eq!(
             out.status.code(),
             Some(0),
-            "`claudex --help {verb}` must exit 0"
+            "`codeness --help {verb}` must exit 0"
         );
         for (block_verb, block) in blocks() {
             assert!(
                 !stdout.contains(block),
-                "`claudex --help {verb}` leaked the `{block_verb}` help block into the top-level help"
+                "`codeness --help {verb}` leaked the `{block_verb}` help block into the top-level help"
             );
         }
     }
@@ -267,22 +267,22 @@ fn provider_and_compact_print_their_help_on_both_flag_spellings() {
             assert_eq!(
                 out.status.code(),
                 Some(0),
-                "`claudex {verb} {spelling}` exited {:?}, stderr={:?}",
+                "`codeness {verb} {spelling}` exited {:?}, stderr={:?}",
                 out.status.code(),
                 String::from_utf8_lossy(&out.stderr)
             );
             assert!(
                 !stdout.contains("[ARGS]..."),
-                "`claudex {verb} {spelling}` still printed clap's stub: {stdout:?}"
+                "`codeness {verb} {spelling}` still printed clap's stub: {stdout:?}"
             );
             assert_eq!(
                 stdout, wanted,
-                "`claudex {verb} {spelling}` did not print the pinned block byte-for-byte"
+                "`codeness {verb} {spelling}` did not print the pinned block byte-for-byte"
             );
             assert_eq!(
                 stdout.len(),
                 wanted.len(),
-                "`claudex {verb} {spelling}` block length drifted"
+                "`codeness {verb} {spelling}` block length drifted"
             );
         }
     }
@@ -305,13 +305,13 @@ fn blocks() -> Vec<(&'static str, &'static str)> {
 }
 
 fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env_remove("NODE_ENV")
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 // Mirrors of the `rust/commands.rs` blocks, written with explicit `\n` escapes rather
@@ -321,7 +321,7 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
 // r55b-cli's five use.
 
 const STATUS_HELP: &str = concat!(
-    "Usage: claudex status\n",
+    "Usage: codeness status\n",
     "\n",
     "Report the CLI version, working directory, the most recent Rust-native session for\n",
     "this directory, and the current provider (rust/commands.rs::status_command).\n",
@@ -329,12 +329,12 @@ const STATUS_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `status`\n",
+    "This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `status`\n",
     "subcommand, only the interactive `/status` command (src/commands/status/index.ts).\n",
 );
 
 const CONTEXT_HELP: &str = concat!(
-    "Usage: claudex context\n",
+    "Usage: codeness context\n",
     "\n",
     "Print a token-and-message breakdown and the per-category context-window panel for\n",
     "the most recent Rust-native session for this working directory\n",
@@ -349,12 +349,12 @@ const CONTEXT_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `context`\n",
+    "This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `context`\n",
     "subcommand, only the interactive `/context` command (src/commands/context/index.ts).\n",
 );
 
 const PERMISSIONS_HELP: &str = concat!(
-    "Usage: claudex permissions\n",
+    "Usage: codeness permissions\n",
     "\n",
     "Print the permission policy this invocation would resolve: first its SHAPE with\n",
     "counts (the read/write/process baselines, plan mode, the dont-ask state, and how many\n",
@@ -376,13 +376,13 @@ const PERMISSIONS_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: legacy Claude Code has no\n",
+    "This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no\n",
     "`permissions` subcommand, only the interactive `/permissions` command\n",
     "(src/commands/permissions/index.ts).\n",
 );
 
 const EFFORT_HELP: &str = concat!(
-    "Usage: claudex effort [low|medium|high|max|auto]\n",
+    "Usage: codeness effort [low|medium|high|max|auto]\n",
     "\n",
     "With no argument, explain how to set effort. With one, echo the normalised effort\n",
     "override (rust/commands.rs::effort_command). This only reports the override; to\n",
@@ -392,12 +392,12 @@ const EFFORT_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `effort`\n",
+    "This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `effort`\n",
     "subcommand, only the interactive `/effort` command (src/commands/effort/index.ts).\n",
 );
 
 const ADD_MODEL_HELP: &str = concat!(
-    "Usage: claudex add-model [PROVIDER_INDEX] <MODEL_ID>\n",
+    "Usage: codeness add-model [PROVIDER_INDEX] <MODEL_ID>\n",
     "\n",
     "Append MODEL_ID to the saved-model list of a configured provider\n",
     "(rust/commands.rs::provider_model_command). PROVIDER_INDEX is 1-based, a leading `#`\n",
@@ -409,13 +409,13 @@ const ADD_MODEL_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `add-model`\n",
+    "This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `add-model`\n",
     "subcommand, only the interactive `/add-model` command\n",
     "(src/commands/add-model/index.ts).\n",
 );
 
 const REMOVE_MODEL_HELP: &str = concat!(
-    "Usage: claudex remove-model [PROVIDER_INDEX] <MODEL_ID>\n",
+    "Usage: codeness remove-model [PROVIDER_INDEX] <MODEL_ID>\n",
     "\n",
     "Remove MODEL_ID from the saved-model list of a configured provider\n",
     "(rust/commands.rs::provider_model_command). PROVIDER_INDEX is 1-based, a leading `#`\n",
@@ -427,31 +427,31 @@ const REMOVE_MODEL_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: legacy Claude Code has no\n",
+    "This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no\n",
     "`remove-model` subcommand, only the interactive `/remove-model` command\n",
     "(src/commands/remove-model/index.ts).\n",
 );
 
 const CONFIG_HELP: &str = concat!(
-    "Usage: claudex config [show|path]\n",
+    "Usage: codeness config [show|path]\n",
     "\n",
     "`show` (the default; `details` and `--show` are accepted spellings of it) prints the\n",
     "resolved configuration directory, the config file path, whether that file exists,\n",
     "and then a fixed allowlist of scalar keys (api_format, base_url, model, max_tokens,\n",
     "current_provider_id) plus each provider's id and format\n",
     "(rust/commands.rs::config_command, print_safe_config_values). `path` prints just the\n",
-    "file path. The directory honours CLAUDEX_CONFIG_DIR. There is no subcommand for\n",
+    "file path. The directory honours CODENESS_CONFIG_DIR. There is no subcommand for\n",
     "writing a setting — edit the JSON, or use the interactive `/config`.\n",
     "\n",
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `config`\n",
+    "This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `config`\n",
     "subcommand, only the interactive `/config` command (src/commands/config/index.ts).\n",
 );
 
 const SESSION_HELP: &str = concat!(
-    "Usage: claudex session [VERB ...]\n",
+    "Usage: codeness session [VERB ...]\n",
     "\n",
     "Inspect and edit persisted Rust-native sessions:\n",
     "  list [--dir PATH] [--limit N] [--offset N]\n",
@@ -466,15 +466,15 @@ const SESSION_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `session`\n",
+    "This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `session`\n",
     "subcommand, only the interactive `/session` command (src/commands/session/index.ts).\n",
 );
 
 const WORKTREE_HELP: &str = concat!(
-    "Usage: claudex worktree create NAME [REPOSITORY]\n",
-    "       claudex worktree remove PATH\n",
-    "       claudex worktree list\n",
-    "       claudex worktree status\n",
+    "Usage: codeness worktree create NAME [REPOSITORY]\n",
+    "       codeness worktree remove PATH\n",
+    "       codeness worktree list\n",
+    "       codeness worktree status\n",
     "\n",
     "Create or remove a git worktree for use as an isolated working directory\n",
     "(rust/commands.rs::worktree_command). `create` takes the repository from\n",
@@ -486,7 +486,7 @@ const WORKTREE_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension with no legacy counterpart at all:\n",
+    "This subcommand is a CodeNess (Rust) extension with no legacy counterpart at all:\n",
     "legacy Claude Code has neither a `worktree` subcommand nor a `/worktree` command.\n",
 );
 
@@ -495,14 +495,14 @@ const WORKTREE_HELP: &str = concat!(
 // silently is impossible without changing this file deliberately.
 
 const PROVIDER_HELP: &str = concat!(
-    "Usage: claudex provider\n",
-    "       claudex provider list\n",
-    "       claudex provider info\n",
-    "       claudex provider use <INDEX|ID>\n",
-    "       claudex provider add <NAME> [FORMAT]\n",
-    "       claudex provider rename <INDEX|ID> <NAME>\n",
-    "       claudex provider remove <INDEX|ID>\n",
-    "       claudex provider set <INDEX|ID> [--name NAME] [--format FORMAT] [--base-url URL]\n",
+    "Usage: codeness provider\n",
+    "       codeness provider list\n",
+    "       codeness provider info\n",
+    "       codeness provider use <INDEX|ID>\n",
+    "       codeness provider add <NAME> [FORMAT]\n",
+    "       codeness provider rename <INDEX|ID> <NAME>\n",
+    "       codeness provider remove <INDEX|ID>\n",
+    "       codeness provider set <INDEX|ID> [--name NAME] [--format FORMAT] [--base-url URL]\n",
     "                            [--model MODEL] [--max-tokens N] [--api-key-env ENV]\n",
     "\n",
     "List, inspect and edit the configured API providers\n",
@@ -523,13 +523,13 @@ const PROVIDER_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: legacy Claude Code has no\n",
+    "This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no\n",
     "`provider` subcommand, only the interactive `/provider` command\n",
     "(src/commands/provider/index.ts).\n",
 );
 
 const COMPACT_HELP: &str = concat!(
-    "Usage: claudex compact [INSTRUCTIONS]\n",
+    "Usage: codeness compact [INSTRUCTIONS]\n",
     "\n",
     "Compact the most recent Rust-native session for this working directory:\n",
     "summarize the conversation up to the current boundary with the configured\n",
@@ -543,7 +543,7 @@ const COMPACT_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: legacy Claude Code has no\n",
+    "This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no\n",
     "`compact` subcommand, only the interactive `/compact` command\n",
     "(src/commands/compact/index.ts).\n",
 );

@@ -108,7 +108,7 @@ fn collect_styles(
     );
     let mut user = Vec::new();
     if enabled.contains(&SettingSource::User) {
-        for root in [&paths.legacy_home, &paths.claudex_home] {
+        for root in [&paths.legacy_home, &paths.codeness_home] {
             user.extend(read_directory(&root.join("output-styles"), None, &mut seen));
         }
     }
@@ -520,7 +520,7 @@ mod tests {
 
     fn paths(root: &Path) -> SettingsPaths {
         SettingsPaths::from_parts(
-            root.join("home/.claudex"),
+            root.join("home/.codeness"),
             root.join("home/.doge"),
             root.join("repo/child"),
             root.join("managed"),
@@ -683,7 +683,7 @@ mod tests {
             "not project",
         );
         write(&paths.legacy_home.join("output-styles/s.md"), "legacy");
-        write(&paths.claudex_home.join("output-styles/s.md"), "native");
+        write(&paths.codeness_home.join("output-styles/s.md"), "native");
         assert!(get("project", &paths, &[SettingSource::Project], &[]).is_none());
         assert_eq!(
             get("s", &paths, &[SettingSource::User], &[])
@@ -917,7 +917,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let paths = paths(root.path());
         write(
-            &paths.claudex_home.join("output-styles/mine.md"),
+            &paths.codeness_home.join("output-styles/mine.md"),
             "---\nname: mine\ndescription: custom\n---\nbody",
         );
         let names = available_names(

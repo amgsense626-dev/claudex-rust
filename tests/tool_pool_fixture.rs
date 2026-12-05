@@ -233,7 +233,7 @@ fn cli(
     env: &[(&str, &str)],
     stdin: &str,
 ) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(name) {
@@ -242,13 +242,13 @@ fn cli(
     }
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
         .env("LOCALAPPDATA", dir.join("home"))
         .env("APPDATA", dir.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_API_KEY", "fixture")
         .env("API_TIMEOUT_MS", "8000")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")

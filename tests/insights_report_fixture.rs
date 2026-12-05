@@ -8,13 +8,13 @@
 //! command is not a `type: 'prompt'` turn anymore: `/insights` issues its own
 //! calls and prints only the relayed `<message>`.
 //!
-//! This file drives the real `claudex` binary against a loopback mock provider
+//! This file drives the real `codeness` binary against a loopback mock provider
 //! and pins both halves of that contract: the nine requests carry the facet
 //! prompt and each narrative section's own prompt (in dispatch order), and the
 //! HTML the run writes contains the stats, the facet charts and every
 //! narrative body with "At a Glance" first.
 //!
-//! Same home layout as `tests/insights_fixture.rs`: `CLAUDEX_CONFIG_DIR` pins
+//! Same home layout as `tests/insights_fixture.rs`: `CODENESS_CONFIG_DIR` pins
 //! the Rust config chain, `CLAUDE_CONFIG_DIR` pins the legacy `projects` tree
 //! and the report directory, `HOME`/`USERPROFILE` pin the process home. Cargo
 //! compiles each integration file as its own binary, so the mock provider
@@ -194,7 +194,7 @@ fn completion(text: &str) -> String {
 /// single session keeps the facet call at exactly one.
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::Builder::new()
-        .prefix("claudex insights report ")
+        .prefix("codeness insights report ")
         .tempdir()
         .unwrap();
     let projects = root.path().join("legacy").join("projects");
@@ -249,13 +249,13 @@ fn fixture() -> tempfile::TempDir {
 
 fn run(root: &Path, url: &str, args: &[&str]) -> Output {
     fs::create_dir_all(root.join("home")).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         // Same two pins as `tests/insights_fixture.rs`: an inherited harness
         // value must not change the request shape asserted below.
         .env_remove("NODE_ENV")

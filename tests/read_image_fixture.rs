@@ -159,23 +159,23 @@ fn cli(
     base_url: &str,
     extra_env: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work_dir)
-        .env("CLAUDEX_CONFIG_DIR", config_dir)
-        .env("CLAUDEX_API_KEY", "r56-imgread-fixture-key")
+        .env("CODENESS_CONFIG_DIR", config_dir)
+        .env("CODENESS_API_KEY", "r56-imgread-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         // `rust/context.rs:31-33` suppresses meta context under NODE_ENV=test,
         // which changes the message shape these tests index into. Removed, not
         // set to a value, so an inherited one cannot win.
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         // Containment under BOTH names: legacy's managedEnv DELETES
         // ANTHROPIC_BASE_URL, so relying on it alone lets a lost guard fall
         // through to api.anthropic.com and send fixture bytes to the real
-        // service. CLAUDEX_BASE_URL is a separate resolver input and survives.
-        .env("CLAUDEX_BASE_URL", base_url)
+        // service. CODENESS_BASE_URL is a separate resolver input and survives.
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         // A leaked override from a developer or CI shell would change the image
         // token budget these tests reason about, so the budget is this file's to
@@ -199,7 +199,7 @@ fn cli(
     for (name, value) in extra_env {
         command.env(name, value);
     }
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 /// The acceptance case the brief words as "reads a real PNG/JPEG fixture written

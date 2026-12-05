@@ -2,11 +2,11 @@
 //!
 //! Legacy's menu (`AgentsMenu`) creates, edits and deletes Markdown agents; this
 //! module is the UI-agnostic port of that file layer, so a future TUI menu calls
-//! exactly what `claudex agents create|edit|delete` calls here.
+//! exactly what `codeness agents create|edit|delete` calls here.
 //!
 //! Write targets: project scope is `cwd/.claude/agents` (legacy
 //! `agentFileUtils.ts:77`), user scope is the writable native home
-//! (`CLAUDE_CONFIG_DIR`-independent `.claudex` home) because this fork never
+//! (`CLAUDE_CONFIG_DIR`-independent `.codeness` home) because this fork never
 //! writes into the read-only legacy `.doge` home.
 
 use std::io::Write;
@@ -82,7 +82,7 @@ pub fn format_agent_as_markdown(
 pub fn agent_directory(source: AgentSource, cwd: &Path) -> Result<PathBuf> {
     match source {
         AgentSource::Project | AgentSource::Local => Ok(cwd.join(".claude").join("agents")),
-        AgentSource::User => Ok(crate::config::claudex_home()
+        AgentSource::User => Ok(crate::config::codeness_home()
             .context("cannot locate the Rust config home for user agents")?
             .join("agents")),
         other => bail!("cannot write {} agents", other.label()),

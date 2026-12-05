@@ -1,4 +1,4 @@
-//! Black-box coverage for `/insights` against the real `claudex` binary.
+//! Black-box coverage for `/insights` against the real `codeness` binary.
 //!
 //! `/insights` generates its own report (`rust/slash.rs` `Action::Insights` →
 //! `rust/insights.rs::generate`): one facet-extraction call per substantive
@@ -15,7 +15,7 @@
 //! fact left is that `at_a_glance` is dispatched after the seven sections,
 //! because its prompt quotes them.
 //!
-//! Every run gets a tempdir home: `CLAUDEX_CONFIG_DIR` pins the Rust config
+//! Every run gets a tempdir home: `CODENESS_CONFIG_DIR` pins the Rust config
 //! chain, `CLAUDE_CONFIG_DIR` pins the legacy `projects` tree, and
 //! `HOME`/`USERPROFILE` pin the process home. A decoy session under
 //! `HOME/.doge/projects` proves the command reads the explicit legacy home
@@ -124,7 +124,7 @@ fn provider(replies: Vec<String>) -> (String, mpsc::Receiver<Vec<Value>>, thread
 /// the process home that must never be counted.
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::Builder::new()
-        .prefix("claudex insights ")
+        .prefix("codeness insights ")
         .tempdir()
         .unwrap();
     let legacy_home = root.path().join("legacy");
@@ -232,14 +232,14 @@ fn run(root: &Path, url: &str, args: &[&str]) -> Output {
 
 fn run_with_env(root: &Path, url: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {
     fs::create_dir_all(root.join("home")).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         // `rust/context.rs` suppresses injected meta-context under NODE_ENV=test
         // and `rust/api.rs` gates experimental betas on
         // CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS; pin both so an inherited
@@ -611,7 +611,7 @@ fn insights_with_an_empty_home_still_generates_the_report() {
 }
 
 /// A regular file where `usage-data` belongs makes the legacy report directory
-/// unusable; the run still writes the report, under `<temp>/claudex-usage-data`,
+/// unusable; the run still writes the report, under `<temp>/codeness-usage-data`,
 /// and stdout points there. The blocked path stays untouched.
 #[test]
 fn insights_falls_back_to_a_writable_report_dir_when_usage_data_is_blocked() {
@@ -643,7 +643,7 @@ fn insights_falls_back_to_a_writable_report_dir_when_usage_data_is_blocked() {
     handle.join().unwrap();
     assert_eq!(received.len(), 10, "requests={received:?}");
 
-    let fallback = temp.join("claudex-usage-data");
+    let fallback = temp.join("codeness-usage-data");
     let html = fallback.join("report.html");
     let written = fs::read_to_string(&html).expect("the fallback report.html was not written");
     assert!(written.contains("Claude Code Insights"), "{written}");
@@ -656,7 +656,7 @@ fn insights_falls_back_to_a_writable_report_dir_when_usage_data_is_blocked() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_user_message(&stdout, &html);
-    assert!(stdout.contains("claudex-usage-data"), "{stdout}");
+    assert!(stdout.contains("codeness-usage-data"), "{stdout}");
     // The blocked path is left alone instead of removed or overwritten.
     assert!(blocked.is_file(), "the blocked path was replaced");
     assert_eq!(fs::read_to_string(&blocked).unwrap(), "not a directory");

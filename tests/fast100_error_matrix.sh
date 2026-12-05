@@ -5,12 +5,12 @@
 #   tests/fast100_error_matrix.sh legacy
 #
 # Override the binary with W6_BIN (a Rust exe, or a bootstrap-entry.ts path for
-# legacy). Defaults: E:/cargo-target-verify/debug/claudex.exe and the repo's
+# legacy). Defaults: E:/cargo-target-verify/debug/codeness.exe and the repo's
 # src/bootstrap-entry.ts via bun.
 #
 # One TSV line per case: id, argv, rc, stdout bytes, stderr bytes, first 400 B
 # of each stream (newlines -> `|`). Every run gets a fresh cwd, a fresh
-# CLAUDEX_CONFIG_DIR/CLAUDE_CONFIG_DIR, a dead loopback provider and no
+# CODENESS_CONFIG_DIR/CLAUDE_CONFIG_DIR, a dead loopback provider and no
 # credentials, so nothing reaches a real service.
 #
 # The legacy side needs the git-bash variable or it exits 1 before parsing
@@ -21,7 +21,7 @@
 set -u
 MODE="${1:-rust}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${2:-E:/cargo-target-verify/debug/claudex.exe}"
+BIN="${2:-E:/cargo-target-verify/debug/codeness.exe}"
 if [ "$MODE" = legacy ]; then
   BIN="bun run ${2:-$ROOT/src/bootstrap-entry.ts}"
 fi
@@ -114,10 +114,10 @@ while IFS=$'\t' read -r id args; do
   [ -z "$id" ] && continue
   dir="$SCRATCH/$id"
   mkdir -p "$dir"
-  export CLAUDEX_CONFIG_DIR="$dir/cfg" CLAUDE_CONFIG_DIR="$dir/legacy"
-  export CLAUDEX_BASE_URL=http://127.0.0.1:9 ANTHROPIC_BASE_URL=http://127.0.0.1:9
+  export CODENESS_CONFIG_DIR="$dir/cfg" CLAUDE_CONFIG_DIR="$dir/legacy"
+  export CODENESS_BASE_URL=http://127.0.0.1:9 ANTHROPIC_BASE_URL=http://127.0.0.1:9
   export CLAUDE_CODE_GIT_BASH_PATH='E:\app\Git\bin\bash.exe'
-  unset CLAUDEX_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN DOGE_API_KEY
+  unset CODENESS_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN DOGE_API_KEY
   # shellcheck disable=SC2086
   out=$(cd "$dir" && timeout 15 $BIN $args </dev/null 2>"$dir/err.txt"); rc=$?
   err=$(cat "$dir/err.txt")

@@ -118,7 +118,7 @@ fn provider(replies: Vec<Value>) -> (String, thread::JoinHandle<Vec<Value>>) {
 }
 
 fn cli(root: &Path, url: &str, flags: &[String], search: bool) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC"] {
         if let Some(value) = std::env::var_os(name) {
@@ -131,13 +131,13 @@ fn cli(root: &Path, url: &str, flags: &[String], search: bool) -> Output {
         .env("TMP", root.join("tmp"))
         .env("TMPDIR", root.join("tmp"))
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
         .env("LOCALAPPDATA", root.join("home"))
         .env("APPDATA", root.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-only")
+        .env("CODENESS_API_KEY", "fixture-only")
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
         .env("ENABLE_TOOL_SEARCH", if search { "true" } else { "false" })
         .env("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "false")

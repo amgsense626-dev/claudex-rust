@@ -343,7 +343,7 @@ fn legacy_file_read_mitigation_included(resolved: &str) -> bool {
 /// the order [`read_pdf_document_model`] uses.
 pub(crate) fn mitigation_model() -> Option<String> {
     super::bash_prompt::session_model().or_else(|| {
-        ["CLAUDEX_MODEL", "ANTHROPIC_MODEL"]
+        ["CODENESS_MODEL", "ANTHROPIC_MODEL"]
             .iter()
             .filter_map(|name| std::env::var(name).ok())
             .map(|value| value.trim().to_owned())
@@ -1057,11 +1057,11 @@ fn legacy_is_pdf_supported(model: &str) -> bool {
 /// global that a tool can reach (`main.rs`/`session.rs` are not this lane's), so
 /// the same variable legacy publishes the resolved model to —
 /// `ANTHROPIC_MODEL`, which `managedEnv.ts:219-221` sets from the selected
-/// model — is read here, plus `CLAUDEX_MODEL`, the spelled-out alias the CLI's
+/// model — is read here, plus `CODENESS_MODEL`, the spelled-out alias the CLI's
 /// own chain prefers. Unset means no haiku, i.e. supported: that is
 /// `getDefaultMainLoopModel()`, and no default tier is claude-3-haiku.
 fn read_pdf_document_model() -> String {
-    ["CLAUDEX_MODEL", "ANTHROPIC_MODEL"]
+    ["CODENESS_MODEL", "ANTHROPIC_MODEL"]
         .iter()
         .filter_map(|name| std::env::var(name).ok())
         .map(|value| value.trim().to_owned())
@@ -2394,7 +2394,7 @@ pub(crate) fn execute_capturing_blocks(
 /// captured `teammem-gate-off.json` / `teammem-gate-on.json` pair shows the
 /// guard inert by default and firing under `--feature=TEAMMEM`), so
 /// inert-by-default IS the parity behaviour. **Wiring this does not turn a
-/// security feature on by default** — `CLAUDEX_TEAM_MEMORY_DIR` is what turns it
+/// security feature on by default** — `CODENESS_TEAM_MEMORY_DIR` is what turns it
 /// on, and nobody should infer coverage from the presence of the call.
 ///
 /// `Read` is skipped outright: legacy's guard lives in the two write tools only.
@@ -3092,7 +3092,7 @@ mod tests {
         // cwd does not prefix-match a `C:\Users\Administrator\...` target, and
         // the loader's working-directory gate then rejects every Read.
         let paths = SettingsPaths::from_parts(
-            root.path().join("claudex"),
+            root.path().join("codeness"),
             root.path().join("legacy"),
             workspace.root(),
             root.path().join("managed"),
@@ -3213,7 +3213,7 @@ mod tests {
     //
     // Structurally-fake credentials only (a known prefix plus filler of the
     // right length and alphabet), and a tempdir workspace plus a tempdir team
-    // root — the operator's real `~/.claude` / `~/.claudex` tree is never
+    // root — the operator's real `~/.claude` / `~/.codeness` tree is never
     // referenced, written to, or used as a resolution base.
     //
     // Every case here exists because `check_team_mem_secrets` shipped in lane
@@ -3527,7 +3527,7 @@ mod tests {
         }
         assert_eq!(
             super::super::team::TEAM_MEMORY_DIR_ENV,
-            "CLAUDEX_TEAM_MEMORY_DIR"
+            "CODENESS_TEAM_MEMORY_DIR"
         );
         assert_eq!(
             crate::prompt_memory::team_mem_root_for_opt_in(None, None),
@@ -4252,8 +4252,8 @@ mod tests {
 
     /// A program name that cannot exist on PATH, so a unit test never spawns
     /// (or depends on) the host's real poppler.
-    const MISSING_PDFINFO: &str = "claudex-test-missing-pdfinfo";
-    const MISSING_PDFTOPPM: &str = "claudex-test-missing-pdftoppm";
+    const MISSING_PDFINFO: &str = "codeness-test-missing-pdfinfo";
+    const MISSING_PDFTOPPM: &str = "codeness-test-missing-pdftoppm";
 
     /// Legacy's `isPDFSupported()` gate (`pdfUtils.ts:59`) and the exact sentence
     /// it throws (`FileReadTool.ts:979-985`). `claude-3-haiku` is a substring
@@ -4397,7 +4397,7 @@ mod tests {
                 first: 1,
                 last: Some(1),
             },
-            "claudex-test-missing-pdftoppm",
+            "codeness-test-missing-pdftoppm",
             &|| false,
         )
         .unwrap_err()
@@ -4868,7 +4868,7 @@ mod tests {
     //
     // MEASURED, not asserted-from-hope. With the dispatch reduced to
     // `if false && IMAGE_EXTENSIONS.contains(&extension.as_str())` (arm present,
-    // unreachable), `cargo test --bin claudex -- tools::file_tools` went
+    // unreachable), `cargo test --bin codeness -- tools::file_tools` went
     // "30 passed; 8 failed". The 8 break down as 7 of this section's image tests
     // plus 1 pre-existing test this lane had to update:
     //   an_image_read_records_no_text_snapshot

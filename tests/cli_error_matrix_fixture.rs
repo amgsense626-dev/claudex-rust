@@ -18,7 +18,7 @@
 //! * [`EXACT`] — legacy and the port produce the same stderr bytes, so the
 //!   whole message is asserted.
 //! * [`CONTRACT`] — rc and stream agree but the wording differs (the port adds
-//!   a `claudex: ` prefix or renders a usage line where legacy prints
+//!   a `codeness: ` prefix or renders a usage line where legacy prints
 //!   commander's sentence). Those rows assert the contract only; asserting the
 //!   port's wording as "legacy's" would bless a known divergence.
 //!
@@ -30,19 +30,19 @@ use serde_json::Value;
 use std::process::{Command, Output};
 
 /// One process run with an isolated config home. Mirrors `cli_exit_codes.rs`:
-/// `CLAUDEX_CONFIG_DIR` pins writes into the temp dir and the two env vars that
+/// `CODENESS_CONFIG_DIR` pins writes into the temp dir and the two env vars that
 /// change output shape are removed so the result does not depend on the shell.
 fn rust(args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-absent"))
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
         .env_remove("NODE_ENV")
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 fn stderr(output: &Output) -> String {
@@ -205,7 +205,7 @@ fn enabled_command_usage_errors_are_legacy_exact() {
 // ---------------------------------------------------------------------------
 
 const CONTRACT: &[&[&str]] = &[
-    // The agents scanner prints `claudex: usage: claudex agents … (got …)`
+    // The agents scanner prints `codeness: usage: codeness agents … (got …)`
     // where legacy prints commander's `error: unknown option …`.
     &["agents", "--bogus"],
     // `--setting-sources` on the agents subcommand: legacy wraps the config
@@ -213,7 +213,7 @@ const CONTRACT: &[&[&str]] = &[
     &["agents", "--setting-sources"],
     &["agents", "--setting-sources", "bogus"],
     &["agents", "extra"],
-    // Usage-line wording differs (`claudex: usage: …` vs commander's sentence).
+    // Usage-line wording differs (`codeness: usage: …` vs commander's sentence).
     &["install", "--bogus"],
     &["update", "--bogus"],
     &["update", "extra"],
@@ -321,15 +321,15 @@ fn rust_with_credentials(
     extra_env: &[(&str, &str)],
     args: &[&str],
 ) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("claudex-home"))
+        .env("CODENESS_CONFIG_DIR", dir.join("codeness-home"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-home"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
-        .env("CLAUDEX_API_KEY", "matrix-fixture-key")
-        .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+        .env("CODENESS_API_KEY", "matrix-fixture-key")
+        .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
         .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
         .env_remove("NODE_ENV")
         .env_remove("ANTHROPIC_API_KEY")
@@ -341,11 +341,11 @@ fn rust_with_credentials(
     command
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 /// §4 `--continue` 无会话. `rust/main.rs:17181-17199` bails with the
-/// `with_context` sentence; `main` prefixes run errors with `claudex: `
+/// `with_context` sentence; `main` prefixes run errors with `codeness: `
 /// (`main.rs:61-69`), the prefix the matrix distinguishes from the `Error: `
 /// validation family. The directory is the run's cwd, so the assertion pins the
 /// shape and the trailing cause rather than a machine-specific path.
@@ -374,7 +374,7 @@ fn continue_without_a_session_is_refused_before_provider_setup() {
         "one sentence, one line: {message:?}"
     );
     assert!(
-        message.starts_with("claudex: --continue found no session in this working directory ("),
+        message.starts_with("codeness: --continue found no session in this working directory ("),
         "legacy's sentence must survive: {message:?}"
     );
     assert!(
@@ -382,7 +382,7 @@ fn continue_without_a_session_is_refused_before_provider_setup() {
         "the legacy-store cause must survive: {message:?}"
     );
     assert!(
-        !message.contains("set CLAUDEX_API_KEY"),
+        !message.contains("set CODENESS_API_KEY"),
         "the refusal must be the session lookup, not the credential gate: {message:?}"
     );
 }
@@ -451,7 +451,7 @@ fn session_option_exclusivity_is_rejected_before_startup() {
 /// `commands.rs:14068-14077`).
 ///
 /// Both are `bail!`s from `slash::dispatch`, so they surface as run errors
-/// (`claudex: …`) rather than validation errors. The exact sentence is the last
+/// (`codeness: …`) rather than validation errors. The exact sentence is the last
 /// stderr line: startup may log `[Bootstrap] Skipped: …` before dispatch, and
 /// that line is unrelated to the refusal.
 #[test]
@@ -475,7 +475,7 @@ fn non_interactive_slash_refusals_name_their_cause() {
     );
     assert_eq!(
         stderr(&login).lines().last(),
-        Some("claudex: /login is unavailable: DISABLE_LOGIN_COMMAND is set"),
+        Some("codeness: /login is unavailable: DISABLE_LOGIN_COMMAND is set"),
         "the login gate must report its own cause; stderr={:?}",
         stderr(&login)
     );
@@ -496,7 +496,7 @@ fn non_interactive_slash_refusals_name_their_cause() {
     assert_eq!(
         stderr(&mobile).lines().last(),
         Some(
-            "claudex: /mobile does not accept arguments: legacy /mobile takes none \
+            "codeness: /mobile does not accept arguments: legacy /mobile takes none \
              (src/commands/mobile/mobile.tsx:271 is call(onDone)). Pick the store with the \
              command name instead: /ios or /android."
         ),

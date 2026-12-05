@@ -487,11 +487,11 @@ fn edit_distance(left: &str, right: &str) -> usize {
 
 impl AutoModeSubcommand {
     pub const fn usage() -> &'static str {
-        "usage: claudex auto-mode <defaults|config|critique [--model <MODEL>]>"
+        "usage: codeness auto-mode <defaults|config|critique [--model <MODEL>]>"
     }
 }
 
-/// `claudex auto-mode`. Returns `(exit_code, stdout, stderr)` so the CLI layer
+/// `codeness auto-mode`. Returns `(exit_code, stdout, stderr)` so the CLI layer
 /// owns the real exit and every branch stays assertable.
 ///
 /// Exit codes: `0` success, `2` usage, `5` capability unavailable. The
@@ -557,7 +557,7 @@ pub fn command_capture(
             // (`sideQuery`). Without it, report the boundary.
             out.exit_code = crate::lifecycle::LifecycleExitCode::Unsupported.code();
             out.stderr.extend_from_slice(
-                b"Claudex auto-mode critique is unavailable without the classifier provider\n",
+                b"CodeNess auto-mode critique is unavailable without the classifier provider\n",
             );
         }
         AutoModeSubcommand::Usage => {
@@ -671,7 +671,7 @@ mod tests {
 
     fn paths(root: &std::path::Path) -> SettingsPaths {
         SettingsPaths::from_parts(
-            root.join("claudex"),
+            root.join("codeness"),
             root.join("legacy"),
             root.join("project"),
             root.join("managed"),
@@ -1107,7 +1107,7 @@ mod tests {
              flipping it makes every legacy gate caller reachable and needs a \
              production consumer for resolve_auto_mode_gate"
         );
-        // `claudex auto-mode config` is the one production auto-mode surface,
+        // `codeness auto-mode config` is the one production auto-mode surface,
         // and legacy's handler (`src/cli/handlers/autoMode.ts:28-39`) reads only
         // `getAutoModeConfig`. It must not consult the entry gate, or the
         // printed rules would change when `disableAutoMode` is set.

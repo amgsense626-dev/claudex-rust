@@ -222,7 +222,7 @@ fn source(base: &std::path::Path, name: &str, bytes: &[u8]) -> String {
 
 fn test_dir(name: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir()
-        .join("claudex-files-lane-r119")
+        .join("codeness-files-lane-r119")
         .join(name);
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).expect("create test dir");

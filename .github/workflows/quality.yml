@@ -153,7 +153,7 @@ jobs:
 
       - name: Analyze binary bloat
         run: |
-          cargo bloat --locked --release --bin claudex --crates > bloat-report.txt
+          cargo bloat --locked --release --bin codeness --crates > bloat-report.txt
           cat bloat-report.txt
 
       - name: Check for excessive complexity
@@ -210,7 +210,7 @@ jobs:
           node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install ripgrep --no-progress -y
-          "CLAUDEX_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CODENESS_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked
@@ -238,13 +238,13 @@ jobs:
             'ANTHROPIC_VERTEX_PROJECT_ID',
             'ANTHROPIC_FOUNDRY_BASE_URL',
             'ANTHROPIC_FOUNDRY_RESOURCE',
-            'CLAUDEX_API_KEY',
-            'CLAUDEX_API_FORMAT',
-            'CLAUDEX_BASE_URL',
-            'CLAUDEX_MODEL',
-            'CLAUDEX_CONFIG_DIR',
-            'CLAUDEX_BEDROCK_BEARER_TOKEN',
-            'CLAUDEX_VERTEX_ACCESS_TOKEN',
+            'CODENESS_API_KEY',
+            'CODENESS_API_FORMAT',
+            'CODENESS_BASE_URL',
+            'CODENESS_MODEL',
+            'CODENESS_CONFIG_DIR',
+            'CODENESS_BEDROCK_BEARER_TOKEN',
+            'CODENESS_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
             'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'

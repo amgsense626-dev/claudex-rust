@@ -4020,7 +4020,7 @@ pub fn ide_hint_name(first: Option<&str>, already_shown: bool) -> Option<String>
 ///
 /// - `auto_connect_ide_setting` is `getGlobalConfig().autoConnectIde`
 ///   (`useIDEIntegration.tsx:33`). Rust has no live `getGlobalConfig` for this
-///   key (config.rs has `load_global_config` for `~/.claudex/config.json`,
+///   key (config.rs has `load_global_config` for `~/.codeness/config.json`,
 ///   but no `autoConnectIde` consumer exists yet — see the note on `is_global`
 ///   config keys at `config.rs:5749` where `autoConnectIde` is listed but
 ///   unread). The caller passes `false` until a persisted-config reader for

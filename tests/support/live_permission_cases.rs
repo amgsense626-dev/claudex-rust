@@ -77,7 +77,7 @@ impl Fixture {
         .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
         .collect();
         // Allowlist, rather than inherit provider selectors, credentials, proxies or a
-        // second HOME. The no-flag case really starts just `claudex`.
+        // second HOME. The no-flag case really starts just `codeness`.
         env.extend(
             [
                 ("HOME", home),
@@ -87,17 +87,17 @@ impl Fixture {
                 ("TEMP", home),
                 ("TMP", home),
                 ("GIT_CONFIG_NOSYSTEM", "1"),
-                ("CLAUDEX_CONFIG_DIR", self.config.to_str().unwrap()),
+                ("CODENESS_CONFIG_DIR", self.config.to_str().unwrap()),
                 ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
                 ("USER_TYPE", user_type),
                 (
                     "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
                     managed.to_str().unwrap(),
                 ),
-                ("CLAUDEX_API_KEY", "sk-ant-fake-pty-permissions"),
-                ("CLAUDEX_MODEL", "claude-opus-5"),
-                ("CLAUDEX_API_FORMAT", "anthropic"),
-                ("CLAUDEX_BASE_URL", address),
+                ("CODENESS_API_KEY", "sk-ant-fake-pty-permissions"),
+                ("CODENESS_MODEL", "claude-opus-5"),
+                ("CODENESS_API_FORMAT", "anthropic"),
+                ("CODENESS_BASE_URL", address),
                 ("ANTHROPIC_BASE_URL", address),
                 // Only the loopback model may be reached, even if startup probes a
                 // first-party service before honoring the configured provider.
@@ -106,7 +106,7 @@ impl Fixture {
                 ("ALL_PROXY", "http://127.0.0.1:0"),
                 ("NO_PROXY", "127.0.0.1"),
                 ("DISABLE_TELEMETRY", "1"),
-                ("CLAUDEX_MAX_RETRIES", "0"),
+                ("CODENESS_MAX_RETRIES", "0"),
                 ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
                 ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
                 ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),

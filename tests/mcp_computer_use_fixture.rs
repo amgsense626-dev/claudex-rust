@@ -3,7 +3,7 @@
 //! Round 98 landed `computer_use::setup` (the 24 `mcp__computer-use__*` tool
 //! definitions) and made it reachable, but nothing proved those definitions
 //! reach an MCP **wire** with legacy's bytes. This file drives the real binary
-//! (`claudex --computer-use-mcp`, the entry `src/entrypoints/cli.tsx:86` →
+//! (`codeness --computer-use-mcp`, the entry `src/entrypoints/cli.tsx:86` →
 //! `runComputerUseMcpServer`) over a pipe and byte-compares its `initialize`,
 //! `tools/list` and `tools/call` frames against a capture of the real legacy
 //! server.
@@ -188,17 +188,17 @@ const LEGACY_TOOLS: [(&str, &str); 24] = [
     ),
 ];
 
-/// Drive `claudex --computer-use-mcp` with `lines` on stdin; return the parsed
+/// Drive `codeness --computer-use-mcp` with `lines` on stdin; return the parsed
 /// stdout frames. Stdin is closed after the lines so the server's read loop ends
 /// and the child exits.
 fn drive(lines: &[&str]) -> Vec<Value> {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .arg("--computer-use-mcp")
         // Keep the child away from the developer's real config homes, and clear
         // the two vars the fleet's parent shell exports that distort other
         // suites (the CU path reads neither, but isolation is free).
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("cfg"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("cfg"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("cfg"))
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
         .env_remove("CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP")

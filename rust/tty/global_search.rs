@@ -1307,7 +1307,7 @@ mod tests {
 
     #[test]
     fn workspace_search_finds_literal_case_insensitive_hits() {
-        let dir = std::env::temp_dir().join("claudex-global-search-test");
+        let dir = std::env::temp_dir().join("codeness-global-search-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/a.txt"), "Hello World\nfoo bar\nhello again\n").unwrap();
@@ -1326,7 +1326,7 @@ mod tests {
 
     #[test]
     fn workspace_search_caps_per_file_and_total() {
-        let dir = std::env::temp_dir().join("claudex-global-search-cap-test");
+        let dir = std::env::temp_dir().join("codeness-global-search-cap-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let many: String = (0..(MAX_MATCHES_PER_FILE + 5))
@@ -1341,7 +1341,7 @@ mod tests {
 
     #[test]
     fn workspace_search_blank_query_is_empty() {
-        let dir = std::env::temp_dir().join("claudex-global-search-empty-test");
+        let dir = std::env::temp_dir().join("codeness-global-search-empty-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (hits, truncated) = search_workspace(&dir, "   ");
@@ -1576,7 +1576,7 @@ mod tests {
     /// Hermetic workspace root: a fresh directory under the OS temp dir,
     /// removed and recreated so a rerun never inherits fixtures.
     fn workspace(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("claudex-global-search-{name}"));
+        let dir = std::env::temp_dir().join(format!("codeness-global-search-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

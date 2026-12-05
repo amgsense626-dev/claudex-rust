@@ -1421,6 +1421,18 @@ pub fn parse_max_tokens_context_overflow_error(error: &ApiFailure) -> Option<Con
     if error.status != Some(400) || error.message.is_empty() {
         return None;
     }
+    // The first-party prompt-too-long sentence reports the input and the
+    // window. If the input ALONE is already over the limit, lowering
+    // `max_tokens` cannot recover the request; retrying it only burns the full
+    // retry budget. Let the provider error reach prompt-too-long compaction.
+    if crate::api::is_prompt_too_long_text(&error.message) {
+        let counts = crate::api::parse_prompt_too_long_token_counts(&error.message);
+        if let (Some(actual), Some(limit)) = (counts.actual_tokens, counts.limit_tokens)
+            && actual >= limit
+        {
+            return None;
+        }
+    }
     if !error
         .message
         .contains("input length and `max_tokens` exceed context limit")

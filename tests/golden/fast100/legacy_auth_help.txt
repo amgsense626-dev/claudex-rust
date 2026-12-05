@@ -1,4 +1,4 @@
-Usage: claudex-legacy auth [options] [command]
+Usage: codeness-legacy auth [options] [command]
 
 Manage authentication
 

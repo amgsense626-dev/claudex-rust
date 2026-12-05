@@ -1,9 +1,9 @@
 {
-  "name": "@claudex/cli",
+  "name": "@codeness/cli",
   "version": "0.2.0",
   "legacyVersion": "0.1.0-legacy",
-  "description": "Windows-only Claudex Rust CLI distributed with a Node launcher.",
-  "author": "Claudex contributors",
+  "description": "Windows-only CodeNess Rust CLI distributed with a Node launcher.",
+  "author": "CodeNess contributors",
   "private": false,
   "repository": {
     "type": "git",
@@ -13,8 +13,8 @@
     "url": "https://github.com/amgsense626-dev/claudex-rust/issues"
   },
   "files": [
-    "bin/claudex.cjs",
-    "target/release/claudex.exe",
+    "bin/codeness.cjs",
+    "target/release/codeness.exe",
     "README.md",
     "LICENSE"
   ],
@@ -28,19 +28,19 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build": "cargo build --locked --bin claudex",
-    "build:release": "cargo build --locked --release --bin claudex",
+    "build": "cargo build --locked --bin codeness",
+    "build:release": "cargo build --locked --release --bin codeness",
     "prepack": "node scripts/prepare-package.cjs",
-    "check": "cargo check --locked --bin claudex",
+    "check": "cargo check --locked --bin codeness",
     "test": "cargo test --locked",
     "test:launcher": "node --test tests/package_launcher.test.cjs",
     "test:package": "node scripts/prepare-package.cjs --verify-only",
     "fmt:check": "cargo fmt --check",
-    "dev": "cargo run --bin claudex --",
-    "start": "cargo run --bin claudex --",
-    "version": "cargo run --bin claudex -- --version"
+    "dev": "cargo run --bin codeness --",
+    "start": "cargo run --bin codeness --",
+    "version": "cargo run --bin codeness -- --version"
   },
   "bin": {
-    "claudex": "./bin/claudex.cjs"
+    "codeness": "./bin/codeness.cjs"
   }
 }

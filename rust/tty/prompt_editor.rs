@@ -47,10 +47,10 @@ impl Editor {
             command
                 .args(["/D", "/V:OFF", "/S", "/C"])
                 .raw_arg(format!(
-                    "\"{} \"%CLAUDEX_PROMPT_EDITOR_FILE%\"\"",
+                    "\"{} \"%CODENESS_PROMPT_EDITOR_FILE%\"\"",
                     self.invocation()
                 ))
-                .env("CLAUDEX_PROMPT_EDITOR_FILE", path);
+                .env("CODENESS_PROMPT_EDITOR_FILE", path);
             command
         };
         command
@@ -211,7 +211,7 @@ pub struct EditorResult {
 /// The name is NOT cosmetic. Legacy hands this path to the user's editor
 /// command, so `claude-prompt-<uuid>.md` is what an editor's filetype
 /// detection and syntax highlighting key off; the port's earlier
-/// `claudex prompt-<random>.txt` was observable there. `src/bootstrap/state.ts:1573`
+/// `codeness prompt-<random>.txt` was observable there. `src/bootstrap/state.ts:1573`
 /// also matches the literal `claude-prompt-` substring when deciding whether a
 /// slow operation came from an editor excursion.
 pub fn prompt_temp_path(temp_dir: &Path) -> PathBuf {
@@ -2034,7 +2034,7 @@ mod tests {
         // second row at the chip's remaining width.
         let mut input = crate::tty::MultiLineInput::from_text("see [Image #12] now");
         input.set_columns(11);
-        let layout = input.visual_layout(20); // 20 - 9 = 11
+        let layout = input.visual_layout(21); // 21 - 10 = 11
         let rows: Vec<&str> = layout.rows.iter().map(|row| row.text.as_str()).collect();
         assert_eq!(rows, ["see [Image ", "#12] now"]);
         assert_eq!((layout.caret_row, layout.caret_column), (1, 8));
@@ -2061,7 +2061,7 @@ mod tests {
         // model (2 columns per CJK glyph).
         let mut input = crate::tty::MultiLineInput::from_text("日本語のテキスト");
         input.set_columns(4);
-        let layout = input.visual_layout(13); // 13 - 9 = 4
+        let layout = input.visual_layout(14); // 14 - 10 = 4
         let rows: Vec<&str> = layout.rows.iter().map(|row| row.text.as_str()).collect();
         assert_eq!(rows, ["日本", "語の", "テキ", "スト"]);
         assert_eq!((layout.caret_row, layout.caret_column), (3, 4));

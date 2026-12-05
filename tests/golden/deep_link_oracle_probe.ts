@@ -19,7 +19,7 @@ const parseCases: Array<{ name: string; uri: string }> = [
   { name: 'open-single-colon-no-action', uri: 'claude-cli:' },
   { name: 'open-double-colon', uri: 'claude-cli:claude-cli:open' },
   { name: 'wrong-scheme-http', uri: 'http://open' },
-  { name: 'wrong-scheme-claudex', uri: 'claudex-cli://open' },
+  { name: 'wrong-scheme-codeness', uri: 'codeness-cli://open' },
   { name: 'wrong-scheme-case', uri: 'CLAUDE-CLI://open' },
   { name: 'missing-colon', uri: 'claude-cli' },
   { name: 'empty-uri', uri: '' },

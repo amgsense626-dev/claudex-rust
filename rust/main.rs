@@ -1,5 +1,5 @@
 #[cfg(not(target_os = "windows"))]
-compile_error!("Claudex is Windows-only; macOS/Linux builds are unsupported.");
+compile_error!("CodeNess is Windows-only; macOS/Linux builds are unsupported.");
 
 mod agent_diagnostics;
 mod agent_execution;
@@ -105,6 +105,7 @@ mod image_resizer;
 mod install_github_app;
 mod instruction_context;
 mod json;
+mod legacy_compat;
 mod logging;
 // PARKED (B5, undecided contract), per lane r98-smallmods. The legacy
 // read-through is already live via `config.rs::doge_config`; the unwired half is
@@ -145,7 +146,7 @@ mod plan_file;
 // (`src/services/policyLimits/`) and remote managed settings
 // (`src/services/remoteManagedSettings/`). See the module headers for the
 // exact disclosure of what is ported and what stays caller-side.
-/// The `claudex plugin` verb grammar (help bytes, dispatch, usage errors) —
+/// The `codeness plugin` verb grammar (help bytes, dispatch, usage errors) —
 /// salvaged from dead lane r53-plugin's final artifact and wrapped here as one
 /// module instead of a `#[path]` mount, because that file's own wrapper line
 /// (`mod plugin_verb { ... }`) would otherwise nest it one level deeper than
@@ -284,7 +285,7 @@ mod tool_use_summary;
 mod tools;
 mod trusted_device;
 mod tty;
-// `claudex update` — the real self-update path (`src/cli/update.ts`,
+// `codeness update` — the real self-update path (`src/cli/update.ts`,
 // `src/main.tsx:4368`). Reached from `commands.rs::service_notice`'s `"update"`
 // arm through [`update_command::update_command`].
 mod update_command;
@@ -406,6 +407,7 @@ fn sync_busy_effort(
 }
 
 fn main() {
+    legacy_compat::install();
     // Bun dispatches embedded search tools before application startup; the
     // shell-snapshot find/grep wrappers invoke this binary as bfs/ugrep, so the
     // same names must be answered before clap sees their arguments.
@@ -429,7 +431,7 @@ fn main() {
         // Legacy validation failures print `Error: {text}` and exit 1 at the
         // validation site (`src/main.tsx:1824-1865`); clap parser diagnostics
         // print bare, starting at `error:` (see the clap arm below), while
-        // every other runtime error keeps the CLI's `claudex:` prefix.
+        // every other runtime error keeps the CLI's `codeness:` prefix.
         if let Some(tmux) = error.downcast_ref::<validation::TmuxRefusal>() {
             // `src/main.tsx:1176-1186` writes `chalk.red('Error: …\n')`: the
             // SGR opens before `Error` and closes after the newline. `main`
@@ -450,7 +452,7 @@ fn main() {
             // `main.tsx:1468-1475` writes `Error: Invalid MCP configuration:\n`
             // then one `path: message` line per issue. `McpConfigInvalidError`'s
             // Display already carries that body, so the handler must NOT add the
-            // `claudex:` prefix that the generic arm uses.
+            // `codeness:` prefix that the generic arm uses.
             eprintln!("Error: {invalid}");
         } else if let Some(clap_error) = error.downcast_ref::<clap::Error>() {
             // clap's Display IS the rendered diagnostic (message, usage and
@@ -460,7 +462,7 @@ fn main() {
             // refusal does. One rendering, one line block, and no program
             // prefix: commander's parser refusals start at `error:` itself
             // (`commander/lib/command.js:2095`), so only the runtime arm below
-            // carries `claudex:`. Legacy's rc 1 is kept below rather than
+            // carries `codeness:`. Legacy's rc 1 is kept below rather than
             // clap's default 2.
             eprint!("{clap_error}");
         } else if error.downcast_ref::<HeadlessUnauthenticated>().is_some()
@@ -475,7 +477,7 @@ fn main() {
             // A provider transport failure is rendered through legacy's
             // `formatAPIError` before it reaches stderr; every other run error
             // keeps the anyhow chain as before.
-            eprintln!("claudex: {}", render_run_error(&error));
+            eprintln!("codeness: {}", render_run_error(&error));
         }
         std::process::exit(lifecycle::requested_reason().map_or(1, |reason| reason.exit_code()));
     }
@@ -493,15 +495,15 @@ fn global_config_verbose() -> bool {
     let Ok(paths) = config::SettingsPaths::resolve() else {
         return false;
     };
-    global_config_verbose_in(&paths.claudex_home)
+    global_config_verbose_in(&paths.codeness_home)
 }
 
 /// [`global_config_verbose`] with the config home supplied, so the read is
 /// testable against a fixture directory instead of the developer's real
-/// `~/.claudex/config.json`.
-fn global_config_verbose_in(claudex_home: &std::path::Path) -> bool {
-    let file = claudex_home.join("config.json");
-    let backup = claudex_home.join("backups");
+/// `~/.codeness/config.json`.
+fn global_config_verbose_in(codeness_home: &std::path::Path) -> bool {
+    let file = codeness_home.join("config.json");
+    let backup = codeness_home.join("backups");
     let global =
         config::load_global_config(&file, &config::default_global_config(), &backup, 0).config;
     global
@@ -695,8 +697,8 @@ impl RunningVersionLock {
     ///   [`native_installer::lock_current_version`] makes before touching the
     ///   lock directory. That is this port's ordinary layout and therefore a
     ///   documented no-op, not a missing step: `cargo run` starts from
-    ///   `target/`, `claudex install` copies to `~/.local/bin/claudex.exe`
-    ///   (`commands.rs:8479-8491`, no versions tree), and `claudex update`
+    ///   `target/`, `codeness install` copies to `~/.local/bin/codeness.exe`
+    ///   (`commands.rs:8479-8491`, no versions tree), and `codeness update`
     ///   replaces the installed image in place (`update_command.rs:34-37`).
     ///   Nothing would ever run from a versions directory here, so inventing
     ///   one would only hand the retention sweep a version this build never
@@ -1015,7 +1017,7 @@ fn resolve_chrome_startup(
     let paths = config::SettingsPaths::resolve_with_settings(options.settings.as_deref())?;
     let global_file = paths.legacy_global_config_file();
     let defaults = config::default_global_config();
-    let backup_dir = paths.claudex_home.join("backups");
+    let backup_dir = paths.codeness_home.join("backups");
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -1039,7 +1041,7 @@ fn resolve_chrome_startup(
     let mut scan = || live_chrome_extension_installed(is_ant);
     let mut save_positive =
         || save_cached_chrome_extension_installed(&global_file, &defaults, &backup_dir, now_ms);
-    let config_home = paths.claudex_home.clone();
+    let config_home = paths.codeness_home.clone();
     let mut setup = || {
         let exec_path = std::env::current_exe().map_err(|error| error.to_string())?;
         Ok(chrome::setup_claude_in_chrome_live(
@@ -1108,7 +1110,7 @@ struct ChromeStartup {
 
 /// Legacy's fatal explicit-setup error (`main.tsx:1565`), carried as its own
 /// type so `main` prints the legacy line `Error: Failed to run with Claude in
-/// Chrome.` instead of the generic `claudex:` prefix.
+/// Chrome.` instead of the generic `codeness:` prefix.
 #[derive(Debug)]
 struct ChromeSetupFailure;
 
@@ -1655,7 +1657,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         direct_connect::ConnectArgvRewrite::Headless(rewritten) => argv = rewritten,
         direct_connect::ConnectArgvRewrite::Interactive { url } => {
             eprintln!(
-                "claudex: direct-connect interactive mode is not migrated; rerun with -p or use `claudex open {url} -p <PROMPT>`"
+                "codeness: direct-connect interactive mode is not migrated; rerun with -p or use `codeness open {url} -p <PROMPT>`"
             );
             std::process::exit(1);
         }
@@ -1759,11 +1761,11 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                 std::process::exit(1);
             }
             McpLegacyRefusal::ParentHelpStdout => {
-                print!("{}", mcp::mcp_parent_help("claudex"));
+                print!("{}", mcp::mcp_parent_help("codeness"));
                 return Ok(());
             }
             McpLegacyRefusal::ParentHelpStderr => {
-                eprint!("{}", mcp::mcp_parent_help("claudex"));
+                eprint!("{}", mcp::mcp_parent_help("codeness"));
                 std::process::exit(1);
             }
         }
@@ -1799,7 +1801,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     validation::validate(&options)?;
     // `--advisor <model>` (`src/main.tsx:2119-2144`): legacy validates and
     // records the session's advisor after model resolution, before any turn
-    // runs. The gate (`CLAUDEX_ADVISOR_ALLOWED`, the `tengu_sage_compass`
+    // runs. The gate (`CODENESS_ADVISOR_ALLOWED`, the `tengu_sage_compass`
     // stand-in), both legacy refusals and the `advisorModel` write live in
     // `commands::apply_advisor_flag`; legacy writes its message bare to
     // stderr and exits 1, so print it the same way (do not prefix it).
@@ -1813,7 +1815,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     }
     // `--print` with neither stdin nor a prompt argument (`src/cli/print.ts:779-785`).
     // This must run BEFORE `Settings::load`: the credential gate loads settings and
-    // would otherwise print `set CLAUDEX_API_KEY, …` for a run that never had input
+    // would otherwise print `set CODENESS_API_KEY, …` for a run that never had input
     // to send, so the user is told to fix the wrong thing. Legacy refuses at its own
     // print gate and never reaches authorization.
     //
@@ -1874,7 +1876,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // commander's `preAction` hook (src/main.tsx:913 → :922). Commander 13 walks
     // those hooks over `_getCommandAndAncestors()` for EVERY action, subcommands
     // included (node_modules/commander/lib/command.js:1481-1491, invoked at
-    // :1584) — so this is the one env stage that also covers `claudex mcp …`,
+    // :1584) — so this is the one env stage that also covers `codeness mcp …`,
     // `compact`, `provider` and `--migrate-session`, and it must sit here, before
     // the subcommand dispatch below, not in the session-start path.
     //
@@ -1883,7 +1885,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     //   is gated on that selection, so `--setting-sources ''` (isolation mode) is
     //   not clobbered by the user's own file (legacy gh#217, managedEnv.ts:141-146).
     // * BEFORE any provider resolution, because a `settings.env` that sets
-    //   `ANTHROPIC_BASE_URL`/`CLAUDEX_MODEL` is inert if applied after the read
+    //   `ANTHROPIC_BASE_URL`/`CODENESS_MODEL` is inert if applied after the read
     //   (`Settings::load` below; `commands::provider_command_with_options` for the
     //   subcommand path).
     //
@@ -1897,7 +1899,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // `apply_full_settings_env_for_implicit_trust` (headless) and
     // `post_dialog_env_should_apply` (interactive).
     apply_safe_settings_env(&options);
-    // UI locale: `--locale` > `CLAUDEX_LANG`/`CLAUDEX_LOCALE` > persisted
+    // UI locale: `--locale` > `CODENESS_LANG`/`CODENESS_LOCALE` > persisted
     // `uiLanguage` > system locale > English. Install one process-wide manager
     // before subcommand dispatch and TUI startup so human-facing reports can
     // consult it. Structured output (JSON/stream-json) never reads translations.
@@ -1914,7 +1916,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // `src/commands/provider/provider.ts:128`). It must never fire from
     // startup or from SettingsResolver; only an explicit flag reaches it.
     // `--from <dir>` names an explicit legacy source and is the only way the
-    // import may run into a pinned (isolated) CLAUDEX_CONFIG_DIR home.
+    // import may run into a pinned (isolated) CODENESS_CONFIG_DIR home.
     if options.import_legacy_providers {
         let from = options.import_legacy_from.clone();
         let yes = options.import_legacy_yes;
@@ -2006,9 +2008,9 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // markers that activation just wrote, and before any autoupdate could
     // orphan the version this session is using.
     if !options.bare {
-        let sweep_root = std::env::var_os("CLAUDEX_CONFIG_DIR")
+        let sweep_root = std::env::var_os("CODENESS_CONFIG_DIR")
             .map(std::path::PathBuf::from)
-            .or_else(|| crate::config::home_dir().map(|path| path.join(".claudex")));
+            .or_else(|| crate::config::home_dir().map(|path| path.join(".codeness")));
         if let Some(root) = sweep_root {
             // Deliberately detached and never joined. Measured 2026-10-10
             // (`.tmp-vim-probe/sweep-exit-probe.ts`, resolution in
@@ -2280,7 +2282,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         // notification queue yet, so stderr carries it — visible, not a
         // second stdout protocol surface. DIVERGENCE recorded in
         // docs/rust-rewrite/COMPATIBILITY.md's wake.
-        eprintln!("claudex: {notification}");
+        eprintln!("codeness: {notification}");
     }
     // Claude in Chrome, legacy's startup hook (`main.tsx:1531-1583`). It runs
     // after permission-mode resolution and before the trust dialog, the same
@@ -2318,7 +2320,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         //
         // WHAT THIS STILL CANNOT DO: the provider client was built from
         // `Settings::load` above and is never rebuilt, so a project file that
-        // changes `ANTHROPIC_BASE_URL`/`CLAUDEX_MODEL` is only visible to
+        // changes `ANTHROPIC_BASE_URL`/`CODENESS_MODEL` is only visible to
         // hooks, tools and subagents from here on, not to the first request.
         if post_dialog_env_should_apply(&trust) {
             apply_full_settings_env(&options);
@@ -2451,7 +2453,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                 &serde_json::json!({"agents":value}),
                 agents::AgentSource::Flag,
             )?),
-            _ => eprintln!("claudex: ignored invalid --agents JSON object"),
+            _ => eprintln!("codeness: ignored invalid --agents JSON object"),
         }
     }
     let active_agents = agents::active_agents(&roster);
@@ -2489,7 +2491,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             Ok(model) => settings.model = model,
             Err(error) if interactive_flow => {
                 eprintln!(
-                    "claudex: no model configured for this provider; set one with /model or /provider. ({error})"
+                    "codeness: no model configured for this provider; set one with /model or /provider. ({error})"
                 );
             }
             Err(error) => return Err(error),
@@ -2505,15 +2507,16 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // window from the catalogue when they are built, so a gateway model that
     // published 1M would otherwise spend the whole session believing it has
     // 200k. Cheap: one cached file, or one 2-second `/models` probe on a custom
-    // endpoint only.
-    client.warm_deployment_limits(&client.model());
+    // endpoint only. A first launch with no credential must not spend that
+    // window probing an endpoint it cannot authenticate to.
+    warm_startup_deployment_limits(&client);
     // Refresh PERSISTS `oauth.json`, so it targets the writable home, not the
     // `--settings` document root (`settings.config_dir`). See
     // `config::Settings::state_dir`.
     let credential_refresher = api::oauth_refresher_for(settings.state_dir());
     client.enable_oauth_refresh_with(credential_refresher.clone());
     if interactive_flow && session_state.locator.is_some() {
-        let db_path = sandbox_paths.claudex_home.join("command_history.db");
+        let db_path = sandbox_paths.codeness_home.join("command_history.db");
         registry.command_history = command_history::CommandHistory::open(db_path)
             .ok()
             .map(Arc::new);
@@ -2523,7 +2526,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // stack frame so normal return and every subsequent error remove the file;
     // best-effort registration failure must not abort a headless invocation.
     let _concurrent_session = if options.no_session_persistence {
-        config::claudex_home().and_then(|home| {
+        config::codeness_home().and_then(|home| {
             ConcurrentSessionRegistration::register(&home, &api::process_session_id())
         })
     } else {
@@ -2618,7 +2621,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // per-process temp directory. A `plansDirectory` setting is honored through
     // `plans::plans_directory` — including legacy's "must stay in the project"
     // traversal guard — instead of being silently ignored.
-    // Plan files are durable state under the claudex home, never beside a
+    // Plan files are durable state under the codeness home, never beside a
     // `--settings` document. The `plansDirectory` setting can still relocate
     // them, but the default root must not follow the document.
     let plans_directory = plans::plans_directory(
@@ -2697,7 +2700,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         .as_ref()
         .map(|session| session.id.clone())
     {
-        // File-history snapshots are durable state under the claudex home; a
+        // File-history snapshots are durable state under the codeness home; a
         // `--settings` document root must not host `file-history/`.
         install_file_history(
             &mut registry,
@@ -2895,7 +2898,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                     .local
                     .shutdown_lsp_pool(tools::lsp_tool::DEFAULT_SHUTDOWN_DEADLINE)
                 {
-                    eprintln!("claudex: LSP server shutdown failed: {error:#}");
+                    eprintln!("codeness: LSP server shutdown failed: {error:#}");
                 }
                 let cleanup = registry.close_mcp();
                 return Err(match cleanup {
@@ -2930,6 +2933,10 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         )?;
         models.apply_agent_model(&mut client, model)?;
     }
+    // Agent/tier reconciliation above can replace the startup model after the
+    // earlier warm call. Re-read the FINAL model's deployment facts before the
+    // prompt, context panel, footer, and compact threshold are built.
+    warm_startup_deployment_limits(&client);
     if model_was_missing {
         models.configure_fallback(&options, &mut client)?;
     }
@@ -3099,7 +3106,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         {
             let file = paths.legacy_global_config_file();
             let defaults = config::default_global_config();
-            let backup_dir = paths.claudex_home.join("backups");
+            let backup_dir = paths.codeness_home.join("backups");
             let bare = options.bare;
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3469,7 +3476,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                             mcp::record_project_mcp_choice(&cwd, &choice)?;
                         }
                         Err(error) => {
-                            eprintln!("claudex: MCP server approval skipped: {error}");
+                            eprintln!("codeness: MCP server approval skipped: {error}");
                         }
                     }
                 }
@@ -3484,7 +3491,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                             mcp::record_project_mcp_choice(&cwd, &answer)?;
                         }
                         Err(error) => {
-                            eprintln!("claudex: MCP server approval skipped: {error}");
+                            eprintln!("codeness: MCP server approval skipped: {error}");
                         }
                     }
                 }
@@ -3647,9 +3654,11 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                 hooks::HookBaseInput::current(session_id),
             )
         });
-        mark_explicit_provider_onboarding_complete(&client.settings_snapshot());
         let mut display_routes = tui_profile_routes(&sandbox_merged);
         let initial_client = tui_client_identity(&client, &options, &display_routes, &registry);
+        mark_onboarding_complete_if_configured(credential_marks_onboarding(
+            initial_client.credential,
+        ));
         let registry_controls_for_tui = registry.live_controls.clone();
         let interactive = tty::run_with_plugins_and_models(
             |request| match request {
@@ -3921,6 +3930,11 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         });
                     }
                     let notice = models.apply(&mut options, &mut client, selection)?;
+                    // A live model swap must refresh the deployment facts the
+                    // footer, `/context`, and auto-compact read. Startup warms
+                    // only the initially selected model; without this a switch
+                    // to an opaque 1M gateway model keeps the 200k fallback.
+                    client.warm_deployment_limits(&client.model());
                     if let Some(session) = session_state.session.as_ref() {
                         client.set_session_id(session.id.clone());
                     }
@@ -4167,7 +4181,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     .and_then(|outcome| match outcome {
         HookOutcome::Block { reason } => bail!("stop hook blocked: {reason}"),
         HookOutcome::Diagnostic { message } => {
-            eprintln!("claudex: stop hook: {message}");
+            eprintln!("codeness: stop hook: {message}");
             Ok(())
         }
         HookOutcome::Allow | HookOutcome::Modified { .. } => Ok(()),
@@ -4187,7 +4201,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     .and_then(|outcome| match outcome {
         HookOutcome::Block { reason } => bail!("session end hook blocked: {reason}"),
         HookOutcome::Diagnostic { message } => {
-            eprintln!("claudex: session end hook: {message}");
+            eprintln!("codeness: session end hook: {message}");
             Ok(())
         }
         HookOutcome::Allow | HookOutcome::Modified { .. } => Ok(()),
@@ -4206,7 +4220,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         // out of `run()` as an error, which is why tightening the budget here was
         // the same change as breaking `migration_wave2`'s lifecycle test — the
         // legacy behavior is what makes a real cap affordable.
-        eprintln!("claudex: {note}");
+        eprintln!("codeness: {note}");
     }
     // Legacy's cleanup registry registers `shutdownLspServerManager`
     // (`src/entrypoints/init.ts:189`): every running language server is stopped
@@ -4217,7 +4231,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         .local
         .shutdown_lsp_pool(tools::lsp_tool::DEFAULT_SHUTDOWN_DEADLINE)
     {
-        eprintln!("claudex: LSP server shutdown failed: {error:#}");
+        eprintln!("codeness: LSP server shutdown failed: {error:#}");
     }
     let cleanup = registry.close_mcp();
     match (outcome, stop_hook, cleanup) {
@@ -4607,7 +4621,7 @@ fn maybe_run_auto_dream(registry: &mut ToolRegistry, client: &ApiClient, state: 
     // inputs, so the block is skipped outright rather than guessing;
     // legacy has no sessionless print mode to be compared against. This is
     // also what keeps scripted test runs from ever touching a real
-    // `~/.claudex` consolidation lock.
+    // `~/.codeness` consolidation lock.
     let Some(session) = state.session.as_ref() else {
         return;
     };
@@ -4694,7 +4708,7 @@ fn maybe_run_auto_dream(registry: &mut ToolRegistry, client: &ApiClient, state: 
         Some(&executor),
     );
     if let auto_dream::DreamOutcome::FailedRolledBack { .. } = &outcome {
-        eprintln!("claudex: [autoDream] fork failed; lock rolled back");
+        eprintln!("codeness: [autoDream] fork failed; lock rolled back");
     }
 }
 
@@ -4707,8 +4721,8 @@ fn maybe_run_auto_dream(registry: &mut ToolRegistry, client: &ApiClient, state: 
 /// `EXTRACT_MEMORIES` is a bundle flag that measures FALSE in this restore
 /// (`.tmp-vim-probe/feature-all-gates.json`), so the shipped default is closed
 /// exactly as legacy's is. [`extract_memories::feature_enabled`] also honours
-/// the explicit `CLAUDEX_EXTRACT_MEMORIES` opt-in, the same device
-/// `CLAUDEX_TEAM_MEMORY_DIR` uses for `TEAMMEM`; unset, this function returns
+/// the explicit `CODENESS_EXTRACT_MEMORIES` opt-in, the same device
+/// `CODENESS_TEAM_MEMORY_DIR` uses for `TEAMMEM`; unset, this function returns
 /// after one env read.
 ///
 /// The extractor runs synchronously here, like `maybe_run_auto_dream`: the fork
@@ -4785,7 +4799,7 @@ fn maybe_run_extract_memories(registry: &mut ToolRegistry, client: &ApiClient) {
                 // No `appendSystemMessage` sink exists in this CLI; the paths
                 // are recorded on stderr rather than fabricated into a UI row.
                 eprintln!(
-                    "claudex: [extractMemories] saved {} memories (team: {team_count})",
+                    "codeness: [extractMemories] saved {} memories (team: {team_count})",
                     memory_paths.len()
                 );
             }
@@ -4799,7 +4813,7 @@ fn maybe_run_extract_memories(registry: &mut ToolRegistry, client: &ApiClient) {
         .extract_memories
         .drain_pending_extraction(extract_memories::DEFAULT_DRAIN_TIMEOUT_MS);
     if drained == extract_memories::DrainOutcome::TimedOut {
-        eprintln!("claudex: [extractMemories] drain timed out");
+        eprintln!("codeness: [extractMemories] drain timed out");
     }
 }
 
@@ -5382,7 +5396,7 @@ fn enter_plan_for_action(registry: &mut ToolRegistry, permissions: &mut Permissi
 /// process session — so the report must take `state.session`, never
 /// `latest_for_cwd`: after `/resume <older>` the store's newest record belongs
 /// to a different conversation, and before any record exists (persistence
-/// disabled) there is no session row to print. The `claudex status` subcommand
+/// disabled) there is no session row to print. The `codeness status` subcommand
 /// keeps its cwd lookup through [`commands::status_text`]; this seam is only
 /// for a process that has a live session to describe.
 fn status_report(state: &SessionState) -> Result<String> {
@@ -5470,7 +5484,7 @@ fn refresh_after_plugin_reload(
         queue,
         models,
     ) {
-        eprintln!("claudex: subagent tool host refresh after plugin reload failed: {error:#}");
+        eprintln!("codeness: subagent tool host refresh after plugin reload failed: {error:#}");
     }
     true
 }
@@ -5560,7 +5574,7 @@ fn write_synthetic_assistant(session_id: &str, text: &str) -> Result<()> {
 
 /// Marker error for a headless command whose legacy answer is the
 /// unauthenticated skill refusal: the frames are already on stdout, so `main`
-/// must exit 1 without the generic `claudex:` stderr line.
+/// must exit 1 without the generic `codeness:` stderr line.
 #[derive(Debug)]
 struct HeadlessUnauthenticated;
 
@@ -5716,9 +5730,9 @@ fn turn_credentials_present(options: &Options, client: &ApiClient) -> bool {
     // Only a SELECTED PROVIDER PROFILE is a custom endpoint in legacy's sense.
     // `settings.provider` also becomes `Some` for an explicit `--provider`
     // family on the default first-party endpoint, where a generic
-    // `CLAUDEX_API_KEY` is not a legacy credential. More importantly,
+    // `CODENESS_API_KEY` is not a legacy credential. More importantly,
     // `settings.api_key` is merely "something resolved a key": it includes the
-    // Rust-only `CLAUDEX_API_KEY`/`ANTHROPIC_API_KEY` names that the TUI audit
+    // Rust-only `CODENESS_API_KEY`/`ANTHROPIC_API_KEY` names that the TUI audit
     // proved legacy refuses. Let `auth::turn_has_credential` decide provenance,
     // and pass only the selected-profile fact as its custom-endpoint escape.
     let custom_provider = config::Settings::provider_catalog(options)
@@ -5837,10 +5851,42 @@ fn resolved_key_is_present(api_key: &str) -> bool {
     !api_key.trim().is_empty()
 }
 
-/// An explicitly supplied provider plus a resolved key is already configured;
-/// the TUI must not trap that session in the first-run provider wizard.
-fn mark_explicit_provider_onboarding_complete(settings: &config::Settings) {
-    if !resolved_key_is_present(&settings.api_key) {
+/// Does the live client carry anything legacy counts as authentication?
+///
+/// Bedrock and Vertex use a request signer instead of an API key, so checking
+/// `settings.api_key` alone would report those configured sessions as empty
+/// and let the first-run wizard reappear on every launch.
+fn session_has_credential(client: &ApiClient) -> bool {
+    resolved_key_is_present(&client.api_key()) || client.request_signer().is_some()
+}
+
+/// Optional startup metadata discovery. It may perform one bounded `/models`
+/// request against a self-hosted endpoint, so it must not run for a session
+/// that has no credential to send: a fresh launch has nothing to learn from a
+/// 401 and should paint the editor immediately. A request signer (Bedrock or
+/// Vertex) is deliberately excluded too: those endpoints do not publish an
+/// OpenAI-style `/models` listing, so probing one only burns its timeout.
+fn warm_startup_deployment_limits(client: &ApiClient) {
+    if startup_probe_allowed(client) {
+        client.warm_deployment_limits(&client.model());
+    }
+}
+
+fn startup_probe_allowed(client: &ApiClient) -> bool {
+    resolved_key_is_present(&client.api_key())
+}
+
+fn credential_marks_onboarding(status: tty::CredentialStatus) -> bool {
+    !matches!(
+        status,
+        tty::CredentialStatus::NotChecked | tty::CredentialStatus::NotConfigured
+    )
+}
+
+/// A session that already carries a usable credential must not be trapped in
+/// the first-run provider wizard on its next launch.
+fn mark_onboarding_complete_if_configured(configured: bool) {
+    if !configured {
         return;
     }
     let Ok(paths) = config::SettingsPaths::resolve() else {
@@ -5851,7 +5897,7 @@ fn mark_explicit_provider_onboarding_complete(settings: &config::Settings) {
     let file = paths.native_config_file();
     let defaults = config::default_global_config();
     let mut loaded =
-        config::load_global_config(&file, &defaults, &paths.claudex_home.join("backups"), 0);
+        config::load_global_config(&file, &defaults, &paths.codeness_home.join("backups"), 0);
     if loaded
         .config
         .get("hasCompletedOnboarding")
@@ -5864,6 +5910,45 @@ fn mark_explicit_provider_onboarding_complete(settings: &config::Settings) {
     // The existing provider configuration is already usable. Failure to record
     // this convenience marker must not abort a session before its first paint.
     let _ = config::save_global_config(&file, &loaded.config, &defaults);
+}
+
+/// Rebuild the live main client from the configuration `/login` just wrote.
+///
+/// The login dialog persists `oauth.json`, a Console API key, or a compatible
+/// provider row; the running [`ApiClient`] captured its credential, endpoint
+/// and model at construction and cannot see any of those writes. Rebuilding
+/// here is what makes the first prompt after a successful `/login` work
+/// without restarting the process. The split from the caller keeps a reload
+/// failure recoverable: the previous client is only replaced after the new
+/// settings, credential and model reconcile successfully.
+fn reload_session_after_login(
+    options: &Options,
+) -> Result<(ApiClient, model_runtime::ModelRuntime)> {
+    // Use the same tolerant session load the interactive startup uses: a
+    // stale provider row must not make a successful login un-adoptable in this
+    // process (the next launch would repair it, but the current editor should
+    // not have to wait for a restart).
+    let (settings, catalog) = Settings::load_for_session(options, true)?;
+    let mut candidate = match settings.provider {
+        Some(kind) => ApiClient::new_for_provider(settings.clone(), kind)?,
+        None => ApiClient::new(settings.clone())?,
+    }
+    .with_fast_mode(Some(persisted_fast_mode_intent()));
+    candidate.enable_oauth_refresh();
+    if !session_has_credential(&candidate) {
+        bail!(
+            "the completed login did not persist a usable credential; run /login again or restart codeness"
+        );
+    }
+    let paths = config::SettingsPaths::resolve_with_settings(options.settings.as_deref())?;
+    let mut models = model_runtime::ModelRuntime::with_catalog(
+        options,
+        &candidate.settings_snapshot(),
+        paths,
+        catalog,
+    )?;
+    models.reconcile_client(options, &mut candidate)?;
+    Ok((candidate, models))
 }
 
 fn complete_onboarding(config: &mut serde_json::Value) {
@@ -5885,9 +5970,9 @@ mod turn_credential_tests {
             let names = [
                 "HOME",
                 "USERPROFILE",
-                "CLAUDEX_CONFIG_DIR",
+                "CODENESS_CONFIG_DIR",
                 "CLAUDE_CONFIG_DIR",
-                "CLAUDEX_API_KEY",
+                "CODENESS_API_KEY",
                 "ANTHROPIC_API_KEY",
                 "OPENAI_API_KEY",
                 "DOGE_API_KEY",
@@ -5895,6 +5980,11 @@ mod turn_credential_tests {
                 "CLAUDE_CODE_OAUTH_TOKEN",
                 "GEMINI_API_KEY",
                 "GOOGLE_API_KEY",
+                "ANTHROPIC_MODEL",
+                "CODENESS_MODEL",
+                "ANTHROPIC_BASE_URL",
+                "CODENESS_BASE_URL",
+                "OPENAI_BASE_URL",
                 "CI",
                 "NODE_ENV",
                 "USER_TYPE",
@@ -5921,6 +6011,17 @@ mod turn_credential_tests {
         }
     }
 
+    fn scratch(tag: &str) -> tempfile::TempDir {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("text-scratch");
+        std::fs::create_dir_all(&base).expect("scratch base");
+        tempfile::Builder::new()
+            .prefix(&format!("{tag}-"))
+            .tempdir_in(base)
+            .expect("scratch tempdir")
+    }
+
     #[test]
     fn resolved_provider_key_is_not_rejected_by_legacy_provenance() {
         assert!(super::resolved_key_is_present(" fixture-key "));
@@ -5928,19 +6029,119 @@ mod turn_credential_tests {
     }
 
     #[test]
+    fn configured_credentials_skip_repeated_onboarding() {
+        use super::tty::CredentialStatus;
+
+        assert!(super::credential_marks_onboarding(CredentialStatus::ApiKey));
+        assert!(super::credential_marks_onboarding(CredentialStatus::Bearer));
+        assert!(super::credential_marks_onboarding(CredentialStatus::Signer));
+        assert!(super::credential_marks_onboarding(
+            CredentialStatus::Available
+        ));
+        assert!(!super::credential_marks_onboarding(
+            CredentialStatus::NotChecked
+        ));
+        assert!(!super::credential_marks_onboarding(
+            CredentialStatus::NotConfigured
+        ));
+    }
+
+    #[test]
+    fn successful_login_adopts_the_persisted_oauth_credential() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = EnvRestore::new();
+        let dir = scratch("login-adopt");
+        let home = dir.path().join("home");
+        let codeness = dir.path().join("codeness");
+        let legacy = dir.path().join("legacy");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&codeness).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
+            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
+            for name in [
+                "CODENESS_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+                "DOGE_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_MODEL",
+                "CODENESS_MODEL",
+            ] {
+                std::env::remove_var(name);
+            }
+        }
+        let options = super::Options::try_parse_from(["codeness", "--settings", "{}"]).unwrap();
+        let before = super::Settings::load_for_interactive(&options).unwrap();
+        assert_eq!(before.api_key, "");
+
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        std::fs::write(
+            codeness.join("oauth.json"),
+            serde_json::json!({
+                "access_token": "login-adopted-token",
+                "expires_at": expires_at,
+                "scopes": ["user:inference"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (client, _models) = super::reload_session_after_login(&options)
+            .expect("a persisted login must be adoptable without a restart");
+        assert_eq!(client.api_key(), "login-adopted-token");
+        assert!(client.settings_snapshot().bearer_auth);
+    }
+
+    #[test]
+    fn keyless_clients_are_detected_before_metadata_probes() {
+        let dir = scratch("keyless-probe");
+        let settings = super::config::Settings {
+            api_format: super::ApiFormat::Openai,
+            provider: None,
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            model: "fixture".to_owned(),
+            max_tokens: None,
+            api_key: String::new(),
+            bearer_auth: false,
+            headers: Default::default(),
+            config_dir: dir.path().join("config"),
+            state_dir: dir.path().join("state"),
+            data_dir: dir.path().join("data"),
+        };
+        let client = super::ApiClient::new(settings).unwrap();
+        assert!(!super::session_has_credential(&client));
+        assert!(!super::startup_probe_allowed(&client));
+
+        let mut keyed = client.settings_snapshot();
+        keyed.api_key = "fixture-key".to_owned();
+        let keyed = super::ApiClient::new(keyed).unwrap();
+        assert!(super::session_has_credential(&keyed));
+        assert!(super::startup_probe_allowed(&keyed));
+    }
+
+    #[test]
     fn empty_interactive_credential_does_not_authorize_a_turn() {
         let _serial = crate::test_support::process_env_guard();
         let _restore = EnvRestore::new();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch("empty-interactive-credential");
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CLAUDEX_CONFIG_DIR", home.join(".claudex"));
+            std::env::set_var("CODENESS_CONFIG_DIR", home.join(".codeness"));
             std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
             for name in [
-                "CLAUDEX_API_KEY",
+                "CODENESS_API_KEY",
                 "ANTHROPIC_API_KEY",
                 "OPENAI_API_KEY",
                 "DOGE_API_KEY",
@@ -5955,13 +6156,13 @@ mod turn_credential_tests {
                 std::env::remove_var(name);
             }
         }
-        let options = super::Options::try_parse_from(["claudex"]).unwrap();
+        let options = super::Options::try_parse_from(["codeness"]).unwrap();
         let settings = super::Settings::load_for_interactive(&options).unwrap();
         assert_eq!(settings.api_key, "");
         let client = super::ApiClient::new(settings).unwrap();
         assert!(!super::turn_credentials_present(&options, &client));
         unsafe {
-            std::env::remove_var("CLAUDEX_CONFIG_DIR");
+            std::env::remove_var("CODENESS_CONFIG_DIR");
             std::env::remove_var("CLAUDE_CONFIG_DIR");
         }
         assert!(!super::turn_credentials_present(&options, &client));
@@ -5971,26 +6172,26 @@ mod turn_credential_tests {
     fn rust_only_generic_key_does_not_authorize_a_turn() {
         let _serial = crate::test_support::process_env_guard();
         let _restore = EnvRestore::new();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch("rust-only-generic-key");
         let home = dir.path().join("home");
-        let claudex = dir.path().join("claudex");
+        let codeness = dir.path().join("codeness");
         let legacy = dir.path().join("legacy");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&claudex).unwrap();
+        std::fs::create_dir_all(&codeness).unwrap();
         std::fs::create_dir_all(&legacy).unwrap();
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
             std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
             std::env::remove_var("DOGE_API_KEY");
             std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
             std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
             std::env::remove_var("CI");
             std::env::remove_var("NODE_ENV");
-            std::env::set_var("CLAUDEX_API_KEY", "dummy-generic-key");
+            std::env::set_var("CODENESS_API_KEY", "dummy-generic-key");
         }
-        let options = super::Options::try_parse_from(["claudex", "--settings", "{}"]).unwrap();
+        let options = super::Options::try_parse_from(["codeness", "--settings", "{}"]).unwrap();
         let settings = super::Settings::load_for_interactive(&options).unwrap();
         assert_eq!(settings.api_key, "dummy-generic-key");
         let client = super::ApiClient::new(settings).unwrap();
@@ -6004,25 +6205,25 @@ mod turn_credential_tests {
     fn selected_provider_profile_authorizes_a_turn() {
         let _serial = crate::test_support::process_env_guard();
         let _restore = EnvRestore::new();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch("selected-provider-profile");
         let home = dir.path().join("home");
-        let claudex = dir.path().join("claudex");
+        let codeness = dir.path().join("codeness");
         let legacy = dir.path().join("legacy");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&claudex).unwrap();
+        std::fs::create_dir_all(&codeness).unwrap();
         std::fs::create_dir_all(&legacy).unwrap();
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
             std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
-            std::env::remove_var("CLAUDEX_API_KEY");
+            std::env::remove_var("CODENESS_API_KEY");
             std::env::remove_var("DOGE_API_KEY");
             std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
             std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
             std::env::remove_var("CI");
             std::env::remove_var("NODE_ENV");
-            std::env::set_var("CLAUDEX_TEST_PROFILE_KEY", "profile-key");
+            std::env::set_var("CODENESS_TEST_PROFILE_KEY", "profile-key");
         }
         let settings_json = r#"{
             "current_provider_id":"local",
@@ -6031,11 +6232,11 @@ mod turn_credential_tests {
                 "api_format":"anthropic",
                 "base_url":"http://127.0.0.1:9",
                 "model":"fixture-model",
-                "api_key_env":"CLAUDEX_TEST_PROFILE_KEY"
+                "api_key_env":"CODENESS_TEST_PROFILE_KEY"
             }]
         }"#;
         let options =
-            super::Options::try_parse_from(["claudex", "--settings", settings_json]).unwrap();
+            super::Options::try_parse_from(["codeness", "--settings", settings_json]).unwrap();
         let settings = super::Settings::load_for_interactive(&options).unwrap();
         assert_eq!(settings.api_key, "profile-key");
         let client = super::ApiClient::new(settings).unwrap();
@@ -6046,27 +6247,27 @@ mod turn_credential_tests {
     fn explicit_provider_route_authorizes_a_generic_endpoint_key() {
         let _serial = crate::test_support::process_env_guard();
         let _restore = EnvRestore::new();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch("explicit-provider-route");
         let home = dir.path().join("home");
-        let claudex = dir.path().join("claudex");
+        let codeness = dir.path().join("codeness");
         let legacy = dir.path().join("legacy");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&claudex).unwrap();
+        std::fs::create_dir_all(&codeness).unwrap();
         std::fs::create_dir_all(&legacy).unwrap();
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
             std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
             std::env::remove_var("DOGE_API_KEY");
             std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
             std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
             std::env::remove_var("CI");
             std::env::remove_var("NODE_ENV");
-            std::env::set_var("CLAUDEX_API_KEY", "endpoint-key");
+            std::env::set_var("CODENESS_API_KEY", "endpoint-key");
         }
         let options = super::Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--settings",
             "{}",
             "--base-url",
@@ -6083,7 +6284,7 @@ mod turn_credential_tests {
 
     #[test]
     fn configured_provider_records_completed_onboarding() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch("configured-provider-onboarding");
         let file = dir.path().join("config.json");
         let defaults = serde_json::json!({"theme": "dark"});
         let mut config =
@@ -6094,6 +6295,28 @@ mod turn_credential_tests {
             serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         assert_eq!(saved["hasCompletedOnboarding"], true);
         assert_eq!(saved["projects"]["fixture"]["hasTrustDialogAccepted"], true);
+    }
+
+    #[test]
+    fn configured_session_writes_the_onboarding_marker() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = EnvRestore::new();
+        let dir = scratch("configured-session-onboarding");
+        let home = dir.path().join("home");
+        let codeness = dir.path().join("codeness");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&codeness).unwrap();
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
+        }
+        super::mark_onboarding_complete_if_configured(true);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(codeness.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["hasCompletedOnboarding"], true);
+        assert_eq!(saved["lastOnboardingVersion"], env!("CARGO_PKG_VERSION"));
     }
 }
 
@@ -6295,6 +6518,7 @@ fn apply_provider_manager_action(
     let mut next_models =
         model_runtime::ModelRuntime::new(options, &candidate.settings_snapshot())?;
     next_models.reconcile_client(options, &mut candidate)?;
+    candidate.warm_deployment_limits(&candidate.model());
     registry.fallback_policy = next_models.fallback_policy(options);
     *client = candidate;
     *models = next_models;
@@ -6363,6 +6587,9 @@ fn handle_action(
             if let Some(notice) = models.apply_model_name(options, client, &model)? {
                 println!("{notice}");
             }
+            // `/model` rebuilds the client, so re-run the same bounded
+            // deployment discovery startup performs for the newly selected id.
+            client.warm_deployment_limits(&client.model());
             if let Some(session) = state.session.as_ref() {
                 client.set_session_id(session.id.clone());
             }
@@ -6644,12 +6871,13 @@ fn handle_action(
                     // the resume; the rest of the session still loads. Report
                     // it so the divergence is visible rather than silent.
                     eprintln!(
-                        "claudex: resumed session requested model {model}, which could not be applied: {error}"
+                        "codeness: resumed session requested model {model}, which could not be applied: {error}"
                     );
                 } else {
                     options.model = Some(model.to_owned());
                     registry.effort = models.request_effort();
                     client.clear_effort_rejections();
+                    client.warm_deployment_limits(&client.model());
                 }
             }
             if let Some(resumed) = state.session.as_ref() {
@@ -6865,6 +7093,7 @@ fn handle_action(
                 let mut next_models =
                     model_runtime::ModelRuntime::new(options, &candidate.settings_snapshot())?;
                 next_models.reconcile_client(options, &mut candidate)?;
+                candidate.warm_deployment_limits(&candidate.model());
                 registry.fallback_policy = next_models.fallback_policy(options);
                 *client = candidate;
                 *models = next_models;
@@ -7199,7 +7428,7 @@ fn handle_action(
             )? {
                 HookOutcome::Block { reason } => bail!("pre-compact hook blocked: {reason}"),
                 HookOutcome::Diagnostic { message } => {
-                    eprintln!("claudex: pre-compact hook: {message}");
+                    eprintln!("codeness: pre-compact hook: {message}");
                 }
                 HookOutcome::Allow | HookOutcome::Modified { .. } => {}
             }
@@ -7250,7 +7479,7 @@ fn handle_action(
             )? {
                 HookOutcome::Block { reason } => bail!("post-compact hook blocked: {reason}"),
                 HookOutcome::Diagnostic { message } => {
-                    eprintln!("claudex: post-compact hook: {message}");
+                    eprintln!("codeness: post-compact hook: {message}");
                 }
                 HookOutcome::Allow | HookOutcome::Modified { .. } => {}
             }
@@ -7328,7 +7557,7 @@ fn handle_action(
             Ok(())
         }
         slash::Action::Permissions => {
-            // One resolver, one report shape. `claudex permissions`
+            // One resolver, one report shape. `codeness permissions`
             // (`commands::permissions_command`) prints the shape AND the per-tool
             // outcome, because `summary()` alone cannot express a name-scoped rule:
             // `{"permissions":{"deny":["Read"]}}` leaves `read: allow` in the shape
@@ -7570,7 +7799,7 @@ fn handle_action(
                         registry.plugin_hook_base.extend(&skill_hooks);
                     }
                     Err(error) => {
-                        eprintln!("claudex: invalid hooks in skill {}: {error}", skill.name)
+                        eprintln!("codeness: invalid hooks in skill {}: {error}", skill.name)
                     }
                 }
             }
@@ -7810,7 +8039,7 @@ fn handle_action(
             Ok(())
         }
         slash::Action::Login => {
-            let mut state = commands::SlashState::resolve(
+            let mut slash_state = commands::SlashState::resolve(
                 &std::env::current_dir()?,
                 state.session.as_ref().map(|s| s.id.clone()).as_deref(),
                 options.model.clone().as_deref(),
@@ -7819,12 +8048,48 @@ fn handle_action(
             // interactive loop installs it for the whole session. Honour
             // both: `non_interactive` comes from `slash_non_interactive()`
             // on this path, and the dialog itself refuses a pipe.
-            state.non_interactive = commands::slash_non_interactive();
+            slash_state.non_interactive = commands::slash_non_interactive();
             if let Some(home) = commands::slash_config_home() {
-                state = state.with_config_home(&home);
+                slash_state = slash_state.with_config_home(&home);
             }
-            let outcome = commands::run_console_login(&state)?;
+            let outcome = commands::run_console_login(&slash_state)?;
             println!("{outcome}");
+            // The dialog writes the credential to disk; the live client still
+            // holds the empty credential it was built with. Adopt the new
+            // session now, or the very next prompt in this editor fails even
+            // though `/login` just succeeded.
+            if outcome == tty::console_oauth_flow::LOGIN_FINISHED_MSG {
+                match reload_session_after_login(options) {
+                    Ok((candidate, next_models)) => {
+                        *client = candidate;
+                        *models = next_models;
+                        registry.fallback_policy = models.fallback_policy(options);
+                        registry.effort = models.request_effort();
+                        if let Some(session) = state.session.as_ref() {
+                            client.set_session_id(session.id.clone());
+                        }
+                        mark_onboarding_complete_if_configured(session_has_credential(client));
+                        if let Err(error) = install_child_runner(
+                            registry,
+                            client,
+                            permissions,
+                            state,
+                            shutdown,
+                            queue,
+                            models,
+                        ) {
+                            println!(
+                                "codeness: login succeeded, but child agents were not reconfigured: {error:#}"
+                            );
+                        }
+                    }
+                    // The login itself is persisted, so restarting recovers.
+                    // Do not return an error here: the TUI must keep the editor.
+                    Err(error) => println!(
+                        "codeness: logged in, but this session could not adopt the new configuration: {error:#}. Restart codeness to use it."
+                    ),
+                }
+            }
             Ok(())
         }
         slash::Action::Quit | slash::Action::NotSlash => Ok(()),
@@ -7943,7 +8208,7 @@ fn queue_audit_sink_for(state: &SessionState) -> Option<Arc<dyn QueueAuditSink>>
         Ok(sink) => Some(Arc::new(sink)),
         Err(error) => {
             eprintln!(
-                "claudex: could not start the queue audit writer for {}: {error:#}",
+                "codeness: could not start the queue audit writer for {}: {error:#}",
                 session.id
             );
             None
@@ -8252,7 +8517,7 @@ fn apply_rewind_request(
     )? {
         HookOutcome::Block { reason } => bail!("pre-compact hook blocked: {reason}"),
         HookOutcome::Diagnostic { message } => {
-            eprintln!("claudex: pre-compact hook: {message}");
+            eprintln!("codeness: pre-compact hook: {message}");
         }
         HookOutcome::Allow | HookOutcome::Modified { .. } => {}
     }
@@ -8301,7 +8566,7 @@ fn apply_rewind_request(
     )? {
         HookOutcome::Block { reason } => bail!("post-compact hook blocked: {reason}"),
         HookOutcome::Diagnostic { message } => {
-            eprintln!("claudex: post-compact hook: {message}");
+            eprintln!("codeness: post-compact hook: {message}");
         }
         HookOutcome::Allow | HookOutcome::Modified { .. } => {}
     }
@@ -8429,7 +8694,7 @@ fn dump_system_prompt(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `claudex daemon [start|status|stop]`.
+/// `codeness daemon [start|status|stop]`.
 ///
 /// `status`/`stop` are real lease operations. `start` runs the foreground
 /// supervisor over the registered probe worker
@@ -8443,7 +8708,7 @@ fn dispatch_daemon(argv: &[String], shutdown: &lifecycle::ShutdownController) ->
         let workers = lifecycle::registered_daemon_workers();
         match lifecycle::run_daemon(
             &paths.daemon_lease,
-            "claudex",
+            "codeness",
             &workers,
             shutdown,
             Duration::from_millis(100),
@@ -8471,7 +8736,7 @@ fn dispatch_daemon(argv: &[String], shutdown: &lifecycle::ShutdownController) ->
     std::process::exit(outcome.exit_code.code());
 }
 
-/// `claudex remote-control [options]` — the bridge host entry point.
+/// `codeness remote-control [options]` — the bridge host entry point.
 ///
 /// This round wires the first production slice: argument parsing (help and
 /// parse errors, both testable without a server), host configuration, and
@@ -8518,7 +8783,7 @@ fn dispatch_remote_control(argv: &[String]) -> Result<()> {
     // stored OAuth token. No token means not logged in — fail loudly.
     let config_dir = auth::config_dir()?;
     let Some(token) = auth::stored_access_token(&config_dir) else {
-        bail!("Not logged in. Run `claudex auth login` first.");
+        bail!("Not logged in. Run `codeness auth login` first.");
     };
     // `getBridgeBaseUrl` (`bridgeConfig.ts:46-48`): ant override, then the
     // OAuth config's production base URL.
@@ -8724,7 +8989,7 @@ fn dispatch_fast_path(target: DispatchTarget, argv: &[String]) -> Result<()> {
                 Some("ps" | "logs" | "attach" | "kill")
             )
         {
-            bail!("usage: claudex ps | logs <id> [--follow] | attach <id> | kill <id>");
+            bail!("usage: codeness ps | logs <id> [--follow] | attach <id> | kill <id>");
         }
         let paths = bootstrap::LifecyclePaths::resolve()?;
         if target == DispatchTarget::Background {
@@ -8807,7 +9072,7 @@ fn dispatch_fast_path(target: DispatchTarget, argv: &[String]) -> Result<()> {
                 );
                 return Ok(());
             }
-            _ => bail!("usage: claudex ps | logs <id> [--follow] | attach <id> | kill <id>"),
+            _ => bail!("usage: codeness ps | logs <id> [--follow] | attach <id> | kill <id>"),
         }
     }
     // `--tmux` (`src/main.tsx:1173-1186`). Legacy's entrypoint takes the
@@ -8817,7 +9082,7 @@ fn dispatch_fast_path(target: DispatchTarget, argv: &[String]) -> Result<()> {
     // A bare `--tmux` never enters it and stays on commander's action, which
     // refuses the pair first (`src/main.tsx:1176-1178`). Both are `Error: …`
     // on stderr plus rc 1, so they are `ValidationError`s: `bail!` here would
-    // take the run-error arm and prepend `claudex:`, which neither site prints.
+    // take the run-error arm and prepend `codeness:`, which neither site prints.
     if target == DispatchTarget::Worktree {
         let message = if has_worktree_flag(argv) {
             "--tmux is not supported on Windows"
@@ -8844,7 +9109,7 @@ fn dispatch_fast_path(target: DispatchTarget, argv: &[String]) -> Result<()> {
         DispatchTarget::DumpSystemPrompt => "system prompt dump",
         DispatchTarget::Version | DispatchTarget::Main => unreachable!(),
     };
-    bail!("Claudex {service} is unavailable in this build")
+    bail!("CodeNess {service} is unavailable in this build")
 }
 
 fn parse_session_utility_args(args: &[String], command: &str) -> Result<(String, bool)> {
@@ -8858,13 +9123,13 @@ fn parse_session_utility_args(args: &[String], command: &str) -> Result<(String,
             }
             value if id.is_none() => id = Some(value.to_owned()),
             _ => bail!(
-                "usage: claudex {command} <id>{}",
+                "usage: codeness {command} <id>{}",
                 if command == "logs" { " [--follow]" } else { "" }
             ),
         }
     }
     id.context(format!(
-        "usage: claudex {command} <id>{}",
+        "usage: codeness {command} <id>{}",
         if command == "logs" { " [--follow]" } else { "" }
     ))
     .map(|id| (id, follow))
@@ -8874,6 +9139,18 @@ fn parse_session_utility_args(args: &[String], command: &str) -> Result<(String,
 mod fast_path_tests {
     use super::*;
     use std::{fs, sync::atomic::AtomicBool};
+
+    fn fixture_dir(prefix: &str) -> std::path::PathBuf {
+        static ROOT: std::sync::LazyLock<tempfile::TempDir> =
+            std::sync::LazyLock::new(|| tempfile::tempdir().expect("fixture temp root"));
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = ROOT
+            .path()
+            .join(format!("{prefix}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).expect("fixture temp directory");
+        path
+    }
 
     /// `/context` renders legacy's panel from the module's own math: a fixed
     /// 500-token system prompt in a 100k window, no other data.
@@ -9372,7 +9649,7 @@ mod fast_path_tests {
         )
         .unwrap();
         let registry = seeded_context_registry(dir.path());
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
         let state = SessionState {
             locator: None,
             session: None,
@@ -9528,7 +9805,7 @@ mod fast_path_tests {
         )
         .unwrap();
         let registry = seeded_context_registry(dir.path());
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
         let state = SessionState {
             locator: None,
             session: None,
@@ -9600,7 +9877,7 @@ mod fast_path_tests {
         // counter, and with neither the total must fall back to the category
         // sum. Skills are estimated locally, so that sum is not zero.
         registry.last_usage = None;
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
         let state = SessionState {
             locator: None,
             session: None,
@@ -9691,7 +9968,7 @@ mod fast_path_tests {
             Message::user("latest"),
             Message::assistant("latest answer".into()),
         ];
-        // The session owns the rule; `/compact` and `claudex compact` call it.
+        // The session owns the rule; `/compact` and `codeness compact` call it.
         let session = Session {
             messages,
             ..Session::new(None)
@@ -9718,9 +9995,9 @@ mod fast_path_tests {
             api_key: "fixture".into(),
             bearer_auth: false,
             headers: Default::default(),
-            config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-            state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-            data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            config_dir: fixture_dir("config"),
+            state_dir: fixture_dir("state"),
+            data_dir: fixture_dir("data"),
         };
         let client = ApiClient::new(settings).unwrap();
         let error = request_compact_summary(
@@ -9760,7 +10037,7 @@ mod fast_path_tests {
             // (`src/main.tsx:1173-1186`); `tmux_refusals_match_the_two_legacy_sites`
             // pins them below.
         ] {
-            let error = dispatch_fast_path(target, &["claudex".into()])
+            let error = dispatch_fast_path(target, &["codeness".into()])
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("unavailable"), "{target:?}: {error}");
@@ -9782,21 +10059,21 @@ mod fast_path_tests {
         };
 
         assert_eq!(
-            refusal(&["claudex", "--tmux"]),
+            refusal(&["codeness", "--tmux"]),
             "--tmux requires --worktree"
         );
         for argv in [
-            &["claudex", "--tmux", "--worktree"][..],
-            &["claudex", "--worktree=topic", "--tmux"][..],
-            &["claudex", "--tmux", "-w"][..],
-            &["claudex", "--tmux", "-wtopic"][..],
+            &["codeness", "--tmux", "--worktree"][..],
+            &["codeness", "--worktree=topic", "--tmux"][..],
+            &["codeness", "--tmux", "-w"][..],
+            &["codeness", "--tmux", "-wtopic"][..],
         ] {
             assert_eq!(refusal(argv), "--tmux is not supported on Windows");
         }
         // Everything after `--` is positional, not an option; legacy's
         // entrypoint scan stops there, so this stays the missing-worktree arm.
         assert_eq!(
-            refusal(&["claudex", "--tmux", "--", "-wfoo"]),
+            refusal(&["codeness", "--tmux", "--", "-wfoo"]),
             "--tmux requires --worktree"
         );
     }
@@ -9938,14 +10215,14 @@ mod fast_path_tests {
     #[test]
     fn remote_endpoint_inspection_is_available_without_starting_transport() {
         let args = vec![
-            "claudex".into(),
+            "codeness".into(),
             "remote".into(),
             "endpoint".into(),
             "https://example.test/bridge".into(),
         ];
         assert!(dispatch_fast_path(DispatchTarget::RemoteControl, &args).is_ok());
         let invalid = vec![
-            "claudex".into(),
+            "codeness".into(),
             "remote".into(),
             "endpoint".into(),
             "ftp://example.test".into(),
@@ -9976,7 +10253,7 @@ mod fast_path_tests {
         )
         .unwrap();
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--plugin-dir",
             root.path().to_str().unwrap(),
             "--tools",
@@ -10021,7 +10298,7 @@ mod fast_path_tests {
         })
         .to_string();
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--strict-mcp-config",
             "--mcp-config",
             config.as_str(),
@@ -10144,7 +10421,7 @@ mod fast_path_tests {
         )
         .unwrap();
         let options =
-            Options::try_parse_from(["claudex", "--plugin-dir", root.path().to_str().unwrap()])
+            Options::try_parse_from(["codeness", "--plugin-dir", root.path().to_str().unwrap()])
                 .unwrap();
         let registry = ToolRegistry::discover(
             &options,
@@ -10223,7 +10500,10 @@ mod fast_path_tests {
             fs::write(fixture.path().join("settings.json"), doc).unwrap();
         }
         let _lock = FastModeEnvOverride::set(&[
-            ("CLAUDEX_CONFIG_DIR", Some(fixture.path().to_str().unwrap())),
+            (
+                "CODENESS_CONFIG_DIR",
+                Some(fixture.path().to_str().unwrap()),
+            ),
             (
                 "CLAUDE_CONFIG_DIR",
                 Some(fixture.path().join("legacy").to_str().unwrap()),
@@ -10592,6 +10872,11 @@ fn capture_default_prompt(
     is_worktree: bool,
 ) -> Result<DefaultPrompt> {
     let cwd = std::env::current_dir()?;
+    let deferred_tools = tools
+        .iter()
+        .filter(|name| crate::tools::is_deferred_tool_name(name))
+        .cloned()
+        .collect();
     let mut input = system_prompt::PromptInput {
         bare: options.bare || config::env_truthy("CLAUDE_CODE_SIMPLE"),
         compatible_provider: !provider.is_anthropic_messages(),
@@ -10609,6 +10894,7 @@ fn capture_default_prompt(
         // `splitSysPromptPrefix` can never produce the `scope:'global'` block.
         global_cache: prompt_uses_global_cache(provider),
         tools,
+        deferred_tools,
         has_skills,
         ..system_prompt::PromptInput::default()
     };
@@ -10683,7 +10969,7 @@ fn capture_default_prompt(
         .as_ref()
         .and_then(|memory| memory.migration_warning.as_ref())
     {
-        eprintln!("claudex: {warning}");
+        eprintln!("codeness: {warning}");
     }
     let index = memory.as_ref().and_then(|memory| memory.index.clone());
     input.memory = memory.map(|memory| memory.prompt);
@@ -10992,11 +11278,11 @@ fn emit_loaded_instructions(
         // load, inject text, or change a successfully loaded instruction file.
         match run_lifecycle_hook(registry, HookEvent::InstructionsLoaded, fields, cancel) {
             Ok(HookOutcome::Diagnostic { message }) => {
-                eprintln!("claudex: InstructionsLoaded hook: {message}");
+                eprintln!("codeness: InstructionsLoaded hook: {message}");
             }
             Err(error) => {
                 cancel.check()?;
-                eprintln!("claudex: InstructionsLoaded hook: {error:#}");
+                eprintln!("codeness: InstructionsLoaded hook: {error:#}");
             }
             _ => {}
         }
@@ -12967,7 +13253,7 @@ fn ask_with_cancel_and_sdk_permission(
                     registry.last_usage.clone(),
                     registry.prompt_usage,
                 ) {
-                    eprintln!("claudex: could not record the interrupted turn: {error}");
+                    eprintln!("codeness: could not record the interrupted turn: {error}");
                 }
             }
             if let Some(owner) = api_error_owner
@@ -13061,11 +13347,11 @@ fn ask_with_cancel_and_sdk_permission(
             if let Err(error) = post_turn_cost_dialog(
                 &mut cost_gate,
                 api::ProviderAccounting::total_cost_usd(),
-                &paths.claudex_home,
+                &paths.codeness_home,
                 cost_dialog_host,
                 tty::request_cost_threshold_ack,
             ) {
-                eprintln!("claudex: could not show the $5 spend dialog: {error}");
+                eprintln!("codeness: could not show the $5 spend dialog: {error}");
             }
         }
         // Turn end. Legacy's print loop drains the whole queue here
@@ -13669,11 +13955,11 @@ fn file_history_enabled(
 }
 
 /// [`file_history_enabled`] evaluated against this process's env and persisted
-/// global config. The `(claudex_home, non_interactive)` form is the testable
+/// global config. The `(codeness_home, non_interactive)` form is the testable
 /// seam; the zero-arg form resolves the home like [`global_config_verbose`] does.
-fn file_history_enabled_for_home(claudex_home: &std::path::Path, non_interactive: bool) -> bool {
-    let file = claudex_home.join("config.json");
-    let backup = claudex_home.join("backups");
+fn file_history_enabled_for_home(codeness_home: &std::path::Path, non_interactive: bool) -> bool {
+    let file = codeness_home.join("config.json");
+    let backup = codeness_home.join("backups");
     let global =
         config::load_global_config(&file, &config::default_global_config(), &backup, 0).config;
     let file_checkpointing_enabled = global
@@ -13709,7 +13995,7 @@ fn file_history_enabled_now(non_interactive: bool) -> bool {
             config::env_truthy("CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING"),
         );
     };
-    file_history_enabled_for_home(&paths.claudex_home, non_interactive)
+    file_history_enabled_for_home(&paths.codeness_home, non_interactive)
 }
 
 fn install_file_history(
@@ -13774,11 +14060,11 @@ fn restore_legacy_file_history(history: &mut file_history::FileHistory, session:
         Err(_) => file_history::LegacyFileHistoryLog::default(),
     };
     // Legacy backups live under `getClaudeConfigHomeDir()` (CLAUDE_CONFIG_DIR,
-    // then ~/.doge), which is not this history's Rust/Claudex config dir.
+    // then ~/.doge), which is not this history's Rust/CodeNess config dir.
     let legacy_config =
         crate::session::legacy_config_home().unwrap_or_else(|_| history.config_dir().to_path_buf());
     if let Err(error) = history.resume_legacy_log_from(&legacy_config, &log) {
-        eprintln!("claudex: could not restore file history from {source}: {error}");
+        eprintln!("codeness: could not restore file history from {source}: {error}");
     }
 }
 
@@ -14080,10 +14366,10 @@ impl ToolRegistry {
         paths: &config::SettingsPaths,
         bare: bool,
     ) -> Result<()> {
-        let plugins_dir = paths.claudex_home.join("plugins");
+        let plugins_dir = paths.codeness_home.join("plugins");
         let configs = plugins::lsp_server_configs_for_advertising(
             plugin_dirs,
-            &paths.claudex_home,
+            &paths.codeness_home,
             &plugins_dir,
         );
         // The sink and the pool are one pair: servers write into the registry
@@ -14109,7 +14395,7 @@ impl ToolRegistry {
             .local
             .shutdown_lsp_pool(tools::lsp_tool::DEFAULT_SHUTDOWN_DEADLINE)
         {
-            eprintln!("claudex: LSP server shutdown during plugin reload failed: {error:#}");
+            eprintln!("codeness: LSP server shutdown during plugin reload failed: {error:#}");
         }
         self.local.set_lsp_pool(pool);
         self.definitions
@@ -14205,12 +14491,12 @@ impl ToolRegistry {
         let paths = match config::SettingsPaths::resolve_with_settings(settings_path) {
             Ok(paths) => paths,
             Err(error) => {
-                eprintln!("claudex: LSP pool reload skipped: {error:#}");
+                eprintln!("codeness: LSP pool reload skipped: {error:#}");
                 return false;
             }
         };
         if let Err(error) = self.reload_plugin_lsp(plugin_dirs, &paths, bare) {
-            eprintln!("claudex: LSP pool reload failed: {error:#}");
+            eprintln!("codeness: LSP pool reload failed: {error:#}");
         }
         true
     }
@@ -14664,10 +14950,10 @@ impl ToolRegistry {
             if let Ok(paths) =
                 config::SettingsPaths::resolve_with_settings(options.settings.as_deref())
             {
-                let plugins_dir = paths.claudex_home.join("plugins");
+                let plugins_dir = paths.codeness_home.join("plugins");
                 let lsp_configs = plugins::lsp_server_configs_for_advertising(
                     plugin_dirs,
-                    &paths.claudex_home,
+                    &paths.codeness_home,
                     &plugins_dir,
                 );
                 if !lsp_configs.is_empty() {
@@ -14716,7 +15002,7 @@ impl ToolRegistry {
         // `LSP` push directly above uses.
         //
         // `cron::cron_enabled()` folds all three arms: the build flag
-        // (`CLAUDEX_CRON_ENABLED`, standing in for `feature()`, which has no
+        // (`CODENESS_CRON_ENABLED`, standing in for `feature()`, which has no
         // `process.env` path in legacy — measured: `BUN_FEATURE_FLAG_*` does
         // nothing), `tengu_kairos_cron`'s documented default, and
         // `CLAUDE_CODE_DISABLE_CRON` as the live kill switch.
@@ -14754,7 +15040,7 @@ impl ToolRegistry {
         // does the same. The filters below only ever narrow that set, so an
         // invocation with no tool-related flags still gets every built-in tool.
         // (An earlier revision cleared the table here, which left a plain
-        // `claudex -p "..."` with zero tools -- nothing like legacy.)
+        // `codeness -p "..."` with zero tools -- nothing like legacy.)
         let mut base_tools_denied: HashSet<String> = HashSet::new();
         if !options.tools.is_empty() {
             // Legacy does not allow-list with `--tools`; it DENIES the preset
@@ -14919,7 +15205,7 @@ impl ToolRegistry {
             mcp_entries,
             // The rich loop is what actually offers `definitions` to the model,
             // so it must run whenever tools are available -- otherwise a plain
-            // `claudex -p "..."` would advertise no tools. Note `rich` and
+            // `codeness -p "..."` would advertise no tools. Note `rich` and
             // `stream` are independent: with `stream == false` the rich loop
             // uses the non-streaming `send_rich`, so enabling this does not
             // force SSE on providers that answer with a single JSON body.
@@ -15484,7 +15770,7 @@ fn key_fingerprint(key: &str) -> String {
 /// Run the explicit `--import-legacy-providers` flag (BLOCKERS B5 Option B).
 ///
 /// `--from <dir>` names an explicit legacy source (the only path allowed when
-/// `CLAUDEX_CONFIG_DIR` is pinned); without it, the source is
+/// `CODENESS_CONFIG_DIR` is pinned); without it, the source is
 /// `CLAUDE_CONFIG_DIR` else `~/.doge` and the isolated-home guard applies.
 /// `--yes` skips the interactive confirmation for scripts.
 ///
@@ -16315,8 +16601,8 @@ fn post_dialog_env_should_apply(trusted: &config::TrustOutcome) -> bool {
 fn resolve_workspace_trust_at_startup() -> Result<config::TrustOutcome> {
     let paths = config::SettingsPaths::resolve()?;
     let defaults = config::default_global_config();
-    let file = paths.claudex_home.join("config.json");
-    let backup = paths.claudex_home.join("backups");
+    let file = paths.codeness_home.join("config.json");
+    let backup = paths.codeness_home.join("backups");
     let global = config::load_global_config(&file, &defaults, &backup, 0).config;
 
     // The key trust is persisted under is the GIT-ROOT form, not the raw cwd —
@@ -16436,7 +16722,7 @@ mod i18n_startup_wiring_tests {
 
     #[test]
     fn hidden_locale_flag_parses_without_changing_help_bytes() {
-        let options = Options::try_parse_from(["claudex", "--locale", "ja", "-p", "hi"])
+        let options = Options::try_parse_from(["codeness", "--locale", "ja", "-p", "hi"])
             .expect("--locale must parse");
         assert_eq!(options.locale.as_deref(), Some("ja"));
 
@@ -16462,7 +16748,7 @@ mod settings_env_wiring_tests {
     /// predicates do not read and hide a clap-level change.
     fn options(argv: &[&str]) -> Options {
         let mut argv = argv.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        argv.insert(0, "claudex".to_string());
+        argv.insert(0, "codeness".to_string());
         Options::try_parse_from(argv).expect("argv must parse")
     }
 
@@ -16477,7 +16763,7 @@ mod settings_env_wiring_tests {
     #[test]
     fn print_mode_help_needs_the_bare_p_help_adjacency() {
         let argv = |args: &[&str]| {
-            std::iter::once("claudex")
+            std::iter::once("codeness")
                 .chain(args.iter().copied())
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
@@ -16495,7 +16781,7 @@ mod settings_env_wiring_tests {
     #[test]
     fn valued_help_routing_matches_the_bare_legacy_argv_matrix() {
         let argv = |args: &[&str]| {
-            std::iter::once("claudex")
+            std::iter::once("codeness")
                 .chain(args.iter().copied())
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
@@ -16539,14 +16825,14 @@ mod settings_env_wiring_tests {
 
     #[test]
     fn setting_sources_validation_precedes_the_version_fast_path() {
-        let argv = ["claudex", "--setting-sources", "badvalue", "--version"].map(str::to_owned);
+        let argv = ["codeness", "--setting-sources", "badvalue", "--version"].map(str::to_owned);
         assert_eq!(
             validation::eager_setting_sources_error(&argv).as_deref(),
             Some(
                 "Error processing --setting-sources: Invalid setting source: badvalue. Valid options are: user, project, local"
             )
         );
-        let valid = ["claudex", "--setting-sources", "user", "--version"].map(str::to_owned);
+        let valid = ["codeness", "--setting-sources", "user", "--version"].map(str::to_owned);
         assert_eq!(validation::eager_setting_sources_error(&valid), None);
     }
 
@@ -16928,7 +17214,7 @@ fn tool_result_budget_dir() -> Option<std::path::PathBuf> {
 ///      `CLAUDE_CODE_REMOTE` ignore at `:748-759`, the arm that stops
 ///      `bypassPermissions` from settings silently granting full access remotely.
 ///      It is still NOT wired here because two surfaces in files this increment
-///      does not own state the gap as fact — the `claudex permissions` help text
+///      does not own state the gap as fact — the `codeness permissions` help text
 ///      (`commands.rs`, "is not applied by the resolver at all") and
 ///      `tests/permissions_report_fixture.rs::settings_default_mode_is_not_reported_because_the_resolver_does_not_apply_it`
 ///      — so landing it needs those two edits in the same commit, not after it.
@@ -17055,7 +17341,7 @@ mod permission_mode_resolution_tests {
     use super::*;
 
     fn opts(argv: &[&str]) -> Options {
-        let mut full = vec!["claudex"];
+        let mut full = vec!["codeness"];
         full.extend_from_slice(argv);
         Options::try_parse_from(full).expect("argv must parse")
     }
@@ -17400,7 +17686,7 @@ fn tool_permissions(
     // (`definitions_for_tools()` -- the flat 28, never the session-gated set).
     // `--allowed-tools`/`--disallowed-tools` name a tool that EXISTS, whereas
     // `--tools` narrows which ones are ACTIVE; conflating them makes a
-    // legitimate `claudex -p --allowed-tools TaskCreate` abort, because the
+    // legitimate `codeness -p --allowed-tools TaskCreate` abort, because the
     // session gate removes the Task quartet from the advertised pool
     // (`src/utils/tasks.ts:133-139` via `src/tools.ts:218-220`) while legacy
     // never consults a registry for these rules at all
@@ -17517,7 +17803,7 @@ fn tool_permissions(
     // so it uses one root -- cwd, which is what legacy returns for
     // cliArg/command/session/projectSettings/localSettings. Known divergence: a
     // leading-`/` rule written in USER settings resolves against cwd rather than
-    // `~/.claudex` as legacy's `userSettings` branch would. Per-source roots need
+    // `~/.codeness` as legacy's `userSettings` branch would. Per-source roots need
     // the source carried through `with_settings_sources`, a larger change.
     //
     // The cwd here must be the SAME spelling the file tools and the attachment
@@ -18147,7 +18433,7 @@ fn run_session_start_hook(
         cancel,
     )? {
         HookOutcome::Block { reason } => bail!("session start hook blocked: {reason}"),
-        HookOutcome::Diagnostic { message } => eprintln!("claudex: session start hook: {message}"),
+        HookOutcome::Diagnostic { message } => eprintln!("codeness: session start hook: {message}"),
         HookOutcome::Allow | HookOutcome::Modified { .. } => {}
     }
     Ok(())
@@ -18356,7 +18642,7 @@ mod print_envelope_tests {
             (None, serde_json::Value::Null),
         ] {
             let options =
-                Options::try_parse_from(["claudex", "-p", "start", "--output-format", "json"])
+                Options::try_parse_from(["codeness", "-p", "start", "--output-format", "json"])
                     .expect("argv must parse");
             let writer = OutputWriter::new(&options);
             let mut stdout: Vec<u8> = Vec::new();
@@ -18400,7 +18686,7 @@ mod print_envelope_tests {
 
         // Text mode: the api error text, and never the execution-error line.
         let text_options =
-            Options::try_parse_from(["claudex", "-p", "start"]).expect("argv must parse");
+            Options::try_parse_from(["codeness", "-p", "start"]).expect("argv must parse");
         let text_writer = OutputWriter::new(&text_options);
         let mut bytes: Vec<u8> = Vec::new();
         let mut tx = OutputTransaction::with_stats(&text_writer, &mut bytes, RunStats::default());
@@ -18410,7 +18696,7 @@ mod print_envelope_tests {
 
         // json consumers: `result` exists and carries the same text.
         let json_options =
-            Options::try_parse_from(["claudex", "-p", "start", "--output-format", "json"])
+            Options::try_parse_from(["codeness", "-p", "start", "--output-format", "json"])
                 .expect("argv must parse");
         let json_writer = OutputWriter::new(&json_options);
         let mut stdout: Vec<u8> = Vec::new();
@@ -18474,7 +18760,7 @@ mod print_envelope_tests {
     #[test]
     fn invalid_plain_answers_end_in_a_single_execution_error_not_tool_retry_exhaustion() {
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "-p",
             "--output-format",
             "json",
@@ -20178,7 +20464,7 @@ fn try_auto_compact_in_turn(
             )? {
                 HookOutcome::Block { .. } => return Ok(false),
                 HookOutcome::Diagnostic { message } => {
-                    eprintln!("claudex: pre-compact hook: {message}");
+                    eprintln!("codeness: pre-compact hook: {message}");
                 }
                 HookOutcome::Allow | HookOutcome::Modified { .. } => {}
             }
@@ -20453,11 +20739,10 @@ fn get_local_iso_date() -> String {
 /// Every input is legacy's, not a guess:
 ///
 ///   * `has_todo_write` / `has_task_update` — `toolUseContext.options.tools.some(
-///     t => toolMatchesName(t, …))`, the tools THIS REQUEST advertises. Read off
-///     `definitions`, which the turn loop has already filtered through the
-///     deferred-tool and `--tools` passes by the time it builds the request — the
-///     same source and the same reasoning `attachment_turn_state` uses for the
-///     Bash gate.
+///     t => toolMatchesName(t, …))`, the tools THIS REQUEST advertises. The
+///     caller assembles the list through `tool_discovery::request_tools`, so
+///     deferred tools hidden behind `ToolSearch` and `--tools` removals are
+///     already reflected.
 ///   * `has_brief_tool` — `BRIEF_TOOL_NAME && tools.some(...)`. `SendUserMessage`
 ///     does not exist in this build at all (`tools/mod.rs` advertises no such
 ///     definition; legacy gates it on `feature('KAIROS') ||
@@ -20676,7 +20961,7 @@ fn apply_worktree_change(state: &mut SessionState, change: tools::WorktreeStateC
         // Legacy's write is synchronous inside the tool; Rust must not fail a
         // turn whose tool already ran, so this reports like
         // `record_content_replacements` does.
-        eprintln!("claudex: could not record worktree state: {error}");
+        eprintln!("codeness: could not record worktree state: {error}");
     }
 }
 
@@ -21627,13 +21912,31 @@ fn ask_rich(
     // on `isTodoV2Enabled()`, so BOTH the env and the list it emits have to be
     // supplied or the label contributes nothing.
     //
-    // The advertised names are what legacy's `options.tools.some(...)` gate reads.
-    // Owned rather than borrowed because `registry` is destructured mutably below.
-    let advertised: Vec<String> = registry
-        .definitions
-        .iter()
-        .map(|definition| definition.name.clone())
-        .collect();
+    // The reminder gate reads the tools THIS REQUEST advertises, not every
+    // definition the registry owns. A task tool hidden behind ToolSearch must
+    // not trigger a reminder that tells the model to call it directly.
+    let carried = state
+        .session
+        .as_ref()
+        .map(tool_discovery::session_discovered)
+        .unwrap_or_default();
+    let prompt_search_enabled = tool_discovery::enabled(
+        client,
+        &registry.definitions,
+        &registry.deferred_tools,
+        permissions,
+    );
+    let advertised: Vec<String> = tool_discovery::request_tools(
+        &registry.definitions,
+        &registry.deferred_tools,
+        &conversation,
+        &carried,
+        prompt_search_enabled,
+        permissions,
+    )
+    .into_iter()
+    .map(|definition| definition.name)
+    .collect();
     let todo_v2_enabled = tools::todo_v2_enabled_for_session(registry.interactive);
     let reminder_env = reminder_env(
         &advertised,
@@ -22350,6 +22653,7 @@ fn ask_rich(
                                 .context("No fallback model is configured for this session")?
                                 .check_switch(client, &switch.fallback_model)?;
                             client.set_model(switch.fallback_model.clone())?;
+                            client.warm_deployment_limits(&client.model());
                             tty::report_turn_event(tty::TurnEvent::ProviderModel(
                                 switch.fallback_model.clone(),
                             ));
@@ -22407,12 +22711,6 @@ fn ask_rich(
             // `Option` keeps legacy's literal `stop_reason: null` for a turn
             // that reported none.
             tx.stats_mut().stop_reason = Some(turn.stop_reason.clone());
-            if final_answer.observe(&turn, &options, continuation.awaiting_fragment())? {
-                registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
-                registry.last_usage = turn.usage.clone();
-                turn_index = turn_index.saturating_sub(1);
-                continue;
-            }
             // Record the provider assistant id for every call before the
             // executor can start them; grouping reads this map at render time.
             for call in &turn.tool_calls {
@@ -22465,6 +22763,17 @@ fn ask_rich(
                     continue;
                 }
                 turn.status = TurnStatus::Completed;
+            }
+            // Output-limit recovery has first claim on the cut turn. Only a
+            // completed turn that still produced no visible answer reaches the
+            // reasoning-only recovery; otherwise a max-token stop would be
+            // converted into a stripped-tool final-answer request and the
+            // partial work would never be continued.
+            if final_answer.observe(&turn, &options, continuation.awaiting_fragment())? {
+                registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
+                registry.last_usage = turn.usage.clone();
+                turn_index = turn_index.saturating_sub(1);
+                continue;
             }
             // Legacy turns a provider failure into an assistant `api_error`
             // message whose content is `${API_ERROR_MESSAGE_PREFIX}:
@@ -23188,7 +23497,7 @@ fn take_pending_resume_prompt() -> Option<String> {
 /// long-dead import on every later resume.
 fn report_migration_warnings(session: &Session) {
     for warning in &session.metadata.migration_warnings {
-        eprintln!("claudex: migration warning: {warning}");
+        eprintln!("codeness: migration warning: {warning}");
     }
 }
 
@@ -23253,11 +23562,11 @@ fn resume_from_legacy(
         .unwrap_or_default();
     if suggestions.is_empty() {
         bail!(
-            "--resume found no matching Rust-native or legacy session: {id}\nRun `claudex session list` to see available sessions."
+            "--resume found no matching Rust-native or legacy session: {id}\nRun `codeness session list` to see available sessions."
         )
     }
     bail!(
-        "--resume found no matching Rust-native or legacy session: {id}\nDid you mean one of these?\n  {}\nRun `claudex session list` to see all sessions.",
+        "--resume found no matching Rust-native or legacy session: {id}\nDid you mean one of these?\n  {}\nRun `codeness session list` to see all sessions.",
         suggestions.join("\n  ")
     )
 }
@@ -23461,7 +23770,7 @@ impl SessionState {
                     &current.id,
                 )
             {
-                eprintln!("claudex: could not rename terminal recording: {error}");
+                eprintln!("codeness: could not rename terminal recording: {error}");
             }
         }
         // `processResumedConversation`'s worktree half (`sessionRestore.ts:332-366`,
@@ -23588,7 +23897,7 @@ impl SessionState {
             return;
         }
         if let Err(error) = self.save() {
-            eprintln!("claudex: could not record tool-result replacement state: {error}");
+            eprintln!("codeness: could not record tool-result replacement state: {error}");
         }
     }
 
@@ -23669,33 +23978,33 @@ mod session_resume_corruption_tests {
         let _env = crate::test_support::EnvGuard::new(&[
             "HOME",
             "USERPROFILE",
-            "CLAUDEX_CONFIG_DIR",
+            "CODENESS_CONFIG_DIR",
             "CLAUDE_CONFIG_DIR",
-            "CLAUDEX_API_KEY",
+            "CODENESS_API_KEY",
             "ANTHROPIC_API_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN",
         ]);
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
-        let claudex = dir.path().join("claudex");
+        let codeness = dir.path().join("codeness");
         let legacy = dir.path().join("legacy");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&claudex).unwrap();
+        std::fs::create_dir_all(&codeness).unwrap();
         std::fs::create_dir_all(&legacy).unwrap();
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
             std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
             for name in [
-                "CLAUDEX_API_KEY",
+                "CODENESS_API_KEY",
                 "ANTHROPIC_API_KEY",
                 "CLAUDE_CODE_OAUTH_TOKEN",
             ] {
                 std::env::remove_var(name);
             }
         }
-        let mut options = Options::try_parse_from(["claudex"]).unwrap();
+        let mut options = Options::try_parse_from(["codeness"]).unwrap();
         // Interactive load tolerates the missing credential; only the session
         // store matters here.
         let settings = Settings::load_for_interactive(&options).unwrap();
@@ -23774,11 +24083,25 @@ mod command_queue_turn_tests {
     }
 
     fn test_options() -> Options {
-        Options::try_parse_from(["claudex", "-p", "start"]).expect("argv must parse")
+        Options::try_parse_from(["codeness", "-p", "start"]).expect("argv must parse")
     }
 
     fn parse_options(argv: &[&str]) -> Options {
         Options::try_parse_from(argv.iter().copied()).expect("argv must parse")
+    }
+
+    /// Keep test scratch in the existing build tree. This sandbox denies
+    /// `%TEMP%` writes, and these turn-loop tests need a directory they can
+    /// create and hand to the file tools.
+    fn fixture(tag: &str) -> tempfile::TempDir {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-scratch");
+        std::fs::create_dir_all(&base).expect("fixture base");
+        tempfile::Builder::new()
+            .prefix(&format!("{tag}-"))
+            .tempdir_in(base)
+            .expect("fixture tempdir")
     }
 
     /// Debug-log routing (legacy `src/utils/debug.ts:222-236`) through the
@@ -23949,7 +24272,7 @@ mod command_queue_turn_tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("fixture dir");
         let options = parse_options(&[
-            "claudex",
+            "codeness",
             "-p",
             "start",
             "--bare",
@@ -24181,13 +24504,13 @@ mod command_queue_turn_tests {
         let _env = crate::test_support::process_env_guard();
         let _restore = crate::test_support::EnvGuard::new(&[
             "CLAUDE_CONFIG_DIR",
-            "CLAUDEX_MIRROR_LEGACY_SESSION",
+            "CODENESS_MIRROR_LEGACY_SESSION",
         ]);
         let dir = tempfile::tempdir().unwrap();
         let legacy_home = dir.path().join("legacy");
         unsafe {
             std::env::set_var("CLAUDE_CONFIG_DIR", &legacy_home);
-            std::env::set_var("CLAUDEX_MIRROR_LEGACY_SESSION", "1");
+            std::env::set_var("CODENESS_MIRROR_LEGACY_SESSION", "1");
         }
 
         let locator = SessionLocator::new(dir.path().join("data")).unwrap();
@@ -24560,15 +24883,15 @@ mod command_queue_turn_tests {
     #[test]
     fn busy_effort_reaches_tool_round_and_followup_and_persists_in_order() {
         let _serial = crate::test_support::process_env_guard();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture("busy-effort-round");
         let home = dir.path().join("config");
         let _restore = crate::test_support::EnvGuard::remove(&[
             "CLAUDE_CODE_EFFORT_LEVEL",
             "CLAUDE_CODE_DISABLE_THINKING",
             "CLAUDE_CODE_EXTRA_BODY",
-            "CLAUDEX_CHAT_EFFORT_MODE",
+            "CODENESS_CHAT_EFFORT_MODE",
             "USER_TYPE",
-            "CLAUDEX_CONFIG_DIR",
+            "CODENESS_CONFIG_DIR",
             "CLAUDE_CONFIG_DIR",
             "CLAUDE_CODE_USE_COWORK_PLUGINS",
             "HOME",
@@ -24577,7 +24900,7 @@ mod command_queue_turn_tests {
         unsafe {
             std::env::set_var("HOME", dir.path());
             std::env::set_var("USERPROFILE", dir.path());
-            std::env::set_var("CLAUDEX_CONFIG_DIR", &home);
+            std::env::set_var("CODENESS_CONFIG_DIR", &home);
             std::env::set_var("CLAUDE_CONFIG_DIR", dir.path().join("legacy"));
         }
         std::fs::write(dir.path().join("note.txt"), "file body").unwrap();
@@ -24606,7 +24929,7 @@ mod command_queue_turn_tests {
         );
         let mut settings = settings(&url, dir.path());
         settings.model = "custom/budget-probe".into();
-        let mut options = parse_options(&["claudex", "--bare", "--effort", "medium"]);
+        let mut options = parse_options(&["codeness", "--bare", "--effort", "medium"]);
         let mut models = model_runtime::ModelRuntime::new(&options, &settings).unwrap();
         let client = ApiClient::new(settings).unwrap();
         let writer = OutputWriter::new(&options);
@@ -24651,6 +24974,107 @@ mod command_queue_turn_tests {
         let stored: Value =
             serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(stored["effortLevel"], "max");
+    }
+
+    /// The Anthropic half of the same guarantee: effort and thinking are
+    /// request options, not one-shot startup fields. A tool call adds a round,
+    /// and the follow-up must carry the same named effort and adaptive thinking
+    /// state as the first request.
+    #[test]
+    fn anthropic_effort_and_thinking_survive_a_tool_round() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "CLAUDE_CODE_DISABLE_THINKING",
+            "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
+            "CLAUDE_CODE_EXTRA_BODY",
+            "MAX_THINKING_TOKENS",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+        ]);
+        let dir = fixture("anthropic-effort-round");
+        std::fs::write(dir.path().join("note.txt"), "file body").unwrap();
+        let tool_round = json!({
+            "id": "msg-1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-6",
+            "content": [{
+                "type": "tool_use",
+                "id": "read-1",
+                "name": "Read",
+                "input": {"file_path": "note.txt"}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 1}
+        })
+        .to_string();
+        let final_round = json!({
+            "id": "msg-2",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-6",
+            "content": [{"type": "text", "text": "done"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 20, "output_tokens": 1}
+        })
+        .to_string();
+        let queue = TurnQueue::new();
+        let (url, requests, handle) = provider(vec![tool_round, final_round], |_| {});
+        let mut settings = settings(&url, dir.path());
+        settings.api_format = ApiFormat::Anthropic;
+        settings.model = "claude-opus-4-6".into();
+        settings.max_tokens = Some(4096);
+        let client = ApiClient::new(settings).unwrap();
+        let options = test_options();
+        let writer = OutputWriter::new(&options);
+        let mut registry = test_registry(dir.path());
+        registry.effort = Some("high".into());
+        registry.thinking_mode = Some("adaptive".into());
+        let mut messages = Vec::new();
+        let mut state = SessionState {
+            locator: None,
+            session: None,
+        };
+        ask_with_cancel(
+            &client,
+            &mut messages,
+            &mut state,
+            &writer,
+            &mut registry,
+            &Permissions::default(),
+            "start",
+            None,
+            &queue,
+        )
+        .unwrap();
+        handle.join().unwrap();
+        let sent = requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            sent.len(),
+            2,
+            "the tool call must produce a follow-up round"
+        );
+        for request in sent.iter() {
+            assert_eq!(
+                request
+                    .pointer("/output_config/effort")
+                    .and_then(Value::as_str),
+                Some("high"),
+                "effort must survive the tool round: {request}"
+            );
+            assert_eq!(
+                request.pointer("/thinking/type").and_then(Value::as_str),
+                Some("adaptive"),
+                "thinking mode must survive the tool round: {request}"
+            );
+        }
+        assert!(
+            sent[1]["messages"].to_string().contains("file body"),
+            "the second request must be the real tool-result follow-up: {}",
+            sent[1]
+        );
     }
 
     /// One Anthropic turn with the session thinking state set below, returning
@@ -25772,7 +26196,7 @@ mod hook_trust_gate_tests {
     #[test]
     fn a_print_session_is_allowed_without_any_config_read() {
         use std::cell::Cell;
-        let options = crate::cli_args::Options::try_parse_from(["claudex", "-p", "hi"]).unwrap();
+        let options = crate::cli_args::Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
         let reads = Cell::new(0u32);
         let gate = trust_gate_before_dialog(&options, false, || {
             reads.set(reads.get() + 1);
@@ -25801,7 +26225,7 @@ mod hook_trust_gate_tests {
     #[test]
     fn an_interactive_session_in_an_unanswered_directory_is_deferred() {
         use std::cell::Cell;
-        let options = crate::cli_args::Options::try_parse_from(["claudex"]).unwrap();
+        let options = crate::cli_args::Options::try_parse_from(["codeness"]).unwrap();
         let reads = Cell::new(0u32);
         assert_eq!(
             trust_gate_before_dialog(&options, true, || {
@@ -26217,7 +26641,7 @@ mod coststatus_lane_r132_tests {
         session.metadata.thinking_budget_tokens = Some(4096);
 
         // No explicit flags: the saved values are restored.
-        let mut options = parse_options(&["claudex", "-p", "go"]);
+        let mut options = parse_options(&["codeness", "-p", "go"]);
         assert!(options.model.is_none());
         assert!(options.effort.is_none());
         assert!(options.thinking.is_none());
@@ -26233,7 +26657,7 @@ mod coststatus_lane_r132_tests {
 
         // Explicit flags win over the saved values.
         let mut options = parse_options(&[
-            "claudex",
+            "codeness",
             "-p",
             "go",
             "--model",
@@ -26251,16 +26675,15 @@ mod coststatus_lane_r132_tests {
         assert_eq!(options.thinking.as_deref(), Some("disabled"));
         assert_eq!(options.max_thinking_tokens, Some(1024.0));
 
-        // `--effort auto` normalizes to `None` in the parser, so it is NOT an
-        // explicit override: the saved level is restored (the doc-comment's
-        // rule). `CLAUDE_CODE_EFFORT_LEVEL` still outranks it later.
-        let mut options = parse_options(&["claudex", "-p", "go", "--effort", "auto"]);
-        assert!(options.effort.is_none());
+        // `--effort auto` is an explicit parser value, so it wins over the
+        // saved level instead of being treated as an unset field.
+        let mut options = parse_options(&["codeness", "-p", "go", "--effort", "auto"]);
+        assert_eq!(options.effort.as_deref(), Some("auto"));
         apply_resumed_runtime_configuration(&mut options, Some(&session));
-        assert_eq!(options.effort.as_deref(), Some("high"));
+        assert_eq!(options.effort.as_deref(), Some("auto"));
 
         // A session that never recorded the fields leaves options untouched.
-        let mut options = parse_options(&["claudex", "-p", "go"]);
+        let mut options = parse_options(&["codeness", "-p", "go"]);
         apply_resumed_runtime_configuration(&mut options, Some(&Session::new(None)));
         assert!(options.model.is_none());
         assert!(options.effort.is_none());
@@ -26268,7 +26691,7 @@ mod coststatus_lane_r132_tests {
         assert!(options.max_thinking_tokens.is_none());
 
         // No session at all is a no-op.
-        let mut options = parse_options(&["claudex", "-p", "go"]);
+        let mut options = parse_options(&["codeness", "-p", "go"]);
         apply_resumed_runtime_configuration(&mut options, None);
         assert!(options.model.is_none());
     }

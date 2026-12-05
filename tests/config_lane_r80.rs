@@ -5,8 +5,8 @@
 //!
 //! ### 1. A missing model was a hard error; legacy has no such error
 //!
-//! `claudex -p "hi"` with no model anywhere exited 1 with
-//! `set --model, CLAUDEX_MODEL, or model in the Claudex settings file`.
+//! `codeness -p "hi"` with no model anywhere exited 1 with
+//! `set --model, CODENESS_MODEL, or model in the CodeNess settings file`.
 //!
 //! Legacy's `getMainLoopModel()` (`src/utils/model/model.ts:109-115`) is:
 //!
@@ -38,7 +38,7 @@
 //!
 //! `ModelRuntime::new` read the user settings file with a plain
 //! `serde_json::from_str` and propagated the error, so
-//! `~/.claudex/settings.json` containing `{oops` exited 1 with
+//! `~/.codeness/settings.json` containing `{oops` exited 1 with
 //! `invalid settings JSON <path>: key must be a string` before any request.
 //! Legacy's `parseSettingsFileUncached` (`settings.ts:201-231`) returns
 //! `settings: null` plus a validation issue and carries on: the document
@@ -60,8 +60,8 @@
 //!
 //! ## Sandbox-safety
 //!
-//! Nothing here touches `~/.claudex`, `~/.doge` or the real `%USERPROFILE%`.
-//! Every run gets `CLAUDEX_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, `HOME`,
+//! Nothing here touches `~/.codeness`, `~/.doge` or the real `%USERPROFILE%`.
+//! Every run gets `CODENESS_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, `HOME`,
 //! `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP` inside a per-test
 //! directory, and `env_clear()` drops the rest, so an inherited `ANTHROPIC_MODEL`
 //! or `USER_TYPE` cannot decide a result. Roots live under
@@ -234,7 +234,7 @@ fn command(dir: &Path, address: &str) -> Command {
         &json!({"customApiEndpoint": {"providers": []}}).to_string(),
     );
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     // OS execution support only; `env_clear` is what keeps an inherited
     // `ANTHROPIC_MODEL`/`USER_TYPE` out, which would decide these assertions.
@@ -245,7 +245,7 @@ fn command(dir: &Path, address: &str) -> Command {
     }
     command
         .current_dir(dir.join("proj"))
-        .env("CLAUDEX_CONFIG_DIR", dir.join("rust"))
+        .env("CODENESS_CONFIG_DIR", dir.join("rust"))
         .env("CLAUDE_CONFIG_DIR", dir.join("doge"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
@@ -278,7 +278,7 @@ fn run(dir: &Path, configure: impl FnOnce(&mut Command)) -> Run {
     let (provider, address) = Provider::spawn();
     let mut child = command(dir, &address);
     configure(&mut child);
-    let output = child.output().expect("the claudex binary runs");
+    let output = child.output().expect("the codeness binary runs");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Run {
         model: provider.model(&stderr),
@@ -404,7 +404,7 @@ fn pro_and_ant_follow_their_own_branches() {
 /// was misdiagnosed.
 #[test]
 fn a_present_but_empty_model_variable_is_treated_as_absent() {
-    for name in ["ANTHROPIC_MODEL", "CLAUDEX_MODEL"] {
+    for name in ["ANTHROPIC_MODEL", "CODENESS_MODEL"] {
         let dir = root(&format!(
             "empty-env-{}",
             name.to_ascii_lowercase().replace('_', "-")
@@ -507,7 +507,7 @@ fn a_model_accepted_by_the_allowlist_is_used() {
 /// `--settings` cannot be combined with a `-p` run that must reach the wire: it
 /// is an explicit route, so `SettingsResolver::doge_root`'s isolation contract
 /// refuses the stored credential and the run needs an environment credential —
-/// which this host's sandbox denies egress for. `claudex permissions` reads the
+/// which this host's sandbox denies egress for. `codeness permissions` reads the
 /// same `load_settings_with_errors` chain with no provider involved, so the
 /// merge order is asserted there instead. `permissions.deny` is used as the probe
 /// key because every layer's rules CONCATENATE (`settingsMergeCustomizer`,
@@ -516,7 +516,7 @@ fn a_model_accepted_by_the_allowlist_is_used() {
 fn deny_rule_count(dir: &Path, configure: impl FnOnce(&mut Command)) -> u32 {
     let mut child = permissions_command(dir);
     configure(&mut child);
-    let output = child.output().expect("the claudex binary runs");
+    let output = child.output().expect("the codeness binary runs");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
@@ -533,7 +533,7 @@ fn deny_rule_count(dir: &Path, configure: impl FnOnce(&mut Command)) -> u32 {
         .expect("denied rules is a number")
 }
 
-/// A `claudex permissions` command rooted inside `dir`, with the same hermetic
+/// A `codeness permissions` command rooted inside `dir`, with the same hermetic
 /// home as [`command`].
 fn permissions_command(dir: &Path) -> Command {
     for name in ["rust", "doge", "home", "proj", "tmp"] {
@@ -543,7 +543,7 @@ fn permissions_command(dir: &Path) -> Command {
     if !native.is_file() {
         fs::write(native, "{}").expect("native config");
     }
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
@@ -552,7 +552,7 @@ fn permissions_command(dir: &Path) -> Command {
     }
     command
         .current_dir(dir.join("proj"))
-        .env("CLAUDEX_CONFIG_DIR", dir.join("rust"))
+        .env("CODENESS_CONFIG_DIR", dir.join("rust"))
         .env("CLAUDE_CONFIG_DIR", dir.join("doge"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
@@ -594,7 +594,7 @@ fn local_flag_and_policy_rules_all_merge() {
             .env("USER_TYPE", "ant")
             .env("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed)
             // `--settings` must PRECEDE the subcommand: `permissions` takes no
-            // arguments, so anything after it is a usage error (`claudex
+            // arguments, so anything after it is a usage error (`codeness
             // permissions --settings …` exits 1 with "usage:").
             .args(["--settings", r#"{"permissions":{"deny":["FlagDeny"]}}"#])
             .arg("permissions");
@@ -684,7 +684,7 @@ fn local_settings_outrank_the_user_source() {
 
 /// The file precedence WITHIN the user source, which is this port's own shape:
 /// `files_for_source(User)` is legacy `~/.doge/settings.json` < native
-/// `~/.claudex/config.json` < native `~/.claudex/settings.json`.
+/// `~/.codeness/config.json` < native `~/.codeness/settings.json`.
 ///
 /// Legacy has one user file, so this is a compatibility ladder for the fork's two
 /// homes rather than a legacy row — asserted so a later reordering has to come

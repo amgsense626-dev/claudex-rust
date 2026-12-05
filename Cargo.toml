@@ -1,17 +1,17 @@
 [package]
-name = "claudex"
+name = "codeness"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 description = "A Rust CLI for Anthropic and OpenAI-compatible conversations"
-authors = ["Claudex contributors"]
+authors = ["CodeNess contributors"]
 readme = "README.md"
 license-file = "LICENSE"
 repository = "https://github.com/amgsense626-dev/claudex-rust"
-documentation = "https://docs.rs/claudex"
+documentation = "https://docs.rs/codeness"
 keywords = ["cli", "anthropic", "openai", "terminal"]
 categories = ["command-line-utilities"]
-default-run = "claudex"
+default-run = "codeness"
 publish = false
 
 [lints.rust]
@@ -31,11 +31,11 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [lib]
-name = "claudex"
+name = "codeness"
 path = "rust/lib.rs"
 
 [[bin]]
-name = "claudex"
+name = "codeness"
 path = "rust/main.rs"
 
 # Keep line tables for first-party code while dropping dependency debuginfo.
@@ -64,7 +64,7 @@ debug = false
 # modules; leaving them enabled there broke `cargo check --tests`.
 #
 # Run them with:
-#   cargo test --bin claudex --features hot-path-probes perf::hot_paths
+#   cargo test --bin codeness --features hot-path-probes perf::hot_paths
 hot-path-probes = []
 
 [dependencies]

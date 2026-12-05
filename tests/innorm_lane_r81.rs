@@ -16,7 +16,7 @@
 //!
 //! ## Why these tests drive the real binary
 //!
-//! `Cargo.toml` declares `[[bin]] claudex` and no `[lib]`, so an integration
+//! `Cargo.toml` declares `[[bin]] codeness` and no `[lib]`, so an integration
 //! test cannot call `providers::normalize_provider_tool_input` directly. The
 //! stronger assertion is the one below anyway: the pre-pass sits at the funnel
 //! where a provider `tool_use` becomes a `ToolCall`, and the decisive evidence
@@ -252,7 +252,7 @@ fn sse_text_turn(text: &str) -> String {
 
 /// Run the real binary with an environment reduced to what the process needs.
 fn cli(root: &Path, url: &str, prompt: &str, extra_args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in [
         "PATH",
@@ -269,13 +269,13 @@ fn cli(root: &Path, url: &str, prompt: &str, extra_args: &[&str]) -> Output {
     }
     command
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
         .env("LOCALAPPDATA", root.join("home"))
         .env("APPDATA", root.join("home"))
-        .env("CLAUDEX_API_KEY", "innorm-lane-r81-key")
+        .env("CODENESS_API_KEY", "innorm-lane-r81-key")
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
         .env("ENABLE_TOOL_SEARCH", "false")
         .env("API_TIMEOUT_MS", "5000")
@@ -299,7 +299,7 @@ fn cli(root: &Path, url: &str, prompt: &str, extra_args: &[&str]) -> Output {
         .args(["--", prompt])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 fn success(output: &Output) {

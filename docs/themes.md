@@ -4,7 +4,7 @@
 
 `/theme` previews the focused row. Enter saves the selection in `config.json` and applies it to the current session; Esc discards the preview. The interactive picker renders the legacy six-palette vocabulary (the compiled build keeps the gated `auto` row out of the picker). The extra palettes described below are added to the renderer and can be selected by name with `/theme <name>` or a persisted `theme` value; they are not rendered as picker rows.
 
-Customize individual roles in `$CLAUDEX_CONFIG_DIR/config.json` (normally `~/.claudex/config.json`), then restart. Overrides follow the resolved palette, including when `theme` is `auto`. Unknown roles and malformed values are ignored. Use `#RRGGBB` or a named `ansi:` color.
+Customize individual roles in `$CODENESS_CONFIG_DIR/config.json` (normally `~/.codeness/config.json`), then restart. Overrides follow the resolved palette, including when `theme` is `auto`. Unknown roles and malformed values are ignored. Use `#RRGGBB` or a named `ansi:` color.
 
 ### Layout contract
 
@@ -59,7 +59,7 @@ The extended API exposes 12 palette names, runtime switching, font/spacing confi
    - `preview_theme()` - Preview without saving
    - `list_themes()` - Available themes
    - `current_theme_info()` - Display current config
-   - `save_theme()` - Persist to ~/.claudex/theme.json
+   - `save_theme()` - Persist to ~/.codeness/theme.json
 
 3. **`rust/theme_ui.rs`** - UI integration
    - `apply_theme_style()` - Convert theme tokens to ratatui styles
@@ -122,7 +122,7 @@ ThemeConfig {
 }
 ```
 
-Stored in: `~/.claudex/theme.json` by the extended API. The `/theme` command persists its `theme` value in `config.json` instead.
+Stored in: `~/.codeness/theme.json` by the extended API. The `/theme` command persists its `theme` value in `config.json` instead.
 
 ## Runtime Theme Switching
 

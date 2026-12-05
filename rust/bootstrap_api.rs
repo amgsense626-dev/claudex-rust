@@ -81,11 +81,11 @@ fn read_oauth_document(config_dir: &Path) -> Result<Value> {
         &path,
         MAX_STORED_OAUTH_BYTES,
         "OAuth credentials",
-        "run `claudex auth login` to replace the file",
+        "run `codeness auth login` to replace the file",
     )?;
     serde_json::from_slice(&contents).with_context(|| {
         format!(
-            "invalid OAuth credentials {}; run `claudex auth login` to replace the file",
+            "invalid OAuth credentials {}; run `codeness auth login` to replace the file",
             path.display()
         )
     })

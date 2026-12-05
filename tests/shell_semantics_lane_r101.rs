@@ -6,7 +6,7 @@
 //! arm of that gap is *which binary a `Bash` call actually invokes*: legacy
 //! always spawns the discovered POSIX shell (`findSuitableShell` -> git-bash on
 //! Windows, `bashProvider.ts:200`), never `cmd.exe`. These tests drive the real
-//! `claudex` binary against a loopback OpenAI-compatible fixture and assert the
+//! `codeness` binary against a loopback OpenAI-compatible fixture and assert the
 //! tool *result* reflects POSIX semantics — the property that differs between
 //! Git Bash and `cmd`.
 //!
@@ -122,10 +122,10 @@ fn cli(dir: &Path, url: &str, args: &[&str]) -> std::process::Output {
     // provider and config, not the shell resolution the test measures. Pin the
     // experiment flag off exactly as the test-support module does so this
     // fixture cannot inherit a harness var that changes the wire shape.
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
         .args([

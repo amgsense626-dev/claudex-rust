@@ -57,10 +57,10 @@ fn provider(replies: Vec<String>) -> (String, mpsc::Receiver<Vec<Value>>, thread
 }
 
 fn cli(dir: &Path, url: &str, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .args([
             "--api-format",
@@ -260,10 +260,10 @@ fn provider_stream_error_is_primary_when_stdout_is_closed() {
     let truncated =
         "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
     let (url, rx, handle) = provider(vec![truncated.to_owned()]);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         .args([
             "--api-format",
             "openai",
@@ -318,10 +318,10 @@ fn stream_json_starts_with_legacy_system_init_and_key_provenance() {
         serde_json::json!({"env": {"DOGE_API_KEY": "fixture-doge-key"}}).to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-        .env_remove("CLAUDEX_API_KEY")
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+        .env_remove("CODENESS_API_KEY")
         // A key that arrives via `settings.env` is stripped when the host owns
         // provider routing (`src/utils/managedEnv.ts:46-60`), which an inherited
         // developer/CI shell may well set. Remove it so the fixture means what it

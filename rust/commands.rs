@@ -89,7 +89,7 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         kind: CommandType::Local,
     },
     CommandSpec {
-        // Claudex-only: the read-only diagnostic pane over `error.log`'s ring.
+        // CodeNess-only: the read-only diagnostic pane over `error.log`'s ring.
         // It has no legacy counterpart (`src/commands/` has no `logs/`), so it
         // is advertised here and nowhere legacy's parity lists are asserted.
         name: "logs",
@@ -249,7 +249,7 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         aliases: &["allowed-tools"],
         kind: CommandType::Local,
     },
-    // Claudex extension, not a legacy slash command: no `name: 'history'` in
+    // CodeNess extension, not a legacy slash command: no `name: 'history'` in
     // `src/commands`, and the probed `builtInCommandNames()` set (95) omits it.
     // The handler queries the session's own message history, so it is a
     // harmless read-only superset; kept registered and advertised.
@@ -478,7 +478,7 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         kind: CommandType::LocalJsx,
     },
-    // Claudex extension, not a legacy slash command. Legacy's `install` is the
+    // CodeNess extension, not a legacy slash command. Legacy's `install` is the
     // module at `src/commands/install.tsx:279-281`, but that file's own comment
     // reads "This is only used from cli.tsx, not as a slash command" (:278), and
     // it is absent from the probed `builtInCommandNames()` set (95, USER_TYPE
@@ -590,7 +590,7 @@ pub fn dispatch_command(
     // A help request on the five legacy verbs is answered here, before routing,
     // because the handlers they route to own their own option grammar and live
     // in files this lane does not edit: `agents --help` would otherwise fall into
-    // `agents::parse_setting_sources`'s `usage: claudex agents ...` bail,
+    // `agents::parse_setting_sources`'s `usage: codeness agents ...` bail,
     // `setup-token --help` into `auth::setup_token_command`'s unknown-option bail,
     // `install --help` into `install_command`'s, `doctor --help`/`update --help`
     // into `service_notice`'s refusals. Legacy prints commander's help block for
@@ -659,20 +659,20 @@ fn mcp_command(args: &GenericArgs, shutdown: &crate::lifecycle::ShutdownControll
             return mcp_rust_only_command(verb, rest, shutdown, prefix);
         }
     }
-    // Legacy's program name is `claudex-legacy` (`src/main.tsx:974`); this CLI's
-    // is `claudex`, and the help text carries it, so the two listings differ by
+    // Legacy's program name is `codeness-legacy` (`src/main.tsx:974`); this CLI's
+    // is `codeness`, and the help text carries it, so the two listings differ by
     // exactly that token and nothing else.
     let invocation = match crate::mcp::parse_mcp_args(&args.args, true) {
         Ok(crate::mcp::McpVerb::NoVerb) => {
-            eprint!("{}", crate::mcp::mcp_parent_help("claudex"));
+            eprint!("{}", crate::mcp::mcp_parent_help("codeness"));
             std::process::exit(1);
         }
         Ok(crate::mcp::McpVerb::Help(verb)) => {
             let text = match verb {
                 Some(verb) => crate::mcp::McpVerbSpec::find(verb)
                     .unwrap_or_else(|| unreachable!("Help only carries a found verb"))
-                    .help_text("claudex"),
-                None => crate::mcp::mcp_parent_help("claudex"),
+                    .help_text("codeness"),
+                None => crate::mcp::mcp_parent_help("codeness"),
             };
             print!("{text}");
             return Ok(());
@@ -811,7 +811,7 @@ fn mcp_rust_only_command(
         "add" if rest.len() >= 2 => return mcp_add_command(rest),
         "remove" if rest.len() == 2 => return mcp_remove_command(rest),
         other => bail!(
-            "usage: claudex mcp list <config.json> | mcp prompts <config.json> | mcp resources <config.json> | mcp prompt <config.json> <SERVER> <NAME> [ARGS_JSON] | mcp resource <config.json> <SERVER> <URI> | mcp get <config.json> <NAME> | mcp add <config.json> <NAME> -- <COMMAND> [ARGS...] | mcp remove <config.json> <NAME> (unrecognised mcp invocation {other})"
+            "usage: codeness mcp list <config.json> | mcp prompts <config.json> | mcp resources <config.json> | mcp prompt <config.json> <SERVER> <NAME> [ARGS_JSON] | mcp resource <config.json> <SERVER> <URI> | mcp get <config.json> <NAME> | mcp add <config.json> <NAME> -- <COMMAND> [ARGS...] | mcp remove <config.json> <NAME> (unrecognised mcp invocation {other})"
         ),
     }
     let configs = crate::mcp::load_stdio_config(std::path::Path::new(&rest[0]))?;
@@ -945,12 +945,12 @@ fn mcp_add_command(args: &[String]) -> Result<()> {
 }
 
 /// Add a stdio MCP server and return the confirmation line. Shared by
-/// `claudex mcp add` and the interactive `/mcp add` handler so both paths
+/// `codeness mcp add` and the interactive `/mcp add` handler so both paths
 /// mutate exactly the same config with the same validation.
 pub fn mcp_add_server(args: &[String]) -> Result<String> {
     let config_path = args
         .first()
-        .context("usage: claudex mcp add <config.json> <NAME> -- <COMMAND> [ARGS...]")?;
+        .context("usage: codeness mcp add <config.json> <NAME> -- <COMMAND> [ARGS...]")?;
     let name = args
         .get(1)
         .context("MCP add requires a server name")?
@@ -1023,7 +1023,7 @@ fn mcp_remove_command(args: &[String]) -> Result<()> {
 /// Remove a named MCP server and return the confirmation line.
 pub fn mcp_remove_server(args: &[String]) -> Result<String> {
     if args.len() != 2 {
-        bail!("usage: claudex mcp remove <config.json> <NAME>");
+        bail!("usage: codeness mcp remove <config.json> <NAME>");
     }
     let path = std::path::Path::new(&args[0]);
     let mut root = read_mcp_json(path)?;
@@ -1045,7 +1045,7 @@ pub fn mcp_remove_server(args: &[String]) -> Result<String> {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn mcp_get_command(args: &[String]) -> Result<()> {
     if args.len() != 2 {
-        bail!("usage: claudex mcp get <config.json> <NAME>");
+        bail!("usage: codeness mcp get <config.json> <NAME>");
     }
     println!("{}", mcp_get_server_text(&args[0], &args[1])?);
     Ok(())
@@ -1155,11 +1155,11 @@ fn plugin_command(args: &GenericArgs) -> Result<()> {
     // command 'plugin'" during integration.
     match parse(&args.args) {
         Outcome::ShowHelp { path } => {
-            print!("{}", plugin_verb_listing("claudex", &path));
+            print!("{}", plugin_verb_listing("codeness", &path));
             Ok(())
         }
         Outcome::ShowHelpOnError { path } => {
-            eprint!("{}", plugin_verb_listing("claudex", &path));
+            eprint!("{}", plugin_verb_listing("codeness", &path));
             std::process::exit(1);
         }
         Outcome::Fail { node, error } => {
@@ -1189,7 +1189,7 @@ fn plugin_verb_listing(program: &str, path: &[String]) -> String {
 /// Each arm passes the tokens AFTER its verb (`Invocation::tail`), which is the
 /// shape these bodies have always scanned; the parser has already enforced
 /// arity, required arguments and option values, so the bodies' own
-/// `usage: claudex plugin ...` bails are unreachable through this path and were
+/// `usage: codeness plugin ...` bails are unreachable through this path and were
 /// left in place for the interactive `/plugin` surface that calls them
 /// directly.
 fn run_plugin_verb(invocation: crate::plugin_grammar::plugin_verb::Invocation) -> Result<()> {
@@ -1245,12 +1245,12 @@ fn run_plugin_verb(invocation: crate::plugin_grammar::plugin_verb::Invocation) -
         // verb added without one must say so plainly rather than fall through
         // to a listing.
         other => bail!(
-            "claudex plugin {other} is accepted by the grammar but not implemented in the Rust CLI yet"
+            "codeness plugin {other} is accepted by the grammar but not implemented in the Rust CLI yet"
         ),
     }
 }
 
-/// `plugin validate <path>`, shared by `claudex plugin validate` and the
+/// `plugin validate <path>`, shared by `codeness plugin validate` and the
 /// interactive `/plugin validate`.
 ///
 /// Legacy picks the validator from the manifest kind before validating
@@ -1758,7 +1758,7 @@ fn plugin_install_command(args: &[String]) -> Result<()> {
 }
 
 /// Install a plugin from a configured marketplace and return the confirmation
-/// line. Shared by `claudex plugin install` and the interactive `/plugin`.
+/// line. Shared by `codeness plugin install` and the interactive `/plugin`.
 pub fn plugin_install_text(args: &[String]) -> Result<String> {
     let config_home = plugin_config_home()?;
     plugin_install_text_in(&config_home, args)
@@ -1811,7 +1811,7 @@ fn plugin_install_text_at_with_prelude(
     let args = plugin_positional_first(args, &["--scope", "-s"]);
     let identifier = args
         .first()
-        .context("usage: claudex plugin install <PLUGIN[@MARKETPLACE]>")?;
+        .context("usage: codeness plugin install <PLUGIN[@MARKETPLACE]>")?;
     let (scope_value, cowork) = plugin_scope_options(&args, 1, "install")?;
     // Legacy's handler order (`plugins.ts:672-685`): `--cowork` is compared
     // against the *raw* scope before scope validation, so `--cowork --scope
@@ -2320,7 +2320,7 @@ fn remove_plugin_enabled_at(
 /// Install one plugin (and, recursively, its dependencies) into the legacy
 /// versioned cache and record it in `installed_plugins.json`.
 ///
-/// `config_home` is the CLI's config root (`~/.claudex`), *not* the plugins
+/// `config_home` is the CLI's config root (`~/.codeness`), *not* the plugins
 /// directory: every path decision here goes through `crate::plugins`, which is
 /// the only place that knows the cache layout
 /// (`{pluginsDir}/cache/{marketplace}/{plugin}/{version}`,
@@ -2344,7 +2344,7 @@ fn install_local_plugin(
     // install path reaches (`pluginInstallationHelpers.ts:458-473`). This CLI
     // cannot reproduce or reload that mode, and `plugins.rs::install_plugin`
     // already refuses it; the CLI's own install path sits on the same decision,
-    // or `CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE=1 claudex plugin install a@b` would
+    // or `CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE=1 codeness plugin install a@b` would
     // record a directory-shaped install that a legacy tree holds as a `.zip`.
     crate::plugins::ensure_zip_cache_mode_supported(&crate::plugins::PluginDirEnv::from_env())?;
     let id = format!("{plugin_name}@{marketplace_name}");
@@ -2554,7 +2554,7 @@ fn plugin_uninstall_command(args: &[String]) -> Result<()> {
 }
 
 /// Uninstall or unregister an installed plugin and return the confirmation
-/// line. Shared by `claudex plugin uninstall` and the interactive `/plugin`.
+/// line. Shared by `codeness plugin uninstall` and the interactive `/plugin`.
 ///
 /// Content is addressed through `crate::plugins`, i.e. the versioned cache
 /// path recorded in `installed_plugins.json` (`pluginLoader.ts:2051-2059`) —
@@ -2589,7 +2589,7 @@ pub fn plugin_uninstall_text_at(
     let args = plugin_positional_first(args, &["--scope", "-s"]);
     let identifier = args
         .first()
-        .context("usage: claudex plugin uninstall <PLUGIN[@MARKETPLACE]>")?;
+        .context("usage: codeness plugin uninstall <PLUGIN[@MARKETPLACE]>")?;
     let (scope_value, cowork, keep_data) = plugin_uninstall_options(&args)?;
     // `--cowork` is checked before scope validity for uninstall
     // (`plugins.ts:708-721`).
@@ -2700,7 +2700,7 @@ pub fn plugin_uninstall_text_at(
 /// updates…" preamble, runs `updatePluginOp`, prints the result line, and
 /// turns any failure into `✘ Failed to update plugin "<id>": <message>` on
 /// stderr with rc 1 (`handlePluginCommandError`, `:63-87`). The port reproduces
-/// that wrapper here rather than letting the generic `claudex:` renderer
+/// that wrapper here rather than letting the generic `codeness:` renderer
 /// decorate the message, because the wrapper text is what legacy's CLI
 /// promises. Scope validation errors are **not** wrapped — `pluginUpdateHandler`
 /// calls `cliError` directly (`plugins.ts:860-875`).
@@ -2708,7 +2708,7 @@ fn plugin_update_command(args: &[String]) -> Result<()> {
     let args = plugin_positional_first(args, &["--scope", "-s"]);
     let identifier = args
         .first()
-        .context("usage: claudex plugin update <PLUGIN[@MARKETPLACE]>")?
+        .context("usage: codeness plugin update <PLUGIN[@MARKETPLACE]>")?
         .clone();
     let (scope_value, cowork) = match plugin_scope_options(&args, 1, "update") {
         Ok(value) => value,
@@ -2762,7 +2762,7 @@ pub fn plugin_update_text_in(config_home: &std::path::Path, args: &[String]) -> 
     let args = plugin_positional_first(args, &["--scope", "-s"]);
     let identifier = args
         .first()
-        .context("usage: claudex plugin update <PLUGIN[@MARKETPLACE]>")?;
+        .context("usage: codeness plugin update <PLUGIN[@MARKETPLACE]>")?;
     let (scope_value, cowork) = plugin_scope_options(&args, 1, "update")?;
     let scope = update_scope(&scope_value)?;
     if cowork && scope != crate::plugins::PluginScope::User {
@@ -2986,7 +2986,7 @@ pub fn plugin_toggle_text(args: &[String], action: &str) -> Result<String> {
 /// `add_marketplace_text_in`, `remove_marketplace_text_in`), because edition
 /// 2024 makes `set_var` unsafe in a multithreaded test binary: a black-box test
 /// of "install lands in `cache/{m}/{p}/{v}`" could otherwise only be written
-/// by racing `CLAUDEX_CONFIG_DIR` from the environment.
+/// by racing `CODENESS_CONFIG_DIR` from the environment.
 pub fn plugin_toggle_text_in(
     config_home: &std::path::Path,
     args: &[String],
@@ -3017,7 +3017,7 @@ pub fn plugin_toggle_text_at(
             bail!("Cannot use --all with a specific plugin");
         }
         if action != "disable" {
-            bail!("usage: claudex plugin disable --all");
+            bail!("usage: codeness plugin disable --all");
         }
         if args.iter().any(|argument| {
             argument == "--scope"
@@ -3034,7 +3034,7 @@ pub fn plugin_toggle_text_at(
     }
     let identifier = args
         .first()
-        .context("usage: claudex plugin enable|disable <PLUGIN[@MARKETPLACE]>")?;
+        .context("usage: codeness plugin enable|disable <PLUGIN[@MARKETPLACE]>")?;
     let (scope_value, cowork, explicit_scope) = plugin_toggle_options(&args)?;
     // `pluginEnableHandler`/`pluginDisableHandler` validate the scope first and
     // compare `--cowork` against it second (`plugins.ts:744-760`, `:810-829`),
@@ -3236,7 +3236,7 @@ fn plugin_toggle_options(args: &[String]) -> Result<(String, bool, bool)> {
                 explicit_scope = true;
             }
             value => bail!(
-                "usage: claudex plugin enable|disable <PLUGIN[@MARKETPLACE]> (unknown option {value})"
+                "usage: codeness plugin enable|disable <PLUGIN[@MARKETPLACE]> (unknown option {value})"
             ),
         }
         index += 1;
@@ -3569,7 +3569,7 @@ fn plugin_list_stdout(args: &[String]) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// Render the installed-plugin listing for both `claudex plugin list` and the
+/// Render the installed-plugin listing for both `codeness plugin list` and the
 /// interactive `/plugin list`. Returns the stdout text, the diagnostics the CLI
 /// still writes to stderr, and the number of diagnostics so the CLI keeps its
 /// non-zero exit while the interactive command shows them inline.
@@ -3586,13 +3586,13 @@ pub fn plugin_listing(args: &[String]) -> Result<(String, Vec<String>, usize)> {
     }
     let explicit_paths = !paths.is_empty();
     if paths.is_empty() {
-        let config_dir = std::env::var_os("CLAUDEX_CONFIG_DIR")
+        let config_dir = std::env::var_os("CODENESS_CONFIG_DIR")
             .map(std::path::PathBuf::from)
-            .or_else(|| crate::config::home_dir().map(|path| path.join(".claudex")))
-            .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?;
+            .or_else(|| crate::config::home_dir().map(|path| path.join(".codeness")))
+            .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?;
         paths.push(config_dir.join("plugins"));
         let cwd = std::env::current_dir()?;
-        paths.push(cwd.join(".claudex/plugins"));
+        paths.push(cwd.join(".codeness/plugins"));
         paths.push(cwd.join(".claude/plugins"));
     }
     for path in &paths {
@@ -3726,7 +3726,7 @@ fn marketplace_command(args: &[String]) -> Result<()> {
         }
         Some("remove") => {
             if args.len() != 2 {
-                bail!("usage: claudex plugin marketplace remove <NAME>");
+                bail!("usage: codeness plugin marketplace remove <NAME>");
             }
             println!(
                 "{}",
@@ -3736,7 +3736,7 @@ fn marketplace_command(args: &[String]) -> Result<()> {
         }
         Some("update") => {
             if args.len() > 2 {
-                bail!("usage: claudex plugin marketplace update [NAME]");
+                bail!("usage: codeness plugin marketplace update [NAME]");
             }
             println!(
                 "{}",
@@ -3747,7 +3747,7 @@ fn marketplace_command(args: &[String]) -> Result<()> {
         Some("list") => {}
         _ => {
             bail!(
-                "usage: claudex plugin marketplace add <PATH> [--name NAME] | list [--json] | remove <NAME> | update [NAME]"
+                "usage: codeness plugin marketplace add <PATH> [--name NAME] | list [--json] | remove <NAME> | update [NAME]"
             )
         }
     }
@@ -3755,7 +3755,7 @@ fn marketplace_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Render the configured marketplaces for `claudex plugin marketplace list`
+/// Render the configured marketplaces for `codeness plugin marketplace list`
 /// and the interactive `/plugin marketplace list`.
 pub fn marketplace_list_text(args: &[String]) -> Result<String> {
     let mut json_output = false;
@@ -3791,7 +3791,7 @@ pub fn marketplace_list_text(args: &[String]) -> Result<String> {
 }
 
 /// Remove a marketplace from the configuration, shared by
-/// `claudex plugin marketplace remove` and the interactive
+/// `codeness plugin marketplace remove` and the interactive
 /// `/plugin marketplace remove`.
 ///
 /// `crate::plugins::remove_marketplace` is the config half of
@@ -3828,7 +3828,7 @@ fn remove_marketplace_text_in_at(
     Ok(format!("Successfully removed marketplace: {name}"))
 }
 
-/// Register a local marketplace, shared by `claudex plugin marketplace add`
+/// Register a local marketplace, shared by `codeness plugin marketplace add`
 /// and the interactive `/plugin marketplace add`.
 fn add_marketplace_text_in(config_home: &std::path::Path, args: &[String]) -> Result<String> {
     let cwd = std::env::current_dir().ok();
@@ -3843,7 +3843,7 @@ fn add_marketplace_text_in_at(
 ) -> Result<String> {
     let source = args
         .first()
-        .context("usage: claudex plugin marketplace add <PATH> [--name NAME]")?;
+        .context("usage: codeness plugin marketplace add <PATH> [--name NAME]")?;
     let mut requested_name = None;
     let mut scope = "user";
     let mut index = 1;
@@ -4455,12 +4455,12 @@ fn marketplace_config_path() -> Result<std::path::PathBuf> {
     // `installed_plugins.json` are state, and both modules must agree on where
     // they live, so the path comes from `plugins.rs` rather than being spelled
     // out a second time (that duplication is what let `commands.rs` keep
-    // writing `{CLAUDEX_CONFIG_DIR}/plugins` while activation read the
+    // writing `{CODENESS_CONFIG_DIR}/plugins` while activation read the
     // `CLAUDE_CODE_PLUGIN_CACHE_DIR` override).
-    let root = std::env::var_os("CLAUDEX_CONFIG_DIR")
+    let root = std::env::var_os("CODENESS_CONFIG_DIR")
         .map(std::path::PathBuf::from)
-        .or_else(|| crate::config::home_dir().map(|path| path.join(".claudex")))
-        .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?;
+        .or_else(|| crate::config::home_dir().map(|path| path.join(".codeness")))
+        .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?;
     Ok(crate::plugins::known_marketplaces_path(&root))
 }
 
@@ -4605,16 +4605,16 @@ fn ssh_command(args: &GenericArgs) -> Result<()> {
         }
         index += 1;
     }
-    let host = host.context("usage: claudex ssh <HOST> [DIR] -p <PROMPT>")?;
+    let host = host.context("usage: codeness ssh <HOST> [DIR] -p <PROMPT>")?;
     if prompt.is_empty() {
-        bail!("interactive ssh mode is not migrated; use `claudex ssh HOST [DIR] -p PROMPT`");
+        bail!("interactive ssh mode is not migrated; use `codeness ssh HOST [DIR] -p PROMPT`");
     }
     validate_ssh_target(&host)?;
     if let Some(directory) = &directory {
         validate_remote_shell_argument(directory)?;
     }
     let remote_command =
-        build_remote_claudex_command(directory.as_deref(), &forwarded, &prompt.join(" "))?;
+        build_remote_codeness_command(directory.as_deref(), &forwarded, &prompt.join(" "))?;
     let status = std::process::Command::new("ssh")
         .arg(&host)
         .arg("--")
@@ -4622,7 +4622,7 @@ fn ssh_command(args: &GenericArgs) -> Result<()> {
         .status()
         .context("SSH requires the system ssh client")?;
     if !status.success() {
-        bail!("remote claudex exited with {status}");
+        bail!("remote codeness exited with {status}");
     }
     Ok(())
 }
@@ -4649,7 +4649,7 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn build_remote_claudex_command(
+fn build_remote_codeness_command(
     directory: Option<&str>,
     forwarded: &[String],
     prompt: &str,
@@ -4660,7 +4660,7 @@ fn build_remote_claudex_command(
         command.push_str(&shell_quote(directory));
         command.push_str(" && ");
     }
-    command.push_str("claudex -p");
+    command.push_str("codeness -p");
     for argument in forwarded {
         command.push(' ');
         command.push_str(&shell_quote(argument));
@@ -4676,20 +4676,20 @@ pub fn config_command(args: &GenericArgs) -> Result<()> {
         return language_command(&args.args[1..]);
     }
     if args.args.len() > 1 || (action.starts_with('-') && action != "--show") {
-        bail!("usage: claudex config [show|path]");
+        bail!("usage: codeness config [show|path]");
     }
-    let config_dir = std::env::var_os("CLAUDEX_CONFIG_DIR")
+    let config_dir = std::env::var_os("CODENESS_CONFIG_DIR")
         .map(std::path::PathBuf::from)
         .or_else(crate::config::home_dir)
         .map(|path| {
-            if std::env::var_os("CLAUDEX_CONFIG_DIR").is_some() {
+            if std::env::var_os("CODENESS_CONFIG_DIR").is_some() {
                 path
             } else {
-                path.join(".claudex")
+                path.join(".codeness")
             }
         })
         .ok_or_else(|| {
-            anyhow::anyhow!("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")
+            anyhow::anyhow!("cannot locate the home directory; set CODENESS_CONFIG_DIR")
         })?;
     let config_path = config_dir.join("config.json");
 
@@ -4699,7 +4699,7 @@ pub fn config_command(args: &GenericArgs) -> Result<()> {
             Ok(())
         }
         "show" | "--show" | "details" => {
-            println!("Claudex configuration");
+            println!("CodeNess configuration");
             println!("config directory: {}", config_dir.display());
             println!("config file: {}", config_path.display());
             if !config_path.is_file() {
@@ -4713,7 +4713,7 @@ pub fn config_command(args: &GenericArgs) -> Result<()> {
             print_safe_config_values(&value);
             Ok(())
         }
-        _ => bail!("usage: claudex config [show|path]"),
+        _ => bail!("usage: codeness config [show|path]"),
     }
 }
 
@@ -4750,7 +4750,7 @@ fn language_error(value: &str) -> String {
     )
 }
 
-/// Human report for `claudex config language`.
+/// Human report for `codeness config language`.
 ///
 /// This is the one production surface that renders translated labels, so its
 /// data fields (codes and source names) stay machine-stable English while the
@@ -4805,13 +4805,13 @@ fn language_list_text() -> String {
     lines.join("\n")
 }
 
-/// `claudex config language [show|list|json|<code>]`.
+/// `codeness config language [show|list|json|<code>]`.
 ///
 /// Reports the effective locale and source, or persists a new `uiLanguage`
 /// value to the native user settings file and applies it to the live process.
 fn language_command(arguments: &[String]) -> Result<()> {
     if arguments.len() > 1 {
-        bail!("usage: claudex config language [list|json|<locale>]");
+        bail!("usage: codeness config language [list|json|<locale>]");
     }
     let (current, source) = current_language_state();
     let action = arguments.first().map(String::as_str).unwrap_or("show");
@@ -5005,7 +5005,7 @@ pub fn provider_command(args: &GenericArgs) -> Result<()> {
         }
         Some("set") if args.args.len() >= 2 => provider_set_command(&args.args[1..]),
         _ => bail!(
-            "usage: claudex provider [info|use <INDEX|ID>|add <NAME> [FORMAT]|rename <INDEX|ID> <NAME>|remove <INDEX|ID>|set <INDEX|ID> [OPTIONS]]"
+            "usage: codeness provider [info|use <INDEX|ID>|add <NAME> [FORMAT]|rename <INDEX|ID> <NAME>|remove <INDEX|ID>|set <INDEX|ID> [OPTIONS]]"
         ),
     }
 }
@@ -5148,7 +5148,7 @@ fn doge_provider_command(args: &[String]) -> Result<()> {
             )
         }
         _ => bail!(
-            "usage: claudex provider [info|use <INDEX|ID>|add <NAME> [FORMAT]|             rename <INDEX|ID> <NAME>|remove <INDEX|ID>|set <INDEX|ID> [--name NAME]              [--format FORMAT] [--base-url URL] [--model MODEL]]"
+            "usage: codeness provider [info|use <INDEX|ID>|add <NAME> [FORMAT]|             rename <INDEX|ID> <NAME>|remove <INDEX|ID>|set <INDEX|ID> [--name NAME]              [--format FORMAT] [--base-url URL] [--model MODEL]]"
         ),
     }
 }
@@ -5160,7 +5160,7 @@ fn doge_provider_command(args: &[String]) -> Result<()> {
 /// provider can be edited without ever writing a credential to disk.
 fn provider_set_command(args: &[String]) -> Result<()> {
     let target = args.first().context(
-        "usage: claudex provider set <INDEX|ID> [--name NAME] [--format FORMAT] \
+        "usage: codeness provider set <INDEX|ID> [--name NAME] [--format FORMAT] \
          [--base-url URL] [--model MODEL] [--max-tokens N] [--api-key-env ENV]",
     )?;
     let mut name = None;
@@ -5241,7 +5241,7 @@ fn provider_set_command(args: &[String]) -> Result<()> {
         && api_key_env.is_none()
     {
         bail!(
-            "usage: claudex provider set <INDEX|ID> [--name NAME] [--format FORMAT] \
+            "usage: codeness provider set <INDEX|ID> [--name NAME] [--format FORMAT] \
              [--base-url URL] [--model MODEL] [--max-tokens N] [--api-key-env ENV]"
         );
     }
@@ -5392,7 +5392,7 @@ fn validate_api_key_env_name(value: &str) -> Result<()> {
 /// session pass it in without changing what a caller holding only a cwd sees.
 pub fn status_text_for_session(session: Option<&crate::session::Session>) -> Result<String> {
     let mut lines = vec![
-        format!("Claudex {}", env!("CARGO_PKG_VERSION")),
+        format!("CodeNess {}", env!("CARGO_PKG_VERSION")),
         format!("working directory: {}", std::env::current_dir()?.display()),
     ];
     if let Some(session) = session {
@@ -5426,7 +5426,7 @@ pub fn status_text_for_session(session: Option<&crate::session::Session>) -> Res
     Ok(lines.join("\n"))
 }
 
-/// The `claudex status` subcommand's report: a standalone invocation has no
+/// The `codeness status` subcommand's report: a standalone invocation has no
 /// live process session, so it describes the newest record for this directory.
 /// The in-session `/status` slash command must NOT use this — it passes its
 /// live `state.session` to [`status_text_for_session`] instead.
@@ -5439,7 +5439,7 @@ pub fn status_text() -> Result<String> {
 
 fn status_command(args: &GenericArgs) -> Result<()> {
     if !args.args.is_empty() {
-        bail!("usage: claudex status");
+        bail!("usage: codeness status");
     }
     println!("{}", status_text()?);
     Ok(())
@@ -5772,8 +5772,8 @@ pub fn memory_text(project: &std::path::Path) -> String {
     let mut candidates = Vec::new();
     if let Some(home) = home.as_deref() {
         candidates.extend([
-            home.join(".claudex/CLAUDE.md"),
-            home.join(".claudex/CLAUDE.local.md"),
+            home.join(".codeness/CLAUDE.md"),
+            home.join(".codeness/CLAUDE.local.md"),
             home.join(".claude/CLAUDE.md"),
             home.join(".claude/CLAUDE.local.md"),
         ]);
@@ -5786,14 +5786,14 @@ pub fn memory_text(project: &std::path::Path) -> String {
             "CLAUDE.local.md",
             ".claude/CLAUDE.md",
             ".claude/CLAUDE.local.md",
-            ".claudex/CLAUDE.md",
-            ".claudex/CLAUDE.local.md",
+            ".codeness/CLAUDE.md",
+            ".codeness/CLAUDE.local.md",
         ] {
             candidates.push(directory.join(relative));
         }
         for rules in [
             directory.join(".claude/rules"),
-            directory.join(".claudex/rules"),
+            directory.join(".codeness/rules"),
         ] {
             if let Ok(entries) = std::fs::read_dir(rules) {
                 candidates.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
@@ -5849,12 +5849,12 @@ pub fn memory_text(project: &std::path::Path) -> String {
 /// outside the Rust text CLI.
 pub fn hooks_text(project: &std::path::Path) -> Result<String> {
     let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("CLAUDEX_HOOKS_CONFIG") {
+    if let Some(path) = std::env::var_os("CODENESS_HOOKS_CONFIG") {
         candidates.push(std::path::PathBuf::from(path));
     }
-    candidates.push(project.join(".claudex/hooks.json"));
+    candidates.push(project.join(".codeness/hooks.json"));
     candidates.push(project.join(".claude/hooks.json"));
-    if let Some(config_dir) = std::env::var_os("CLAUDEX_CONFIG_DIR") {
+    if let Some(config_dir) = std::env::var_os("CODENESS_CONFIG_DIR") {
         candidates.push(std::path::PathBuf::from(config_dir).join("hooks.json"));
     }
 
@@ -5961,7 +5961,7 @@ fn permissions_command(
     // (`/permissions [args]`); this report takes none, so refuse extras as the
     // previous revision did rather than silently ignoring them.
     if !args.args.is_empty() {
-        bail!("usage: claudex permissions");
+        bail!("usage: codeness permissions");
     }
     let options = effective_policy_options()?;
     let plugin_dirs = crate::plugins::active_plugin_dirs(&options)?;
@@ -6122,14 +6122,14 @@ fn effort_command(args: &GenericArgs) -> Result<()> {
                 normalized.as_deref().unwrap_or("auto")
             );
         }
-        _ => bail!("usage: claudex effort [low|medium|high|max|auto]"),
+        _ => bail!("usage: codeness effort [low|medium|high|max|auto]"),
     }
     Ok(())
 }
 
 fn context_command(args: &GenericArgs, options: &Options) -> Result<()> {
     if !args.args.is_empty() {
-        bail!("usage: claudex context");
+        bail!("usage: codeness context");
     }
     let paths = crate::bootstrap::LifecyclePaths::resolve()?;
     let session = crate::session::SessionLocator::new(paths.data_dir)?
@@ -6143,7 +6143,7 @@ fn context_command(args: &GenericArgs, options: &Options) -> Result<()> {
 fn skills_command(args: &GenericArgs) -> Result<()> {
     // DELIBERATE, RECORDED DIVERGENCE — not fixed to parity.
     //
-    // Legacy has no `skills` subcommand at all: `claudex-legacy skills` is a
+    // Legacy has no `skills` subcommand at all: `codeness-legacy skills` is a
     // POSITIONAL PROMPT (measured — it starts a session whose prompt is the word
     // "skills"), and `skills --help` therefore prints the TOP-LEVEL help on
     // stdout at rc 0 (8491 bytes; `.loop/audit-2026-10-24/cli-parity.md`). This
@@ -6163,7 +6163,7 @@ fn skills_command(args: &GenericArgs) -> Result<()> {
         .is_some_and(|flag| matches!(flag.as_str(), "--help" | "-h" | "help"))
     {
         println!(
-            "Usage: claudex skills
+            "Usage: codeness skills
 
 List discovered skills with their settings source and loader provenance.
 
@@ -6174,7 +6174,7 @@ treated as a prompt) and the interactive menu is `/skills`.
         return Ok(());
     }
     if !args.args.is_empty() {
-        bail!("usage: claudex skills");
+        bail!("usage: codeness skills");
     }
     // The legacy `/skills` menu (`src/components/skills/SkillsMenu.tsx`) is a
     // provenance view: it filters on `loadedFrom` and groups on `source`, and
@@ -6206,7 +6206,7 @@ pub fn top_level_print_help() -> String {
 /// commander (`bun run ./src/bootstrap-entry.ts <verb> --help` from a checkout
 /// with installed dependencies, rc 0, stdout only) and reproduced here with the
 /// one token legacy's `Usage:` line cannot share with this CLI: legacy's program
-/// name is `claudex-legacy` (`src/main.tsx:974`), this CLI's is `claudex`, so
+/// name is `codeness-legacy` (`src/main.tsx:974`), this CLI's is `codeness`, so
 /// every block is legacy's bytes minus 7 bytes of that substitution — the same
 /// delta and the same reasoning the `mcp`/`auth` goldens record
 /// (`rust/commands.rs` `mcp_command`, `tests/cli_fixture.rs` `AUTH_*_HELP`).
@@ -6275,7 +6275,7 @@ pub fn subcommand_help_text(name: &str, args: &GenericArgs) -> Option<&'static s
         // asserts `upgrade --help` equals `update --help`.
         "update" => UPDATE_HELP,
         // Nine Rust-only verbs. These are NOT legacy bytes: legacy has no
-        // top-level subcommand for any of them (`claudex-legacy <verb> --help`
+        // top-level subcommand for any of them (`codeness-legacy <verb> --help`
         // answers its unknown-command fallback — 8491 B of TOP-LEVEL help,
         // identical for all nine and for a control verb that exists nowhere;
         // `.loop/r55c-verbs/MANIFEST.txt`). So the text below is written to
@@ -6295,7 +6295,7 @@ pub fn subcommand_help_text(name: &str, args: &GenericArgs) -> Option<&'static s
         "session" => SESSION_HELP,
         "worktree" => WORKTREE_HELP,
         // Ten legacy-NAMED verbs that the legacy build used for parity does not
-        // register: measured 2026-11-04, `claudex-legacy <verb> --help` answers
+        // register: measured 2026-11-04, `codeness-legacy <verb> --help` answers
         // the 8491-byte TOP-LEVEL help for each of these and for a control verb
         // (`zzz-not-a-verb`). So, exactly like the nine extension verbs above,
         // there are no legacy bytes to be equal to; each block below describes
@@ -6344,7 +6344,7 @@ pub fn subcommand_help_text(name: &str, args: &GenericArgs) -> Option<&'static s
     None
 }
 
-const AGENTS_HELP: &str = "Usage: claudex agents [options]
+const AGENTS_HELP: &str = "Usage: codeness agents [options]
 
 List configured agents
 
@@ -6354,7 +6354,7 @@ Options:
                                (user, project, local).
 ";
 
-const DOCTOR_HELP: &str = "Usage: claudex doctor [options]
+const DOCTOR_HELP: &str = "Usage: codeness doctor [options]
 
 Check the health of your Claude Code auto-updater. Note: The workspace trust
 dialog is skipped and stdio servers from .mcp.json are spawned for health
@@ -6364,7 +6364,7 @@ Options:
   -h, --help  Display help for command
 ";
 
-const INSTALL_HELP: &str = "Usage: claudex install [options] [target]
+const INSTALL_HELP: &str = "Usage: codeness install [options] [target]
 
 Install Claude Code native build. Use [target] to specify version (stable,
 latest, or specific version)
@@ -6374,7 +6374,7 @@ Options:
   -h, --help  Display help for command
 ";
 
-const SETUP_TOKEN_HELP: &str = "Usage: claudex setup-token [options]
+const SETUP_TOKEN_HELP: &str = "Usage: codeness setup-token [options]
 
 Set up a long-lived authentication token (requires Claude subscription)
 
@@ -6382,7 +6382,7 @@ Options:
   -h, --help  Display help for command
 ";
 
-const UPDATE_HELP: &str = "Usage: claudex update|upgrade [options]
+const UPDATE_HELP: &str = "Usage: codeness update|upgrade [options]
 
 Check for updates and install if available
 
@@ -6400,10 +6400,10 @@ Options:
 // The `Options:` block lists `-h, --help` because the renderer here, not clap, now
 // answers both spellings — `subcommand_help_text` scans args for exactly those two
 // tokens. The bare word `help` is deliberately absent: for these verbs it is a
-// positional, and the handlers refuse it (`status extra` → `usage: claudex status`
+// positional, and the handlers refuse it (`status extra` → `usage: codeness status`
 // at rc 1, measured), which is what the fixture pins.
 
-const STATUS_HELP: &str = "Usage: claudex status
+const STATUS_HELP: &str = "Usage: codeness status
 
 Report the CLI version, working directory, the most recent Rust-native session for
 this directory, and the current provider (rust/commands.rs::status_command).
@@ -6411,11 +6411,11 @@ this directory, and the current provider (rust/commands.rs::status_command).
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `status`
+This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `status`
 subcommand, only the interactive `/status` command (src/commands/status/index.ts).
 ";
 
-const CONTEXT_HELP: &str = "Usage: claudex context
+const CONTEXT_HELP: &str = "Usage: codeness context
 
 Print a token-and-message breakdown and the per-category context-window panel for
 the most recent Rust-native session for this working directory
@@ -6430,11 +6430,11 @@ renderer hides those rows.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `context`
+This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `context`
 subcommand, only the interactive `/context` command (src/commands/context/index.ts).
 ";
 
-const PERMISSIONS_HELP: &str = "Usage: claudex permissions
+const PERMISSIONS_HELP: &str = "Usage: codeness permissions
 
 Print the permission policy this invocation would resolve: first its SHAPE with
 counts (the read/write/process baselines, plan mode, the dont-ask state, and how many
@@ -6456,12 +6456,12 @@ and do.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: legacy Claude Code has no
+This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no
 `permissions` subcommand, only the interactive `/permissions` command
 (src/commands/permissions/index.ts).
 ";
 
-const EFFORT_HELP: &str = "Usage: claudex effort [low|medium|high|max|auto]
+const EFFORT_HELP: &str = "Usage: codeness effort [low|medium|high|max|auto]
 
 With no argument, explain how to set effort. With one, echo the normalised effort
 override (rust/commands.rs::effort_command). This only reports the override; to
@@ -6471,11 +6471,11 @@ apply it for a real request use `--effort LEVEL` on the top-level command, or
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `effort`
+This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `effort`
 subcommand, only the interactive `/effort` command (src/commands/effort/index.ts).
 ";
 
-const ADD_MODEL_HELP: &str = "Usage: claudex add-model [PROVIDER_INDEX] <MODEL_ID>
+const ADD_MODEL_HELP: &str = "Usage: codeness add-model [PROVIDER_INDEX] <MODEL_ID>
 
 Append MODEL_ID to the saved-model list of a configured provider
 (rust/commands.rs::provider_model_command). PROVIDER_INDEX is 1-based, a leading `#`
@@ -6487,12 +6487,12 @@ it, and writes the Rust config file.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `add-model`
+This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `add-model`
 subcommand, only the interactive `/add-model` command
 (src/commands/add-model/index.ts).
 ";
 
-const REMOVE_MODEL_HELP: &str = "Usage: claudex remove-model [PROVIDER_INDEX] <MODEL_ID>
+const REMOVE_MODEL_HELP: &str = "Usage: codeness remove-model [PROVIDER_INDEX] <MODEL_ID>
 
 Remove MODEL_ID from the saved-model list of a configured provider
 (rust/commands.rs::provider_model_command). PROVIDER_INDEX is 1-based, a leading `#`
@@ -6504,29 +6504,29 @@ list it, and writes the Rust config file.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: legacy Claude Code has no
+This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no
 `remove-model` subcommand, only the interactive `/remove-model` command
 (src/commands/remove-model/index.ts).
 ";
 
-const CONFIG_HELP: &str = "Usage: claudex config [show|path]
+const CONFIG_HELP: &str = "Usage: codeness config [show|path]
 
 `show` (the default; `details` and `--show` are accepted spellings of it) prints the
 resolved configuration directory, the config file path, whether that file exists,
 and then a fixed allowlist of scalar keys (api_format, base_url, model, max_tokens,
 current_provider_id) plus each provider's id and format
 (rust/commands.rs::config_command, print_safe_config_values). `path` prints just the
-file path. The directory honours CLAUDEX_CONFIG_DIR. There is no subcommand for
+file path. The directory honours CODENESS_CONFIG_DIR. There is no subcommand for
 writing a setting — edit the JSON, or use the interactive `/config`.
 
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `config`
+This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `config`
 subcommand, only the interactive `/config` command (src/commands/config/index.ts).
 ";
 
-const SESSION_HELP: &str = "Usage: claudex session [VERB ...]
+const SESSION_HELP: &str = "Usage: codeness session [VERB ...]
 
 Inspect and edit persisted Rust-native sessions:
   list [--dir PATH] [--limit N] [--offset N]
@@ -6541,14 +6541,14 @@ Inspect and edit persisted Rust-native sessions:
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: legacy Claude Code has no `session`
+This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no `session`
 subcommand, only the interactive `/session` command (src/commands/session/index.ts).
 ";
 
-const WORKTREE_HELP: &str = "Usage: claudex worktree create NAME [REPOSITORY]
-       claudex worktree remove PATH
-       claudex worktree list
-       claudex worktree status
+const WORKTREE_HELP: &str = "Usage: codeness worktree create NAME [REPOSITORY]
+       codeness worktree remove PATH
+       codeness worktree list
+       codeness worktree status
 
 Create or remove a git worktree for use as an isolated working directory
 (rust/commands.rs::worktree_command). `create` takes the repository from
@@ -6560,27 +6560,27 @@ prints the repository and worktree directory. Any other shape prints that usage 
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension with no legacy counterpart at all:
+This subcommand is a CodeNess (Rust) extension with no legacy counterpart at all:
 legacy Claude Code has neither a `worktree` subcommand nor a `/worktree` command.
 ";
 
 // The ten blocks below are NOT legacy captures, for the same measured reason as
 // the nine extension verbs above: the legacy build used for parity does not
-// register any of these names, so `claudex-legacy <verb> --help` answers the
+// register any of these names, so `codeness-legacy <verb> --help` answers the
 // 8491-byte top-level help (the same fallback a control verb gets). Each block
 // describes this CLI's own implementation, taken from the handler it names, and
 // each says in its last line what legacy's runnable build does instead. The
 // `-h, --help` row is rendered by `subcommand_help_text`, not clap, because
 // these variants carry `disable_help_flag` in `rust/cli_args.rs`.
 
-const SERVER_HELP: &str = "Usage: claudex server create <URL> [--auth-token TOKEN] [--cwd PATH]
+const SERVER_HELP: &str = "Usage: codeness server create <URL> [--auth-token TOKEN] [--cwd PATH]
                                [--dangerously-skip-permissions]
-       claudex server connect <WS_URL|cc+unix://SOCKET|SESSION_ID> <PROMPT>
+       codeness server connect <WS_URL|cc+unix://SOCKET|SESSION_ID> <PROMPT>
                               [--auth-token TOKEN] [--dangerously-skip-permissions]
-       claudex server list
-       claudex server forget <SESSION_ID>
+       codeness server list
+       codeness server forget <SESSION_ID>
 
-Manage direct-connect sessions against a claudex server (rust/commands.rs,
+Manage direct-connect sessions against a codeness server (rust/commands.rs,
 server_command). `create` POSTs to <URL>/sessions, requires an http(s) URL with
 no embedded credentials and an existing --cwd directory (default: the current
 directory), and records the returned session_id/ws_url in the local server
@@ -6593,18 +6593,18 @@ CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_AUTH_TOKEN, else the config's oauth.json.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: the legacy build used for parity
-does not register `server` -- `claudex-legacy server --help` answers the
+This subcommand is a CodeNess (Rust) extension: the legacy build used for parity
+does not register `server` -- `codeness-legacy server --help` answers the
 top-level help (8491 bytes, measured). This text describes the Rust implementation.
 ";
 
-const SSH_HELP: &str = "Usage: claudex ssh <HOST> [DIR] -p <PROMPT> [--model MODEL]
+const SSH_HELP: &str = "Usage: codeness ssh <HOST> [DIR] -p <PROMPT> [--model MODEL]
        [--resume VALUE] [--permission-mode MODE] [--continue|-c]
        [--dangerously-skip-permissions]
 
-Run `claudex -p PROMPT` on HOST through the system ssh client
+Run `codeness -p PROMPT` on HOST through the system ssh client
 (rust/commands.rs, ssh_command), optionally after `cd DIR`. --model, --resume
-and --permission-mode are forwarded to the remote claudex together with
+and --permission-mode are forwarded to the remote codeness together with
 --continue/-c and --dangerously-skip-permissions. HOST and DIR are validated
 before the spawn: HOST may not contain whitespace, quotes, or control
 characters, and DIR must be nonempty and NUL-free. Interactive ssh mode is not
@@ -6613,12 +6613,12 @@ migrated, so -p is required.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: the legacy build used for parity
-does not register `ssh` -- `claudex-legacy ssh --help` answers the top-level
+This subcommand is a CodeNess (Rust) extension: the legacy build used for parity
+does not register `ssh` -- `codeness-legacy ssh --help` answers the top-level
 help (8491 bytes, measured). This text describes the Rust implementation.
 ";
 
-const OPEN_HELP: &str = "Usage: claudex open <cc://|http(s)://|ws(s)://|cc+unix://...> -p <PROMPT>
+const OPEN_HELP: &str = "Usage: codeness open <cc://|http(s)://|ws(s)://|cc+unix://...> -p <PROMPT>
        [--auth-token TOKEN] [--output-format text]
        [--dangerously-skip-permissions]
 
@@ -6633,12 +6633,13 @@ required; interactive mode is not migrated.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: the legacy build used for parity
-does not register `open` -- `claudex-legacy open --help` answers the top-level
+This subcommand is a CodeNess (Rust) extension: the legacy build used for parity
+does not register `open` -- `codeness-legacy open --help` answers the top-level
 help (8491 bytes, measured). This text describes the Rust implementation.
 ";
 
-const AUTO_MODE_HELP: &str = "Usage: claudex auto-mode <defaults|config|critique [--model <MODEL>]>
+const AUTO_MODE_HELP: &str =
+    "Usage: codeness auto-mode <defaults|config|critique [--model <MODEL>]>
 
 Inspect the auto-mode classifier rules (rust/auto_mode.rs).
   defaults  print the built-in default rule set as JSON.
@@ -6653,59 +6654,59 @@ unknown subcommand.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: the legacy build used for parity
-does not register `auto-mode` -- `claudex-legacy auto-mode --help` answers the
+This subcommand is a CodeNess (Rust) extension: the legacy build used for parity
+does not register `auto-mode` -- `codeness-legacy auto-mode --help` answers the
 top-level help (8491 bytes, measured). This text describes the Rust implementation.
 ";
 
-const UP_HELP: &str = "Usage: claudex up
+const UP_HELP: &str = "Usage: codeness up
 
 Reserved verb. The `up` (alias `rollback`) service is not implemented in this
-build: invoking it exits 1 with `claudex: Claudex up service is unavailable in
+build: invoking it exits 1 with `codeness: CodeNess up service is unavailable in
 this build` (rust/commands.rs, service_notice).
 
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension placeholder: the legacy build used
+This subcommand is a CodeNess (Rust) extension placeholder: the legacy build used
 for parity registers neither `up` nor `rollback` -- both --help spellings answer
 the top-level help (8491 bytes, measured) -- and the Rust handler is a refusal,
 so there are no legacy bytes to match.
 ";
 
-const LOG_HELP: &str = "Usage: claudex log
+const LOG_HELP: &str = "Usage: codeness log
 
 Reserved verb. The `log` service is not implemented in this build: invoking it
-exits 1 with `claudex: Claudex log service is unavailable in this build`
+exits 1 with `codeness: CodeNess log service is unavailable in this build`
 (rust/commands.rs, service_notice).
 
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension placeholder: the legacy build used
-for parity does not register `log` -- `claudex-legacy log --help` answers the
+This subcommand is a CodeNess (Rust) extension placeholder: the legacy build used
+for parity does not register `log` -- `codeness-legacy log --help` answers the
 top-level help (8491 bytes, measured) -- and the Rust handler is a refusal, so
 there are no legacy bytes to match.
 ";
 
-const ERROR_HELP: &str = "Usage: claudex error
+const ERROR_HELP: &str = "Usage: codeness error
 
 Reserved verb. The `error` service is not implemented in this build: invoking it
-exits 1 with `claudex: Claudex error service is unavailable in this build`
+exits 1 with `codeness: CodeNess error service is unavailable in this build`
 (rust/commands.rs, service_notice).
 
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension placeholder: the legacy build used
-for parity does not register `error` -- `claudex-legacy error --help` answers the
+This subcommand is a CodeNess (Rust) extension placeholder: the legacy build used
+for parity does not register `error` -- `codeness-legacy error --help` answers the
 top-level help (8491 bytes, measured) -- and the Rust handler is a refusal, so
 there are no legacy bytes to match.
 ";
 
-const EXPORT_HELP: &str = "Usage: claudex export [OUTPUT]
-       claudex export SESSION_ID OUTPUT
-       claudex export [--session SESSION_ID] [--output PATH | --stdout] [--json]
+const EXPORT_HELP: &str = "Usage: codeness export [OUTPUT]
+       codeness export SESSION_ID OUTPUT
+       codeness export [--session SESSION_ID] [--output PATH | --stdout] [--json]
 
 Render a Rust-native session as text and write it to a file, or print it with
 --stdout (rust/commands.rs, export_command). With no SESSION_ID it uses the most
@@ -6717,27 +6718,27 @@ cannot be combined.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: the legacy build used for parity
-does not register `export` -- `claudex-legacy export --help` answers the
+This subcommand is a CodeNess (Rust) extension: the legacy build used for parity
+does not register `export` -- `codeness-legacy export --help` answers the
 top-level help (8491 bytes, measured). This text describes the Rust implementation.
 ";
 
-const TASK_HELP: &str = "Usage: claudex task
+const TASK_HELP: &str = "Usage: codeness task
 
 Reserved verb. The `task` service is not implemented in this build: invoking it
-exits 1 with `claudex: Claudex task service is unavailable in this build`
+exits 1 with `codeness: CodeNess task service is unavailable in this build`
 (rust/commands.rs, service_notice).
 
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension placeholder: the legacy build used
-for parity does not register `task` -- `claudex-legacy task --help` answers the
+This subcommand is a CodeNess (Rust) extension placeholder: the legacy build used
+for parity does not register `task` -- `codeness-legacy task --help` answers the
 top-level help (8491 bytes, measured) -- and the Rust handler is a refusal, so
 there are no legacy bytes to match.
 ";
 
-const COMPLETION_HELP: &str = "Usage: claudex completion [bash|zsh|fish|powershell]
+const COMPLETION_HELP: &str = "Usage: codeness completion [bash|zsh|fish|powershell]
 
 Print a shell completion script for the named shell (default: bash) covering
 the commands and flags this build advertises (rust/commands.rs,
@@ -6747,8 +6748,8 @@ refused with the same usage line.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: the legacy build used for parity
-does not register `completion` -- `claudex-legacy completion --help` answers the
+This subcommand is a CodeNess (Rust) extension: the legacy build used for parity
+does not register `completion` -- `codeness-legacy completion --help` answers the
 top-level help (8491 bytes, measured). This text describes the Rust implementation.
 ";
 
@@ -6761,14 +6762,14 @@ top-level help (8491 bytes, measured). This text describes the Rust implementati
 // `set` sub-verb writes non-secret fields only (never a credential); `compact`
 // asks the provider for a summary and is not a local-only operation.
 
-const PROVIDER_HELP: &str = "Usage: claudex provider
-       claudex provider list
-       claudex provider info
-       claudex provider use <INDEX|ID>
-       claudex provider add <NAME> [FORMAT]
-       claudex provider rename <INDEX|ID> <NAME>
-       claudex provider remove <INDEX|ID>
-       claudex provider set <INDEX|ID> [--name NAME] [--format FORMAT] [--base-url URL]
+const PROVIDER_HELP: &str = "Usage: codeness provider
+       codeness provider list
+       codeness provider info
+       codeness provider use <INDEX|ID>
+       codeness provider add <NAME> [FORMAT]
+       codeness provider rename <INDEX|ID> <NAME>
+       codeness provider remove <INDEX|ID>
+       codeness provider set <INDEX|ID> [--name NAME] [--format FORMAT] [--base-url URL]
                             [--model MODEL] [--max-tokens N] [--api-key-env ENV]
 
 List, inspect and edit the configured API providers
@@ -6789,12 +6790,12 @@ and are refused (`Doge provider edits are not migrated`) against a Doge catalog.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: legacy Claude Code has no
+This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no
 `provider` subcommand, only the interactive `/provider` command
 (src/commands/provider/index.ts).
 ";
 
-const COMPACT_HELP: &str = "Usage: claudex compact [INSTRUCTIONS]
+const COMPACT_HELP: &str = "Usage: codeness compact [INSTRUCTIONS]
 
 Compact the most recent Rust-native session for this working directory:
 summarize the conversation up to the current boundary with the configured
@@ -6808,7 +6809,7 @@ on success.
 Options:
   -h, --help  Show help for this command
 
-This subcommand is a Claudex (Rust) extension: legacy Claude Code has no
+This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no
 `compact` subcommand, only the interactive `/compact` command
 (src/commands/compact/index.ts).
 ";
@@ -6818,7 +6819,7 @@ const REMOTE_HELP: &str = "\nRemote Control - Connect your local environment to 
 pub fn provider_model_command(args: &GenericArgs, add: bool) -> Result<()> {
     if args.args.is_empty() {
         bail!(
-            "usage: claudex {} [PROVIDER_INDEX] <MODEL_ID>",
+            "usage: codeness {} [PROVIDER_INDEX] <MODEL_ID>",
             if add { "add-model" } else { "remove-model" }
         );
     }
@@ -6849,7 +6850,7 @@ pub fn provider_model_command(args: &GenericArgs, add: bool) -> Result<()> {
     let model = args.args[model_start..].join(" ").trim().to_owned();
     if model.is_empty() {
         bail!(
-            "usage: claudex {} [PROVIDER_INDEX] <MODEL_ID>",
+            "usage: codeness {} [PROVIDER_INDEX] <MODEL_ID>",
             if add { "add-model" } else { "remove-model" }
         );
     }
@@ -6954,17 +6955,17 @@ pub fn provider_model_command(args: &GenericArgs, add: bool) -> Result<()> {
 }
 
 fn rust_config_file_path() -> Result<std::path::PathBuf> {
-    let dir = std::env::var_os("CLAUDEX_CONFIG_DIR")
+    let dir = std::env::var_os("CODENESS_CONFIG_DIR")
         .map(std::path::PathBuf::from)
         .or_else(crate::config::home_dir)
         .map(|path| {
-            if std::env::var_os("CLAUDEX_CONFIG_DIR").is_some() {
+            if std::env::var_os("CODENESS_CONFIG_DIR").is_some() {
                 path
             } else {
-                path.join(".claudex")
+                path.join(".codeness")
             }
         })
-        .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?;
+        .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?;
     Ok(dir.join("config.json"))
 }
 
@@ -7030,15 +7031,15 @@ fn sanitize_provider_id(name: &str) -> String {
     if id.is_empty() { "custom".into() } else { id }
 }
 
-/// Usage text for `claudex session`, shared by the missing-sub-command case and
+/// Usage text for `codeness session`, shared by the missing-sub-command case and
 /// the unknown-action fallthrough so the two can never drift apart.
-const SESSION_USAGE: &str = "usage: claudex session [list [--dir PATH] [--limit N] [--offset N]|messages SESSION_ID [--limit N] [--offset N] [--include-system]|search <QUERY>|show <SESSION_ID>|rename <SESSION_ID> <NAME>|tag <SESSION_ID> <TAG>|rewind <SESSION_ID> <MESSAGE_COUNT>]";
+const SESSION_USAGE: &str = "usage: codeness session [list [--dir PATH] [--limit N] [--offset N]|messages SESSION_ID [--limit N] [--offset N] [--include-system]|search <QUERY>|show <SESSION_ID>|rename <SESSION_ID> <NAME>|tag <SESSION_ID> <TAG>|rewind <SESSION_ID> <MESSAGE_COUNT>]";
 
 fn session_command(args: &GenericArgs) -> Result<()> {
     // The action is required, not defaulted. Every branch below slices
     // `[1..]` off `args`, so `unwrap_or("list")` here handed
     // `session_list_command` a slice taken from an empty `Vec` and aborted the
-    // process: `claudex session` with no sub-command died with
+    // process: `codeness session` with no sub-command died with
     // `range start index 1 out of range for slice of length 0` at the
     // `session_list_command` call and exit code 101 — a panic, where the
     // adjacent `messages` arm already answers a missing argument with a usage
@@ -7239,12 +7240,12 @@ fn session_messages_command(args: &[String], store: &crate::session::SessionStor
     let id = args
         .first()
         .context(
-            "usage: claudex session messages SESSION_ID [--limit N] [--offset N] [--include-system]",
+            "usage: codeness session messages SESSION_ID [--limit N] [--offset N] [--include-system]",
         )?
         .clone();
     if id.starts_with('-') {
         bail!(
-            "usage: claudex session messages SESSION_ID [--limit N] [--offset N] [--include-system]"
+            "usage: codeness session messages SESSION_ID [--limit N] [--offset N] [--include-system]"
         );
     }
     let mut limit = None;
@@ -7550,7 +7551,7 @@ fn worktree_command(args: &GenericArgs) -> Result<()> {
                 None => false,
                 Some("--force") => true,
                 Some(other) => {
-                    bail!("usage: claudex worktree rm <NAME> [--force] (unknown option {other})")
+                    bail!("usage: codeness worktree rm <NAME> [--force] (unknown option {other})")
                 }
             };
             let worktree = crate::lifecycle::remove_worktree(&repository, &args.args[1], force)?;
@@ -7605,7 +7606,7 @@ fn worktree_command(args: &GenericArgs) -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "usage: claudex worktree create <NAME> [REPOSITORY] | worktree add <NAME> | worktree remove <PATH> | worktree rm <NAME> [--force] | worktree list | worktree status"
+            "usage: codeness worktree create <NAME> [REPOSITORY] | worktree add <NAME> | worktree remove <PATH> | worktree rm <NAME> [--force] | worktree list | worktree status"
         ),
     }
 }
@@ -7634,7 +7635,7 @@ fn workspace_command(args: &GenericArgs) -> Result<()> {
 }
 
 fn workspace_list() -> Result<()> {
-    let config_home = crate::config::claudex_home()
+    let config_home = crate::config::codeness_home()
         .ok_or_else(|| anyhow::anyhow!("could not determine config directory"))?;
 
     let manager = match crate::workspaces::get_workspace_manager() {
@@ -7688,7 +7689,7 @@ fn workspace_create(args: &[String]) -> Result<()> {
     let path = std::path::PathBuf::from(&args[1]);
     let template = args.get(2).cloned();
 
-    let config_home = crate::config::claudex_home()
+    let config_home = crate::config::codeness_home()
         .ok_or_else(|| anyhow::anyhow!("could not determine config directory"))?;
 
     let manager = match crate::workspaces::get_workspace_manager() {
@@ -7882,7 +7883,7 @@ fn server_command(args: &GenericArgs) -> Result<()> {
         Some("connect") => return server_connect(args),
         _ => {
             bail!(
-                "usage: claudex server create <URL> [--auth-token TOKEN] [--cwd PATH] | server connect <WS_URL|cc+unix://SOCKET> <PROMPT> | server list | server forget <SESSION_ID>"
+                "usage: codeness server create <URL> [--auth-token TOKEN] [--cwd PATH] | server connect <WS_URL|cc+unix://SOCKET> <PROMPT> | server list | server forget <SESSION_ID>"
             )
         }
     }
@@ -7911,7 +7912,7 @@ fn server_command(args: &GenericArgs) -> Result<()> {
             "--dangerously-skip-permissions" => skip_permissions = true,
             value if value.starts_with('-') => bail!("unknown server option {value}"),
             value if url.is_none() => url = Some(value.to_owned()),
-            _ => bail!("usage: claudex server create <URL> [--auth-token TOKEN] [--cwd PATH]"),
+            _ => bail!("usage: codeness server create <URL> [--auth-token TOKEN] [--cwd PATH]"),
         }
         index += 1;
     }
@@ -8056,11 +8057,11 @@ fn read_oauth_credential_record(config_home: &Path) -> Result<serde_json::Value>
         &path,
         MAX_STORED_OAUTH_BYTES,
         "OAuth credentials",
-        "run `claudex auth login` to replace the file",
+        "run `codeness auth login` to replace the file",
     )?;
     serde_json::from_slice(&contents).with_context(|| {
         format!(
-            "invalid OAuth credentials {}; run `claudex auth login` to replace the file",
+            "invalid OAuth credentials {}; run `codeness auth login` to replace the file",
             path.display()
         )
     })
@@ -8076,7 +8077,7 @@ fn optional_oauth_credential_record(config_home: &Path) -> Result<Option<serde_j
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| {
             format!(
-                "could not inspect OAuth credentials {}; run `claudex auth login` to replace the file",
+                "could not inspect OAuth credentials {}; run `codeness auth login` to replace the file",
                 path.display()
             )
         }),
@@ -8090,9 +8091,9 @@ fn rust_bearer_token() -> Result<Option<String>> {
     if let Some(token) = environment {
         return Ok((!token.trim().is_empty()).then_some(token));
     }
-    let Some(root) = std::env::var_os("CLAUDEX_CONFIG_DIR")
+    let Some(root) = std::env::var_os("CODENESS_CONFIG_DIR")
         .map(std::path::PathBuf::from)
-        .or_else(|| crate::config::home_dir().map(|path| path.join(".claudex")))
+        .or_else(|| crate::config::home_dir().map(|path| path.join(".codeness")))
     else {
         return Ok(None);
     };
@@ -8165,11 +8166,11 @@ fn open_command(args: &GenericArgs) -> Result<()> {
         index += 1;
     }
     if output_format != "text" {
-        bail!("claudex open currently supports only --output-format text");
+        bail!("codeness open currently supports only --output-format text");
     }
-    let target = target.context("usage: claudex open <cc://URL> -p <PROMPT>")?;
+    let target = target.context("usage: codeness open <cc://URL> -p <PROMPT>")?;
     if prompt.is_empty() {
-        bail!("claudex open requires a headless prompt with -p");
+        bail!("codeness open requires a headless prompt with -p");
     }
     if target.starts_with("cc+unix://") {
         let (socket_path, embedded_token) = normalize_unix_open_target(&target)?;
@@ -8271,22 +8272,22 @@ const COMPLETION_ZSH_FLAGS: &str = "'--help[Show help]' '--version[Show version]
       '--effort[Set reasoning effort]' '--thinking[Set thinking mode]' '--max-turns[Limit tool turns]'";
 
 /// CLI flag entries for the generated fish completion.
-const COMPLETION_FISH_FLAGS: &str = "complete -c claudex -l help -d 'Show help'
-complete -c claudex -l version -d 'Show version'
-complete -c claudex -l print -s p -d 'Print one response and exit'
-complete -c claudex -l model -d 'Select model'
-complete -c claudex -l resume -s r -d 'Resume a Rust session'
-complete -c claudex -l continue -s c -d 'Continue the latest Rust session'
-complete -c claudex -l effort -d 'Set reasoning effort'
-complete -c claudex -l thinking -d 'Set thinking mode'
-complete -c claudex -l max-turns -d 'Limit tool turns'
+const COMPLETION_FISH_FLAGS: &str = "complete -c codeness -l help -d 'Show help'
+complete -c codeness -l version -d 'Show version'
+complete -c codeness -l print -s p -d 'Print one response and exit'
+complete -c codeness -l model -d 'Select model'
+complete -c codeness -l resume -s r -d 'Resume a Rust session'
+complete -c codeness -l continue -s c -d 'Continue the latest Rust session'
+complete -c codeness -l effort -d 'Set reasoning effort'
+complete -c codeness -l thinking -d 'Set thinking mode'
+complete -c codeness -l max-turns -d 'Limit tool turns'
 ";
 
 /// One command offered by a generated completion script.
 ///
 /// `description` is `None` when nothing in the code describes the name: a CLI
 /// subcommand whose clap variant declares no help text, which is every one of
-/// them today (see `claudex --help`, where each subcommand's column is empty).
+/// them today (see `codeness --help`, where each subcommand's column is empty).
 /// Such an entry is offered bare rather than with invented wording, because a
 /// hand-typed label is exactly the second copy of the list that let five zsh
 /// labels go stale before commit 7dc3cf0.
@@ -8297,13 +8298,13 @@ struct CompletionEntry {
 }
 
 /// The completion labels of the two namespaces a shell can complete: the CLI
-/// subcommands clap accepts (`claudex <name>`) and the slash commands
+/// subcommands clap accepts (`codeness <name>`) and the slash commands
 /// [`crate::command_registry`] advertises (`/name` inside the REPL).
 ///
 /// They are not the same set, and the hand-typed lists this replaced silently
 /// mixed them: `mcp`, `server`, `ssh`, `worktree`, `completion` and friends are
 /// CLI subcommands the registry does not know, while `memory`, `cost`, `theme`
-/// and friends are slash commands clap does not accept (`claudex memory` is
+/// and friends are slash commands clap does not accept (`codeness memory` is
 /// parsed as a prompt, not as a subcommand). Offering both is what the previous
 /// script did and what shells expect from a single word list; the source of
 /// every name is now code, so neither half can drift from it.
@@ -8316,7 +8317,7 @@ fn completion_entries() -> Vec<CompletionEntry> {
             // `lookup` resolves an alias to its canonical spec. The label is
             // taken only for the canonical name: an alias like `remote` shares
             // its spelling with a CLI subcommand, and printing `/session`'s
-            // description against it would tell the user that `claudex remote`
+            // description against it would tell the user that `codeness remote`
             // does something the CLI subcommand does not do.
             let (spec, availability) = match crate::command_registry::lookup(name) {
                 Some(result) => result,
@@ -8429,12 +8430,12 @@ fn completion_script_from(shell: &str, entries: &[CompletionEntry]) -> Result<St
                 .collect::<Vec<_>>()
                 .join(" ");
             format!(
-                r#"_claudex_complete() {{
+                r#"_codeness_complete() {{
     local cur="${{COMP_WORDS[COMP_CWORD]}}"
     local commands="{names}"
     COMPREPLY=( $(compgen -W "$commands {COMPLETION_BASH_FLAGS}" -- "$cur") )
 }}
-complete -F _claudex_complete claudex
+complete -F _codeness_complete codeness
 "#
             )
         }
@@ -8452,11 +8453,11 @@ complete -F _claudex_complete claudex
             body.push_str(" \\\n      ");
             body.push_str(COMPLETION_ZSH_FLAGS);
             format!(
-                "#compdef claudex
+                "#compdef codeness
 _arguments '*: :->args'
 case $state in
   args)
-    _values 'claudex command' \\
+    _values 'codeness command' \\
       {body}
     ;;
 esac
@@ -8478,7 +8479,10 @@ esac
                 .map(|entry| entry.name.as_str())
                 .collect::<Vec<_>>();
             if !bare.is_empty() {
-                script.push_str(&format!("complete -c claudex -f -a '{}'\n", bare.join(" ")));
+                script.push_str(&format!(
+                    "complete -c codeness -f -a '{}'\n",
+                    bare.join(" ")
+                ));
             }
             // `-d` is only emitted where the registry actually describes the
             // command, so a bare CLI subcommand stays bare instead of gaining a
@@ -8491,7 +8495,7 @@ esac
             }) {
                 let (name, description) = entry;
                 script.push_str(&format!(
-                    "complete -c claudex -f -a {} -d {}\n",
+                    "complete -c codeness -f -a {} -d {}\n",
                     quote_fish(name),
                     quote_fish(description)
                 ));
@@ -8506,10 +8510,10 @@ esac
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
-                "$claudexCommands = @({names})
-Register-ArgumentCompleter -Native -CommandName claudex -ScriptBlock {{
+                "$codenessCommands = @({names})
+Register-ArgumentCompleter -Native -CommandName codeness -ScriptBlock {{
     param($wordToComplete, $commandAst, $cursorPosition)
-    $claudexCommands | Where-Object {{ $_ -like \"$wordToComplete*\" }} |
+    $codenessCommands | Where-Object {{ $_ -like \"$wordToComplete*\" }} |
         ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}
 }}
 "
@@ -8522,7 +8526,7 @@ Register-ArgumentCompleter -Native -CommandName claudex -ScriptBlock {{
 
 fn completion_command(args: &GenericArgs) -> Result<()> {
     if args.args.len() > 1 {
-        bail!("usage: claudex completion [bash|zsh|fish|powershell]");
+        bail!("usage: codeness completion [bash|zsh|fish|powershell]");
     }
     let shell = args
         .args
@@ -8625,7 +8629,7 @@ mod completion_tests {
                     ),
                 )),
                 None if is_command_name(&literal) => found.push((literal, None)),
-                // `_values 'claudex command'`, `'*: :->args'` and the flag specs
+                // `_values 'codeness command'`, `'*: :->args'` and the flag specs
                 // are not command entries.
                 _ => {}
             }
@@ -8666,7 +8670,7 @@ mod completion_tests {
             }
             "powershell" | "pwsh" => {
                 let list = script
-                    .split("$claudexCommands = @(")
+                    .split("$codenessCommands = @(")
                     .nth(1)
                     .and_then(|rest| rest.split(")\n").next())
                     .expect("powershell script declares its command array");
@@ -8962,7 +8966,7 @@ fn service_notice(name: &str, args: &GenericArgs) -> Result<()> {
                 args: args.args[1..].to_vec(),
             })
         }
-        // `claudex update` (`src/cli/update.ts`, `src/main.tsx:4368`). The port
+        // `codeness update` (`src/cli/update.ts`, `src/main.tsx:4368`). The port
         // lives in `rust/update_command.rs`; until now nothing called it, so the
         // verb printed this bail while a complete implementation sat unbuilt at
         // the module graph's edge. `update_command()` exits the process itself
@@ -9000,7 +9004,7 @@ fn service_notice(name: &str, args: &GenericArgs) -> Result<()> {
         "export" => export_command(args),
         "setup-token" => crate::auth::setup_token_command(args),
         "server" | "up" | "log" | "error" | "task" => {
-            bail!("Claudex {name} service is unavailable in this build")
+            bail!("CodeNess {name} service is unavailable in this build")
         }
         _ => bail!("unknown command {name}"),
     }
@@ -9041,7 +9045,7 @@ fn export_command(args: &GenericArgs) -> Result<()> {
         index += 1;
     }
     if positional.len() > 2 {
-        bail!("usage: claudex export [OUTPUT] | export SESSION_ID OUTPUT");
+        bail!("usage: codeness export [OUTPUT] | export SESSION_ID OUTPUT");
     }
     if session_id.is_some() && positional.len() == 2 {
         bail!("session id must be supplied either with --session or positionally");
@@ -9362,34 +9366,34 @@ fn install_command(args: &GenericArgs) -> Result<()> {
         match argument.as_str() {
             "--force" => force = true,
             value if value.starts_with("--") => {
-                bail!("usage: claudex install [--force] [target] (unknown option {value})")
+                bail!("usage: codeness install [--force] [target] (unknown option {value})")
             }
             value if target.is_none() => target = Some(value),
             value => {
-                bail!("usage: claudex install [--force] [target] (unexpected argument {value})")
+                bail!("usage: codeness install [--force] [target] (unexpected argument {value})")
             }
         }
     }
     if let Some(target) = target {
         bail!(
             "installing {target} is unavailable: this fork has no release endpoint; \
-             build from source, or run `claudex install` without a target to install \
+             build from source, or run `codeness install` without a target to install \
              the running binary"
         );
     }
-    let source = std::env::current_exe().context("could not locate the current claudex binary")?;
-    let destination_dir = std::env::var_os("CLAUDEX_INSTALL_DIR")
+    let source = std::env::current_exe().context("could not locate the current codeness binary")?;
+    let destination_dir = std::env::var_os("CODENESS_INSTALL_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| crate::config::home_dir().map(|path| path.join(".local").join("bin")))
-        .context("cannot locate an install directory; set CLAUDEX_INSTALL_DIR")?;
+        .context("cannot locate an install directory; set CODENESS_INSTALL_DIR")?;
     let name = if cfg!(windows) {
-        "claudex.exe"
+        "codeness.exe"
     } else {
-        "claudex"
+        "codeness"
     };
     let destination = destination_dir.join(name);
     install_binary_from(&source, &destination, force)?;
-    println!("Installed Claudex binary at {}", destination.display());
+    println!("Installed CodeNess binary at {}", destination.display());
     // Legacy's `/install` hands the freshly installed tree to `checkInstall(true)`
     // once the copy lands (`src/commands/install.tsx:129-137`) and renders one
     // line per `SetupMessage.message` (`:178-188`). The same call, same order.
@@ -9398,13 +9402,13 @@ fn install_command(args: &GenericArgs) -> Result<()> {
         println!("{}", message.message);
     }
     // `installLatest` runs `void cleanupOldVersions()` after a successful
-    // install (`nativeInstaller/installer.ts:1009`); `claudex install` reaches
-    // the same sweep, which collects a renamed `claudex.exe.old.{n}` left by an
+    // install (`nativeInstaller/installer.ts:1009`); `codeness install` reaches
+    // the same sweep, which collects a renamed `codeness.exe.old.{n}` left by an
     // earlier update.
     crate::update_command::cleanup_after_install(&destination);
     // `cleanupShellAliases` (`nativeInstaller/installer.ts:1489-1519`) removes
     // the installer's own `alias claude=…` from each startup file. A one-shot
-    // `claudex install` only reports it, matching the doctor report and leaving
+    // `codeness install` only reports it, matching the doctor report and leaving
     // the user's files untouched.
     let shell_paths =
         crate::tools::shell_tools::shell_config::shell_config_paths_from_environment();
@@ -9456,7 +9460,7 @@ fn install_binary_from(
         destination
             .file_name()
             .and_then(|value| value.to_str())
-            .unwrap_or("claudex"),
+            .unwrap_or("codeness"),
         std::process::id()
     ));
     std::fs::copy(&source, &temporary)?;
@@ -9511,7 +9515,7 @@ fn install_setup_messages(
 }
 
 /// [`install_setup_messages`] over the live process and the install tree
-/// `claudex install` just wrote.
+/// `codeness install` just wrote.
 fn run_install_setup_check(
     destination: &std::path::Path,
 ) -> Vec<crate::native_installer::SetupMessage> {
@@ -9639,13 +9643,13 @@ fn remote_control_args_at(args: &GenericArgs, config_dir: &std::path::Path) -> R
         return server_connect(args).map(|()| String::new());
     }
     if crate::auth::stored_access_token(config_dir).is_none() {
-        bail!("Not logged in. Run `claudex auth login` first.");
+        bail!("Not logged in. Run `codeness auth login` first.");
     }
-    bail!("Claudex remote-control transport is unavailable in this build")
+    bail!("CodeNess remote-control transport is unavailable in this build")
 }
 
 // ---------------------------------------------------------------------------
-// `claudex doctor`
+// `codeness doctor`
 //
 // Legacy registers `program.command('doctor')` with NO options and NO
 // arguments (`src/main.tsx:4352-4360`) and its action renders the ink `Doctor`
@@ -9671,7 +9675,7 @@ fn remote_control_args_at(args: &GenericArgs, config_dir: &std::path::Path) -> R
 // auto-update channel, dist tags, and version locks.
 // ---------------------------------------------------------------------------
 
-/// What `claudex doctor <argv>` resolved to.
+/// What `codeness doctor <argv>` resolved to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DoctorInvocation {
     /// The action runs: `doctor` on its own, or with the `--` separator and
@@ -9682,7 +9686,7 @@ pub enum DoctorInvocation {
     Help,
 }
 
-/// Why `claudex doctor <argv>` did not parse, carrying legacy's exact bytes.
+/// Why `codeness doctor <argv>` did not parse, carrying legacy's exact bytes.
 ///
 /// Every variant is a byte-for-byte reproduction of a commander error the probe
 /// captured, including the `(Did you mean …)` line commander appends for a
@@ -9927,7 +9931,7 @@ fn doctor_suggestion(flag: &str) -> String {
     crate::auth::suggest_similar(flag, &["--help"])
 }
 
-/// `claudex doctor` — legacy's health report as non-interactive text.
+/// `codeness doctor` — legacy's health report as non-interactive text.
 pub fn doctor_command(args: &GenericArgs) -> Result<()> {
     let (argv, separated) = doctor_split_at_separator(&args.args);
     match parse_doctor_args(&argv, separated.as_deref()) {
@@ -10123,7 +10127,7 @@ mod doctor_non_tty_tests {
             "\n -react_stack_bottom (E:/agent/doge-code-main/node_modules/react-reconciler/cjs\n"
         ));
         assert!(rendered.ends_with("\u{1b}[?2026l\u{1b}[?2026h\n\u{1b}[?2026l"));
-        assert!(!rendered.contains("Claudex doctor: Rust CLI core is available"));
+        assert!(!rendered.contains("CodeNess doctor: Rust CLI core is available"));
     }
 
     #[test]
@@ -10146,7 +10150,7 @@ mod doctor_non_tty_tests {
     fn doctor_startup_config_has_legacy_first_run_fields() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = crate::config::SettingsPaths::from_parts(
-            root.path().join("claudex"),
+            root.path().join("codeness"),
             root.path().join("doge"),
             root.path(),
             root.path().join("managed"),
@@ -10172,7 +10176,7 @@ mod doctor_non_tty_tests {
         assert_eq!(saved["installMethod"], "unknown");
         assert_eq!(saved["shiftEnterKeyBindingInstalled"], true);
         assert_eq!(saved["fallbackAvailableWarning"], true);
-        assert!(!paths.claudex_home.join("config.json").exists());
+        assert!(!paths.codeness_home.join("config.json").exists());
     }
 }
 
@@ -10212,7 +10216,7 @@ pub fn doctor_report() -> Result<()> {
     let paths = crate::config::SettingsPaths::resolve();
     let config_dir = paths
         .as_ref()
-        .map(|paths| paths.claudex_home.display().to_string())
+        .map(|paths| paths.codeness_home.display().to_string())
         .unwrap_or_else(|_| "<unavailable>".to_owned());
     let legacy_home = paths
         .as_ref()
@@ -10226,7 +10230,7 @@ pub fn doctor_report() -> Result<()> {
         .map(|paths| paths.data_dir.display().to_string())
         .unwrap_or_else(|_| "<unavailable>".to_owned());
 
-    println!("Claudex doctor: Rust CLI core is available.");
+    println!("CodeNess doctor: Rust CLI core is available.");
     println!("core: available");
     println!("Diagnostics");
     // `Doctor.tsx:275` — `Currently running: {installationType} ({version})`.
@@ -10273,10 +10277,10 @@ pub fn doctor_report() -> Result<()> {
     // Same section, same `└` idiom — no existing line moves.
     println!("\u{2514} Search binary: {}", process_ripgrep_binary_row());
     println!(
-        "\u{2514} Provider credentials: anthropic={}, openai={}, claudex={}, oauth_bearer={}",
+        "\u{2514} Provider credentials: anthropic={}, openai={}, codeness={}, oauth_bearer={}",
         credential_state(&["ANTHROPIC_API_KEY", "DOGE_API_KEY"]),
         credential_state(&["OPENAI_API_KEY"]),
-        credential_state(&["CLAUDEX_API_KEY"]),
+        credential_state(&["CODENESS_API_KEY"]),
         credential_state(&["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"]),
     );
 
@@ -10307,7 +10311,7 @@ pub fn doctor_report() -> Result<()> {
     // Legacy's Doctor screen renders `unreachableRulesWarning`
     // (`src/screens/Doctor.tsx:465-467`) from `checkUnreachableRules`
     // (`src/utils/doctorContextWarnings.ts:211-238`). There the input is the
-    // live session context; a one-shot `claudex doctor` has no session, so the
+    // live session context; a one-shot `codeness doctor` has no session, so the
     // per-source settings chain — the same fold startup performs — is the
     // equivalent input. `cliArg`/`session` rules are therefore absent. The
     // section prints only when something is shadowed, matching the React
@@ -10435,7 +10439,7 @@ pub fn doctor_report() -> Result<()> {
 /// React render is conditional on the warning object too.
 ///
 /// Legacy reads the live `ToolPermissionContext`, which carries `cliArg` and
-/// session rules; a one-shot `claudex doctor` has no session, so the enabled
+/// session rules; a one-shot `codeness doctor` has no session, so the enabled
 /// settings documents are the input. [`crate::permissions::permission_rules_for_sources`]
 /// is the same fold startup applies (including the
 /// `allowManagedPermissionRulesOnly` short-circuit), and it keeps the source
@@ -10498,7 +10502,7 @@ mod doctor_permission_warning_tests {
         )
         .expect("write settings");
         let paths = crate::config::SettingsPaths::from_parts(
-            root.path().join("claudex-home"),
+            root.path().join("codeness-home"),
             root.path().join("legacy-home"),
             &project,
             root.path().join("managed"),
@@ -10583,7 +10587,7 @@ fn setting_sources_line(enabled: &[crate::config::SettingSource]) -> String {
 /// (`src/utils/doctorDiagnostic.ts:441-454`): a native run whose
 /// `config.installMethod` says something else warns; an unset value is reported
 /// as unset rather than as a mismatch, because this binary was not necessarily
-/// installed by `claudex install`.
+/// installed by `codeness install`.
 fn install_method_consistency(installation_type: &str, config_method: &str) -> String {
     if installation_type != "native (Rust CLI)" {
         return format!(
@@ -10592,10 +10596,10 @@ fn install_method_consistency(installation_type: &str, config_method: &str) -> S
     }
     match config_method {
         "native" => "ok (config install method: native)".to_owned(),
-        "not set" => "not set (run `claudex install` to record it)".to_owned(),
+        "not set" => "not set (run `codeness install` to record it)".to_owned(),
         method => format!(
             "mismatch: config install method is '{method}', running {installation_type}; \
-             run `claudex install` to update it"
+             run `codeness install` to update it"
         ),
     }
 }
@@ -10608,7 +10612,7 @@ fn install_method_consistency(installation_type: &str, config_method: &str) -> S
 /// The two producers this build genuinely does not have are named, never
 /// omitted and never asserted healthy:
 /// * `checkInstall()` is ported (`native_installer::check_install`) and runs
-///   where legacy runs it — `claudex install` after the copy
+///   where legacy runs it — `codeness install` after the copy
 ///   (`src/commands/install.tsx:133`) — but legacy's *doctor diagnostic* never
 ///   calls it either (`getDoctorDiagnostic`, `doctorDiagnostic.ts`), and
 ///   `detectMultipleInstallations()` has no Rust port, so this row stays
@@ -10644,7 +10648,7 @@ fn installation_health_lines(
             }
         ),
         "Install check: not probed here (legacy's doctor diagnostic never runs checkInstall; \
-         the Status screen and the startup notification do, and `claudex install` now runs it)"
+         the Status screen and the startup notification do, and `codeness install` now runs it)"
             .to_owned(),
     ];
 
@@ -10652,9 +10656,9 @@ fn installation_health_lines(
     // (`commands.rs::plugin_search_directories`): the two project scopes and the
     // user scope, in legacy precedence order.
     let roots = [
-        paths.cwd.join(".claudex/plugins"),
+        paths.cwd.join(".codeness/plugins"),
         paths.cwd.join(".claude/plugins"),
-        paths.claudex_home.join("plugins"),
+        paths.codeness_home.join("plugins"),
     ];
     let existing_roots = roots.iter().filter(|root| root.is_dir()).count();
     let report = crate::plugins::discover(&roots);
@@ -10705,7 +10709,7 @@ fn mcp_health_line_with_gates(
     // comes from startup discovery so it cannot drift from what really starts.
     let mut extra_files = Vec::new();
     if crate::mcp::mcp_source_allowed(McpSourceKind::User, gates) {
-        extra_files.push(paths.claudex_home.join("mcp.json"));
+        extra_files.push(paths.codeness_home.join("mcp.json"));
         extra_files.extend(crate::mcp::startup_dynamic_mcp_config_files());
     }
     let project_files = if crate::mcp::mcp_source_allowed(McpSourceKind::Project, gates) {
@@ -10867,7 +10871,7 @@ fn memory_health_lines(
 ///
 /// `slash_session_id` is installed by the interactive loop
 /// (`main.rs:1867`), so `/doctor` reports the conversation it is actually in.
-/// The standalone `claudex doctor` verb has no session and says so instead of
+/// The standalone `codeness doctor` verb has no session and says so instead of
 /// reading the disk-latest session and presenting it as current.
 fn session_memory_health_line(paths: &crate::config::SettingsPaths) -> String {
     let Some(session_id) = slash_session_id() else {
@@ -10877,7 +10881,8 @@ fn session_memory_health_line(paths: &crate::config::SettingsPaths) -> String {
     };
     match crate::session_memory::read_session_memory_content(&paths.cwd, &session_id) {
         Ok(Some(content)) => {
-            let template = crate::session_memory::load_session_memory_template(&paths.claudex_home);
+            let template =
+                crate::session_memory::load_session_memory_template(&paths.codeness_home);
             if crate::session_memory::is_session_memory_empty(&content, &template) {
                 "Session memory: initialized (summary is still the empty template)".to_owned()
             } else {
@@ -10954,7 +10959,7 @@ fn installation_path() -> String {
 ///
 /// The MODE vocabulary is legacy's own (`Doctor.tsx:315`): `builtin` →
 /// `vendor`, `system` → the system command legacy carries (the bare `rg`, or
-/// this build's `CLAUDEX_RIPGREP_PATH`), else `system`. Before this lane the
+/// this build's `CODENESS_RIPGREP_PATH`), else `system`. Before this lane the
 /// function only ever probed `PATH`, so a machine with the vendored tree but no
 /// system binary reported "Not working" while the tree shipped a working `rg`.
 /// Resolution itself lives in [`crate::ripgrep`]; see that module for the
@@ -10995,7 +11000,7 @@ fn ripgrep_binary_row(env: &crate::ripgrep::Environment<'_>) -> String {
     match config.mode {
         crate::ripgrep::Mode::Builtin => format!("{} (vendored)", config.command),
         crate::ripgrep::Mode::System if override_path == Some(config.command.as_str()) => {
-            format!("{} (CLAUDEX_RIPGREP_PATH)", config.command)
+            format!("{} (CODENESS_RIPGREP_PATH)", config.command)
         }
         // The bare name is what gets spawned (legacy's PATH-hijack guard,
         // `ripgrep.ts:40-42`), so it leads; the file `PATH` resolves it to is the
@@ -11014,7 +11019,7 @@ fn ripgrep_binary_row(env: &crate::ripgrep::Environment<'_>) -> String {
 /// once and the report is one process.
 fn process_ripgrep_binary_row() -> String {
     let exe = std::env::current_exe().ok();
-    let path_override = std::env::var("CLAUDEX_RIPGREP_PATH").ok();
+    let path_override = std::env::var("CODENESS_RIPGREP_PATH").ok();
     let use_builtin = std::env::var("USE_BUILTIN_RIPGREP").ok();
     let path_var = std::env::var_os("PATH");
     let pathext = std::env::var("PATHEXT").ok();
@@ -11040,7 +11045,7 @@ fn process_ripgrep_binary_row() -> String {
 fn ripgrep_missing_text(config: &crate::ripgrep::Config) -> String {
     format!(
         "ripgrep (rg) not found: looked for the vendored binary at {}, then `rg` on PATH; \
-         the resolver chose `{}`. Install ripgrep or set CLAUDEX_RIPGREP_PATH.",
+         the resolver chose `{}`. Install ripgrep or set CODENESS_RIPGREP_PATH.",
         ripgrep_vendored_location_text(),
         config.command
     )
@@ -11085,13 +11090,13 @@ mod doctor_ripgrep_row_tests {
 
     fn exe_name() -> &'static str {
         if cfg!(windows) {
-            "claudex.exe"
+            "codeness.exe"
         } else {
-            "claudex"
+            "codeness"
         }
     }
 
-    /// A tree shaped like the repository: `<root>/target/debug/claudex[.exe]`
+    /// A tree shaped like the repository: `<root>/target/debug/codeness[.exe]`
     /// beside `<root>/src/utils/vendor/ripgrep/<tag>/rg[.exe]`.
     fn repo_like_tree(root: &Path) -> (PathBuf, PathBuf) {
         let tag = crate::ripgrep::platform_tag().expect("this host has a vendored directory");
@@ -11215,7 +11220,7 @@ mod doctor_ripgrep_row_tests {
         );
     }
 
-    /// `CLAUDEX_RIPGREP_PATH` is reported as the override, even when a vendored
+    /// `CODENESS_RIPGREP_PATH` is reported as the override, even when a vendored
     /// tree exists — the row must not relabel the arm that actually answers.
     #[test]
     fn names_the_override_as_the_override() {
@@ -11229,7 +11234,7 @@ mod doctor_ripgrep_row_tests {
 
         assert_eq!(
             ripgrep_binary_row(&env),
-            format!("{override_text} (CLAUDEX_RIPGREP_PATH)")
+            format!("{override_text} (CODENESS_RIPGREP_PATH)")
         );
         assert_eq!(
             crate::ripgrep::doctor_label(&crate::ripgrep::resolve(&env)),
@@ -11253,7 +11258,7 @@ mod doctor_ripgrep_row_tests {
             "ripgrep (rg) not found: looked for the vendored binary at \
              `src/utils/vendor/ripgrep/{tag}/{file}` (or `vendor/ripgrep/{tag}/{file}` beside \
              the executable), then `rg` on PATH; the resolver chose `rg`. Install ripgrep or \
-             set CLAUDEX_RIPGREP_PATH."
+             set CODENESS_RIPGREP_PATH."
         );
         let row = ripgrep_binary_row(&env);
         assert_eq!(
@@ -11281,7 +11286,7 @@ mod doctor_ripgrep_row_tests {
         let tool = include_str!("tools/search_tools.rs");
         for literal in [
             "ripgrep (rg) not found: looked for the vendored binary at {}, then `rg` on PATH; \
-             the resolver chose `{}`. Install ripgrep or set CLAUDEX_RIPGREP_PATH.",
+             the resolver chose `{}`. Install ripgrep or set CODENESS_RIPGREP_PATH.",
             "`src/utils/vendor/ripgrep/{tag}/{file}` (or `vendor/ripgrep/{tag}/{file}` beside \
              the executable)",
             "`src/utils/vendor/ripgrep/<arch>-<platform>/{file}` (no vendored directory ships \
@@ -11630,7 +11635,7 @@ impl SandboxSettingsViews {
 /// deduplicates per distinct set of lines (`config.rs:4295-4317`), so when the
 /// `permissions` verb has already reported the same refusals in the same process
 /// this prints nothing rather than repeating the news; when it has not — which is
-/// the case for `claudex doctor --details`, whose own load is the first — it prints
+/// the case for `codeness doctor --details`, whose own load is the first — it prints
 /// `report_settings_errors`' exact bytes, i.e. one line per problem naming the
 /// document and the field path, then
 /// [`crate::config::SETTINGS_FILE_SKIPPED_NOTICE`].
@@ -11655,7 +11660,7 @@ impl SandboxSettingsViews {
 /// asymmetry is load-bearing rather than timid:
 ///
 ///   * `sandbox_text_in` (`/sandbox`) and `sandbox_description` (the `/help` list and
-///     `claudex completion`) are status/description surfaces whose bytes existing
+///     `codeness completion`) are status/description surfaces whose bytes existing
 ///     fixtures compare;
 ///   * and `sandbox_description` is reached a fourth way that settles it —
 ///     `command_registry::builtin_description` runs for every builtin while building
@@ -12118,16 +12123,16 @@ pub fn sandbox_doctor_section(
 // success for work it did not do.
 // ---------------------------------------------------------------------------
 
-/// Resolve the Rust configuration home (`CLAUDEX_CONFIG_DIR` or `~/.claudex`).
+/// Resolve the Rust configuration home (`CODENESS_CONFIG_DIR` or `~/.codeness`).
 pub fn config_home_dir() -> Result<std::path::PathBuf> {
-    if let Some(value) = std::env::var_os("CLAUDEX_CONFIG_DIR") {
+    if let Some(value) = std::env::var_os("CODENESS_CONFIG_DIR") {
         if !value.is_empty() {
             return Ok(std::path::PathBuf::from(value));
         }
     }
     Ok(crate::config::home_dir()
-        .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?
-        .join(".claudex"))
+        .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?
+        .join(".codeness"))
 }
 
 /// Presence rule: set to anything except an explicit negative. This is the
@@ -12139,8 +12144,8 @@ pub fn config_home_dir() -> Result<std::path::PathBuf> {
 /// `CURSOR_TRACE_ID=0` still detects Cursor there and not here). The point is it
 /// is NOT the `{1,true,yes,on}` allowlist, so a GUID must count.
 ///
-/// It is also the right helper for the `CLAUDEX_*` local stand-ins below, which
-/// have **no legacy counterpart at all** (`grep -r CLAUDEX_ src/` is empty): with
+/// It is also the right helper for the `CODENESS_*` local stand-ins below, which
+/// have **no legacy counterpart at all** (`grep -r CODENESS_ src/` is empty): with
 /// no legacy rule to diverge from, there is no parity claim to break.
 ///
 /// Do NOT reach for it when porting a legacy `isEnvTruthy(...)` call — that
@@ -12511,12 +12516,12 @@ impl HookMenuDetail {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hook_menu_entries(project: &std::path::Path) -> Result<Vec<HookMenuEntry>> {
     let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("CLAUDEX_HOOKS_CONFIG") {
+    if let Some(path) = std::env::var_os("CODENESS_HOOKS_CONFIG") {
         candidates.push(std::path::PathBuf::from(path));
     }
-    candidates.push(project.join(".claudex/hooks.json"));
+    candidates.push(project.join(".codeness/hooks.json"));
     candidates.push(project.join(".claude/hooks.json"));
-    if let Some(config_dir) = std::env::var_os("CLAUDEX_CONFIG_DIR") {
+    if let Some(config_dir) = std::env::var_os("CODENESS_CONFIG_DIR") {
         candidates.push(std::path::PathBuf::from(config_dir).join("hooks.json"));
     }
     for path in candidates {
@@ -12566,18 +12571,18 @@ pub fn hook_menu_entries(project: &std::path::Path) -> Result<Vec<HookMenuEntry>
 /// ```
 pub fn hook_menu_details(project: &std::path::Path) -> Result<Vec<HookMenuDetail>> {
     let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("CLAUDEX_HOOKS_CONFIG") {
+    if let Some(path) = std::env::var_os("CODENESS_HOOKS_CONFIG") {
         candidates.push((std::path::PathBuf::from(path), HookMenuSource::Custom));
     }
     candidates.push((
-        project.join(".claudex/hooks.json"),
+        project.join(".codeness/hooks.json"),
         HookMenuSource::ProjectSettings,
     ));
     candidates.push((
         project.join(".claude/hooks.json"),
         HookMenuSource::ProjectSettings,
     ));
-    if let Some(config_dir) = std::env::var_os("CLAUDEX_CONFIG_DIR") {
+    if let Some(config_dir) = std::env::var_os("CODENESS_CONFIG_DIR") {
         candidates.push((
             std::path::PathBuf::from(config_dir).join("hooks.json"),
             HookMenuSource::UserSettings,
@@ -13007,7 +13012,7 @@ pub fn has_anthropic_api_key_auth() -> bool {
 
 /// `/login` reports the real credential state and the exact commands that
 /// complete authentication. It never claims a sign-in happened: the browser
-/// flow only opens when the user runs `claudex auth login`.
+/// flow only opens when the user runs `codeness auth login`.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn login_text() -> Result<String> {
     let status = crate::auth::inspect()?;
@@ -13031,26 +13036,26 @@ pub fn login_text() -> Result<String> {
     ];
     if status.logged_in {
         lines.push(if has_anthropic_api_key_auth() {
-            "An Anthropic API key is configured; run `claudex auth login --manual` to switch \
+            "An Anthropic API key is configured; run `codeness auth login --manual` to switch \
              accounts."
                 .to_owned()
         } else {
-            "To switch accounts, run `claudex auth login --manual` (or point the configured \
+            "To switch accounts, run `codeness auth login --manual` (or point the configured \
              api_key_env at another key) and restart the session."
                 .to_owned()
         });
     } else {
         lines.push("Sign in with one of:".to_owned());
         lines.push(
-            "  claudex auth login                        (browser OAuth, PKCE + loopback callback)"
+            "  codeness auth login                        (browser OAuth, PKCE + loopback callback)"
                 .to_owned(),
         );
         lines.push(
-            "  claudex auth login --manual                 (paste an authorization code)"
+            "  codeness auth login --manual                 (paste an authorization code)"
                 .to_owned(),
         );
         lines.push(
-            "  claudex auth login --refresh-token <TOKEN>  (headless refresh-token login)"
+            "  codeness auth login --refresh-token <TOKEN>  (headless refresh-token login)"
                 .to_owned(),
         );
         lines.push(
@@ -13058,7 +13063,7 @@ pub fn login_text() -> Result<String> {
         );
     }
     lines.push(
-        "Browser sign-in is available: `claudex auth login` opens the OAuth authorize \
+        "Browser sign-in is available: `codeness auth login` opens the OAuth authorize \
          URL and captures the redirect on a loopback listener. Legacy's post-login \
          bookkeeping is not ported (profile/roles fetch, Console API-key creation, \
          `oauthAccount`), so a Console-account login stores a bearer token that never \
@@ -13209,7 +13214,7 @@ pub fn run_console_login(state: &crate::commands::SlashState) -> Result<String> 
 }
 
 /// `/logout` removes Rust-persistent credentials. Environment credentials are
-/// reported, never modified, matching `claudex auth logout`.
+/// reported, never modified, matching `codeness auth logout`.
 ///
 /// It also performs the deletion half of legacy `clearAuthRelatedCaches`
 /// (`commands/logout/logout.tsx:51-71`), which both logout surfaces call:
@@ -13235,7 +13240,7 @@ pub fn logout_text() -> Result<String> {
     let mut lines = vec![if removed {
         "Removed Rust OAuth credentials.".to_owned()
     } else {
-        "No Rust-persistent credentials are currently managed by Claudex.".to_owned()
+        "No Rust-persistent credentials are currently managed by CodeNess.".to_owned()
     }];
     let sources = configured_environment_credentials();
     if !sources.is_empty() {
@@ -13251,7 +13256,7 @@ pub fn logout_text() -> Result<String> {
 fn configured_environment_credentials() -> Vec<String> {
     let mut sources = Vec::new();
     for name in [
-        "CLAUDEX_API_KEY",
+        "CODENESS_API_KEY",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
@@ -13352,7 +13357,7 @@ pub fn theme_text(argument: &str) -> Result<String> {
     let theme = normalize_theme(argument)?;
     set_config_value("theme", serde_json::Value::String(theme.clone()))?;
     Ok(format!(
-        "Theme set to {theme}\nPersisted to the Claudex configuration; the theme is resolved once when a session's renderer is built, so it takes effect on the next session."
+        "Theme set to {theme}\nPersisted to the CodeNess configuration; the theme is resolved once when a session's renderer is built, so it takes effect on the next session."
     ))
 }
 
@@ -13603,8 +13608,8 @@ pub fn add_dir_help_message(result: &AddDirectoryResult) -> String {
 
 fn settings_sources(project: &std::path::Path) -> Vec<std::path::PathBuf> {
     vec![
-        project.join(".claudex/settings.local.json"),
-        project.join(".claudex/settings.json"),
+        project.join(".codeness/settings.local.json"),
+        project.join(".codeness/settings.json"),
         project.join(".claude/settings.local.json"),
         project.join(".claude/settings.json"),
     ]
@@ -13643,7 +13648,7 @@ pub(crate) fn persist_additional_directory(
     project: &std::path::Path,
     directory: &std::path::Path,
 ) -> Result<()> {
-    let path = project.join(".claudex/settings.local.json");
+    let path = project.join(".codeness/settings.local.json");
     let mut value = match std::fs::read_to_string(&path) {
         Ok(contents) => serde_json::from_str::<serde_json::Value>(&contents)
             .with_context(|| format!("invalid settings JSON at {}", path.display()))?,
@@ -13680,7 +13685,7 @@ pub(crate) fn persist_additional_directory(
 /// Remove one workspace directory from the project-local settings files.
 ///
 /// Checked-in project settings are deliberately left untouched: this dialog
-/// only adds directories to `.claudex/settings.local.json`, and doge's Remove
+/// only adds directories to `.codeness/settings.local.json`, and doge's Remove
 /// action is a session/context removal rather than an edit to shared project
 /// policy. Entries are compared through `comparison_keys`, which folds Windows
 /// case and canonical paths, so a relative entry still matches the absolute
@@ -13693,7 +13698,7 @@ pub(crate) fn remove_additional_directory(
     let target_keys = comparison_keys(directory);
     let mut removed = false;
     for path in settings_sources(project).into_iter().filter(|path| {
-        path.ends_with(".claudex/settings.local.json")
+        path.ends_with(".codeness/settings.local.json")
             || path.ends_with(".claude/settings.local.json")
     }) {
         if !path.is_file() {
@@ -13774,17 +13779,17 @@ pub fn add_dir_text(argument: &str) -> Result<String> {
         bail!(
             "/add-dir cannot grant session-scoped access: the Rust workspace has no runtime \
              add-root hook yet. Re-run `/add-dir {} --remember` to persist the directory to \
-             .claudex/settings.local.json.",
+             .codeness/settings.local.json.",
             absolute_path.display()
         );
     }
     match persist_additional_directory(&project, &absolute_path) {
         Ok(()) => Ok(format!(
-            "Added {} as a working directory and saved to local settings · /permissions to manage\nSaved to .claudex/settings.local.json (permissions.additionalDirectories); the workspace reads this file when a session starts.",
+            "Added {} as a working directory and saved to local settings · /permissions to manage\nSaved to .codeness/settings.local.json (permissions.additionalDirectories); the workspace reads this file when a session starts.",
             absolute_path.display()
         )),
         Err(error) => bail!(
-            "could not save {} to .claudex/settings.local.json: {error}",
+            "could not save {} to .codeness/settings.local.json: {error}",
             absolute_path.display()
         ),
     }
@@ -13801,7 +13806,7 @@ pub fn add_dir_text(argument: &str) -> Result<String> {
 /// rather than `config::env_truthy`: there is nothing to diverge from, and the
 /// operator contract is "set it to anything but an explicit negative".
 pub fn keybinding_customization_enabled() -> bool {
-    env_present_and_on("CLAUDEX_KEYBINDING_CUSTOMIZATION")
+    env_present_and_on("CODENESS_KEYBINDING_CUSTOMIZATION")
 }
 
 pub fn keybindings_path() -> Result<std::path::PathBuf> {
@@ -14148,7 +14153,7 @@ mod external_editor_tests {
     impl Scratch {
         fn new(name: &str) -> Self {
             let root =
-                std::env::temp_dir().join(format!("claudex-editor-{}-{name}", std::process::id()));
+                std::env::temp_dir().join(format!("codeness-editor-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             Self { root }
@@ -14916,7 +14921,7 @@ pub fn percent_encode(value: &str) -> String {
 fn feedback_body(description: &str) -> String {
     let terminal = detect_terminal().unwrap_or_else(|| "(undetected)".to_owned());
     format!(
-        "### Description\n\n{}\n\n### Environment\n\n- Claudex version: {}\n- OS: {}\n- Architecture: {}\n- Terminal: {}\n- Working directory: {}\n\n### Notes\n\nOnly the information above is included; no conversation content, files, or credentials are attached.",
+        "### Description\n\n{}\n\n### Environment\n\n- CodeNess version: {}\n- OS: {}\n- Architecture: {}\n- Terminal: {}\n- Working directory: {}\n\n### Notes\n\nOnly the information above is included; no conversation content, files, or credentials are attached.",
         if description.trim().is_empty() {
             "(describe the issue here)"
         } else {
@@ -14945,13 +14950,13 @@ pub fn feedback_text(argument: &str) -> Result<String> {
     let title = feedback_title(description);
     let url = feedback_issue_url(description);
     Ok(format!(
-        "Report a Claudex issue (title: {title}):\n{url}\nPress Enter to open your browser and draft a GitHub issue, or any other key to close."
+        "Report a CodeNess issue (title: {title}):\n{url}\nPress Enter to open your browser and draft a GitHub issue, or any other key to close."
     ))
 }
 
 fn feedback_title(description: &str) -> String {
     if description.trim().is_empty() {
-        "Feedback about Claudex".to_owned()
+        "Feedback about CodeNess".to_owned()
     } else {
         description.trim().to_owned()
     }
@@ -14989,7 +14994,7 @@ pub fn ide_lock_directories() -> Vec<std::path::PathBuf> {
         directories.push(home.join("ide"));
     }
     if let Some(home) = crate::config::home_dir() {
-        for name in [".claudex", ".claude", ".doge"] {
+        for name in [".codeness", ".claude", ".doge"] {
             let path = home.join(name).join("ide");
             if !directories.contains(&path) {
                 directories.push(path);
@@ -15326,11 +15331,11 @@ pub fn ide_text(argument: &str) -> Result<String> {
 /// Files that may declare MCP servers, in lookup order.
 pub fn mcp_config_candidates(project: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(value) = std::env::var_os("CLAUDEX_MCP_CONFIG") {
+    if let Some(value) = std::env::var_os("CODENESS_MCP_CONFIG") {
         candidates.push(std::path::PathBuf::from(value));
     }
     candidates.push(project.join(".mcp.json"));
-    candidates.push(project.join(".claudex/mcp.json"));
+    candidates.push(project.join(".codeness/mcp.json"));
     candidates.push(project.join(".claude/mcp.json"));
     if let Ok(config_dir) = config_home_dir() {
         candidates.push(config_dir.join("mcp.json"));
@@ -15339,7 +15344,7 @@ pub fn mcp_config_candidates(project: &std::path::Path) -> Vec<std::path::PathBu
 }
 
 /// `/mcp [list|get|add|remove]` over the same config files and helpers the
-/// `claudex mcp` subcommands use.
+/// `codeness mcp` subcommands use.
 pub fn mcp_slash_text(argument: &str) -> Result<String> {
     let project = std::env::current_dir()?;
     let mut tokens = argument.split_whitespace();
@@ -15430,7 +15435,7 @@ pub fn mcp_slash_text(argument: &str) -> Result<String> {
             output.append(&mut lines);
             output.push(String::new());
             output.push(
-                "Activate a config with `claudex --mcp-config <path>`; stdio servers are \
+                "Activate a config with `codeness --mcp-config <path>`; stdio servers are \
                  registered as model tools."
                     .to_owned(),
             );
@@ -15594,7 +15599,7 @@ fn plugin_help_text() -> String {
 }
 
 /// `/plugin` with the legacy subcommand vocabulary, delegating to the same
-/// helpers as the `claudex plugin` CLI.
+/// helpers as the `codeness plugin` CLI.
 pub fn plugin_slash_text(argument: &str) -> Result<String> {
     let args = argument
         .split_whitespace()
@@ -15692,7 +15697,7 @@ pub fn plugin_slash_text(argument: &str) -> Result<String> {
     }
 }
 
-/// `/tasks` lists the Rust background sessions that `claudex task ps` reports.
+/// `/tasks` lists the Rust background sessions that `codeness task ps` reports.
 ///
 /// Legacy `src/commands/tasks/index.ts` declares no `argumentHint` and its
 /// `call(onDone, context)` (`src/commands/tasks/tasks.tsx:5`) is arity 2, so it
@@ -15711,7 +15716,7 @@ pub fn tasks_text(argument: &str) -> Result<String> {
             "usage: /tasks | /tasks --json (unknown option {value})\n\
              note: --json is a Rust extension — legacy /tasks opens an interactive dialog and \
              takes no argument at all; for the same listing without a slash command run \
-             `claudex ps`"
+             `codeness ps`"
         ),
     }
     let paths = crate::bootstrap::LifecyclePaths::resolve()?;
@@ -16175,7 +16180,7 @@ pub fn stats_text(project: &std::path::Path) -> Result<String> {
         }
     }
     let mut lines = vec![
-        "Claudex usage statistics".to_owned(),
+        "CodeNess usage statistics".to_owned(),
         format!(
             "sessions: {} ({} in this project)",
             summaries.len(),
@@ -16554,7 +16559,7 @@ fn attribution_transcript_path() -> Option<std::path::PathBuf> {
 pub(crate) fn attribution_memory_env() -> crate::memory_file_detection::MemoryDetectionEnv {
     let paths = crate::config::SettingsPaths::resolve().unwrap_or_else(|_| {
         crate::config::SettingsPaths::from_parts(
-            crate::config::claudex_home().unwrap_or_default(),
+            crate::config::codeness_home().unwrap_or_default(),
             crate::session::legacy_config_home().unwrap_or_default(),
             std::env::current_dir().unwrap_or_default(),
             std::path::PathBuf::from("."),
@@ -16868,7 +16873,7 @@ pub fn commit_push_pr_prompt(
 pub struct SlashState {
     /// The working directory the command runs in.
     pub project: std::path::PathBuf,
-    /// The Rust configuration home (`~/.claudex`), never `~/.doge`.
+    /// The Rust configuration home (`~/.codeness`), never `~/.doge`.
     pub config_home: std::path::PathBuf,
     /// The Rust-native session/transcript data directory.
     pub data_dir: std::path::PathBuf,
@@ -16886,11 +16891,11 @@ pub struct SlashState {
     /// The build/environment gates these commands branch on.
     pub gates: SlashGates,
     /// Where `/heapdump` writes. Legacy uses `getDesktopPath()`; `resolve`
-    /// prefers `CLAUDEX_HEAPDUMP_DIR`, then the desktop, then the data home.
+    /// prefers `CODENESS_HEAPDUMP_DIR`, then the desktop, then the data home.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub dump_dir: std::path::PathBuf,
-    /// Where `/install` puts the binary, mirroring `claudex install`'s
-    /// `CLAUDEX_INSTALL_DIR` override. `None` means the default `~/.local/bin`.
+    /// Where `/install` puts the binary, mirroring `codeness install`'s
+    /// `CODENESS_INSTALL_DIR` override. `None` means the default `~/.local/bin`.
     pub install_dir: Option<std::path::PathBuf>,
     /// Legacy `isTeammate()` (`src/utils/teammate.ts`): this process was
     /// spawned as a swarm teammate, so it does not own its own color.
@@ -16969,11 +16974,11 @@ pub struct SlashGates {
     /// `CLAUDE_CODE_DISABLE_FAST_MODE` hides `/fast`
     /// (`isFastModeEnabled`, src/utils/fastMode.ts).
     pub fast_mode_disabled: bool,
-    /// `CLAUDEX_ADVISOR_ALLOWED`, the documented local stand-in for the
+    /// `CODENESS_ADVISOR_ALLOWED`, the documented local stand-in for the
     /// GrowthBook config `tengu_sage_compass` that gates `/advisor`
     /// (src/utils/advisor.ts:55-71).
     pub advisor_configurable: bool,
-    /// `CLAUDEX_VOICE_ALLOWED`, the local stand-in for the `VOICE_MODE` build
+    /// `CODENESS_VOICE_ALLOWED`, the local stand-in for the `VOICE_MODE` build
     /// feature minus the `tengu_amber_quartz_disabled` kill switch
     /// (src/voice/voiceModeEnabled.ts:20-27).
     pub voice_allowed: bool,
@@ -16992,7 +16997,7 @@ pub struct SlashGates {
     /// re-pull downloaded user settings first (src/commands/reload-plugins/
     /// reload-plugins.ts:24-35).
     pub remote_mode: bool,
-    /// The settings-sync download direction gate (`CLAUDEX_SETTINGS_SYNC_DOWNLOAD`),
+    /// The settings-sync download direction gate (`CODENESS_SETTINGS_SYNC_DOWNLOAD`),
     /// the local stand-in for the measured-false `DOWNLOAD_USER_SETTINGS`
     /// build literal plus GrowthBook's `tengu_strap_foyer`. Read once here so
     /// the reload handler does not consult the process environment behind a
@@ -17010,10 +17015,10 @@ pub struct SlashGates {
     /// external build, and `src/commands.ts:108-110` only requires the module
     /// when `feature('ULTRAPLAN')` is set. Both legs are closed in legacy, so
     /// the default here is `false` — that is what legacy actually is, not a
-    /// Rust gap. `CLAUDEX_ULTRAPLAN_ENABLED=1` is the documented local
+    /// Rust gap. `CODENESS_ULTRAPLAN_ENABLED=1` is the documented local
     /// stand-in for an ant-style build.
     pub ultraplan_enabled: bool,
-    /// `CLAUDEX_WEB_SETUP_ALLOWED`, the documented local stand-in for BOTH
+    /// `CODENESS_WEB_SETUP_ALLOWED`, the documented local stand-in for BOTH
     /// `/web-setup` gate legs: the GrowthBook flag `tengu_cobalt_lantern`
     /// (src/commands/remote-setup/index.ts:13-16) and the
     /// `allow_remote_sessions` org policy (`:15`, also the sole `isHidden`
@@ -17049,7 +17054,7 @@ pub struct SlashGates {
     /// hides the command until the referral cache says the account is eligible;
     /// the Rust CLI has no referral service, so this stays closed by default.
     pub passes_available: bool,
-    /// The four Claudex-only slash commands (`/commands`, `/history`, `/install`,
+    /// The four CodeNess-only slash commands (`/commands`, `/history`, `/install`,
     /// `/pwd`) are hidden unless this is opened. They have no legacy counterpart,
     /// so an external build that wants doge's palette must not advertise them.
     pub rust_extensions_visible: bool,
@@ -17083,7 +17088,7 @@ impl SlashGates {
         // `CLAUDE_CODE_REMOTE=NOPE` open surfaces legacy keeps closed.
         let truthy =
             |name: &str| read(name).is_some_and(|value| crate::config::is_env_truthy(&value));
-        // The `CLAUDEX_*` local stand-ins: presence rule, because legacy has no
+        // The `CODENESS_*` local stand-ins: presence rule, because legacy has no
         // counterpart to diverge from.
         let on = |name: &str| read(name).is_some_and(|value| env_present_and_on_value(&value));
         Self {
@@ -17092,7 +17097,7 @@ impl SlashGates {
             // (also src/query/config.ts:43) are read through `isEnvTruthy`.
             extra_usage_disabled: truthy("DISABLE_EXTRA_USAGE_COMMAND"),
             fast_mode_disabled: truthy("CLAUDE_CODE_DISABLE_FAST_MODE"),
-            // No legacy counterpart for these two: `grep -r CLAUDEX_ src/` is
+            // No legacy counterpart for these two: `grep -r CODENESS_ src/` is
             // empty, so they are stand-ins this fork invented. Legacy reaches
             // the same state with no environment variable at all — a GrowthBook
             // config (`tengu_sage_compass`, src/utils/advisor.ts:53-58, 71-73)
@@ -17101,8 +17106,8 @@ impl SlashGates {
             // truthiness rule for them, there is nothing to diverge from: the
             // presence helper is the operator-facing contract (set it to
             // anything but an explicit negative to open the surface).
-            advisor_configurable: on("CLAUDEX_ADVISOR_ALLOWED"),
-            voice_allowed: on("CLAUDEX_VOICE_ALLOWED"),
+            advisor_configurable: on("CODENESS_ADVISOR_ALLOWED"),
+            voice_allowed: on("CODENESS_VOICE_ALLOWED"),
             internal_user: read("USER_TYPE").is_some_and(|value| value == "ant"),
             // These three mirror legacy `isEnvTruthy`, which accepts ONLY
             // {1,true,yes,on}: `DISABLE_INSTALL_GITHUB_APP_COMMAND`
@@ -17128,11 +17133,11 @@ impl SlashGates {
             // `"external" === 'ant'` (src/commands/ultraplan.tsx:466), false in
             // this restored external build. Only the documented local stand-in
             // opens it.
-            // No legacy counterpart: `grep -r CLAUDEX_ src/` is empty, so
+            // No legacy counterpart: `grep -r CODENESS_ src/` is empty, so
             // this is the local stand-in for the two legs legacy reads
             // remotely (index.ts:13-19).
-            web_setup_allowed: on("CLAUDEX_WEB_SETUP_ALLOWED"),
-            ultraplan_enabled: on("CLAUDEX_ULTRAPLAN_ENABLED"),
+            web_setup_allowed: on("CODENESS_WEB_SETUP_ALLOWED"),
+            ultraplan_enabled: on("CODENESS_ULTRAPLAN_ENABLED"),
             compact_disabled: truthy("DISABLE_COMPACT"),
             doctor_disabled: truthy("DISABLE_DOCTOR_COMMAND"),
             login_disabled: truthy("DISABLE_LOGIN_COMMAND"),
@@ -17141,16 +17146,16 @@ impl SlashGates {
             feedback_disabled: truthy("DISABLE_FEEDBACK_COMMAND") || truthy("DISABLE_BUG_COMMAND"),
             // `isKeybindingCustomizationEnabled()` reads GrowthBook's
             // `tengu_keybinding_customization_release`, default false. The
-            // Rust stand-in is the same `CLAUDEX_KEYBINDING_CUSTOMIZATION`
+            // Rust stand-in is the same `CODENESS_KEYBINDING_CUSTOMIZATION`
             // presence rule [`keybinding_customization_enabled`] uses.
-            keybindings_disabled: !on("CLAUDEX_KEYBINDING_CUSTOMIZATION"),
+            keybindings_disabled: !on("CODENESS_KEYBINDING_CUSTOMIZATION"),
             // Legacy gates `/passes` on a cached referral-eligibility answer.
             // No referral client exists here, so the surface is closed unless
             // the operator explicitly opens it.
-            passes_available: on("CLAUDEX_PASSES_AVAILABLE"),
-            rust_extensions_visible: on("CLAUDEX_SHOW_EXTENSIONS"),
-            thinkback_enabled: on("CLAUDEX_THINKBACK_ALLOWED"),
-            ultrareview_enabled: on("CLAUDEX_ULTRAREVIEW_ALLOWED"),
+            passes_available: on("CODENESS_PASSES_AVAILABLE"),
+            rust_extensions_visible: on("CODENESS_SHOW_EXTENSIONS"),
+            thinkback_enabled: on("CODENESS_THINKBACK_ALLOWED"),
+            ultrareview_enabled: on("CODENESS_ULTRAREVIEW_ALLOWED"),
         }
     }
 }
@@ -17170,8 +17175,8 @@ impl SlashState {
         // a fresh temp dir (no `Desktop` child) legacy wrote both heap files
         // directly under that home. `dirs::desktop_dir()` returns the path even
         // when the directory is absent, so existence is the discriminator.
-        // `CLAUDEX_HEAPDUMP_DIR` remains the documented local override.
-        let dump_dir = std::env::var_os("CLAUDEX_HEAPDUMP_DIR")
+        // `CODENESS_HEAPDUMP_DIR` remains the documented local override.
+        let dump_dir = std::env::var_os("CODENESS_HEAPDUMP_DIR")
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from)
             .or_else(|| {
@@ -17183,7 +17188,7 @@ impl SlashState {
             })
             .or_else(crate::config::home_dir)
             .unwrap_or_else(|| paths.data_dir.clone());
-        let install_dir = std::env::var_os("CLAUDEX_INSTALL_DIR")
+        let install_dir = std::env::var_os("CODENESS_INSTALL_DIR")
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from);
         let state = Self {
@@ -17231,7 +17236,7 @@ impl SlashState {
     /// Re-point an already-resolved state at another configuration home,
     /// keeping its session, model, gates and teammate flag but re-reading the
     /// account record from the new home. This is what lets a dispatch-level
-    /// test exercise a writing command safely: neither the real `~/.claudex`
+    /// test exercise a writing command safely: neither the real `~/.codeness`
     /// nor its credentials are ever used.
     pub fn with_config_home(self, config_home: &std::path::Path) -> Self {
         let data_dir = config_home.join("data");
@@ -17896,7 +17901,7 @@ pub fn remove_repo_path_from_mapping(
 ) -> Result<bool> {
     let file = paths.legacy_global_config_file();
     let defaults = crate::config::default_global_config();
-    let backup_dir = paths.claudex_home.join("backups");
+    let backup_dir = paths.codeness_home.join("backups");
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -17978,7 +17983,7 @@ impl SlashState {
         let paths = self.settings();
         let file = paths.legacy_global_config_file();
         let defaults = crate::config::default_global_config();
-        let backup_dir = paths.claudex_home.join("backups");
+        let backup_dir = paths.codeness_home.join("backups");
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
@@ -18103,7 +18108,7 @@ mod github_repo_path_mapping_tests {
     #[test]
     fn github_repo_path_mapping_removes_a_tracked_path_and_drops_the_key() {
         let dir = tempfile::tempdir().unwrap();
-        let config_home = dir.path().join("claudex");
+        let config_home = dir.path().join("codeness");
         std::fs::create_dir_all(&config_home).unwrap();
         let paths = crate::config::SettingsPaths::from_parts(
             config_home,
@@ -18470,7 +18475,7 @@ pub fn mobile_text(state: &SlashState, command: &str, argument: &str) -> Result<
 /// `src/utils/nativeInstaller`.
 ///
 /// Class A for the local half: the running binary really is installed into the
-/// same destination `claudex install` uses, and the legacy completion string is
+/// same destination `codeness install` uses, and the legacy completion string is
 /// reported. Class C for the remote half: choosing a specific release needs the
 /// download endpoint, so an explicit version is refused instead of quietly
 /// installing whatever is already on disk.
@@ -18506,16 +18511,16 @@ pub fn install_text(state: &SlashState, argument: &str) -> Result<String> {
             "/install {target} is unavailable: the Rust CLI cannot download a specific version from the release endpoint. Run /install to install the binary this session is already running."
         );
     }
-    let source = std::env::current_exe().context("could not locate the current claudex binary")?;
+    let source = std::env::current_exe().context("could not locate the current codeness binary")?;
     let destination_dir = state
         .install_dir
         .clone()
         .or_else(|| crate::config::home_dir().map(|path| path.join(".local").join("bin")))
-        .context("cannot locate an install directory; set CLAUDEX_INSTALL_DIR")?;
+        .context("cannot locate an install directory; set CODENESS_INSTALL_DIR")?;
     let name = if cfg!(windows) {
-        "claudex.exe"
+        "codeness.exe"
     } else {
-        "claudex"
+        "codeness"
     };
     let destination = destination_dir.join(name);
     if destination.exists() && same_file(&source, &destination) && !force {
@@ -18528,7 +18533,7 @@ pub fn install_text(state: &SlashState, argument: &str) -> Result<String> {
     let mut lines = vec![
         "Claude Code installation completed successfully".to_owned(),
         format!("installed: {}", destination.display()),
-        format!("version: Claudex {}", env!("CARGO_PKG_VERSION")),
+        format!("version: CodeNess {}", env!("CARGO_PKG_VERSION")),
     ];
     if let Some(target) = target.as_deref() {
         lines.push(format!("Requested channel: {target}"));
@@ -18752,7 +18757,7 @@ pub fn web_setup_text(state: &SlashState, argument: &str) -> Result<String> {
     // are both unreadable here; see `SlashGates::web_setup_allowed`.
     if !state.gates.web_setup_allowed {
         bail!(
-            "/web-setup is unavailable: the command is gated by the GrowthBook flag tengu_cobalt_lantern and the allow_remote_sessions org policy (src/commands/remote-setup/index.ts:13-19), which the Rust CLI cannot read. Set CLAUDEX_WEB_SETUP_ALLOWED=1 to run the local checks."
+            "/web-setup is unavailable: the command is gated by the GrowthBook flag tengu_cobalt_lantern and the allow_remote_sessions org policy (src/commands/remote-setup/index.ts:13-19), which the Rust CLI cannot read. Set CODENESS_WEB_SETUP_ALLOWED=1 to run the local checks."
         );
     }
     let code_url = crate::web_setup::code_web_url(crate::web_setup::CLAUDE_AI_ORIGIN);
@@ -19971,7 +19976,7 @@ impl HeadlessApiError {
 
     /// Bytes for `-p --output-format stream-json --verbose`. Both lines
     /// go to stdout; main must return a marker error to retain rc 1 and
-    /// suppress its generic `claudex:` stderr line.
+    /// suppress its generic `codeness:` stderr line.
     pub fn stream_json(&self) -> Vec<u8> {
         let accounting = crate::api::ProviderAccounting::current();
         let model_usage = accounting
@@ -20599,7 +20604,7 @@ fn reload_plugins_refresh(state: &SlashState) -> (String, bool) {
 /// Legacy `agentDefinitions.allAgents.length`: built-ins plus every agent from
 /// the settings scopes and the enabled plugins.
 ///
-/// The base roster is the environment-aware rule `claudex agents` lists
+/// The base roster is the environment-aware rule `codeness agents` lists
 /// ([`crate::agents::load_agents_with_default_plugins`]'s root half): the
 /// managed directory, the legacy `CLAUDE_CONFIG_DIR` home and the session
 /// config home plus the project walk, all resolved through
@@ -20668,7 +20673,7 @@ fn reload_agent_roster(state: &SlashState) -> crate::agents::AgentLoadResult {
 /// plus the user scope, in legacy precedence order.
 pub fn plugin_search_directories(state: &SlashState) -> Vec<std::path::PathBuf> {
     vec![
-        state.project.join(".claudex/plugins"),
+        state.project.join(".codeness/plugins"),
         state.project.join(".claude/plugins"),
         state.config_home.join("plugins"),
     ]
@@ -20750,7 +20755,7 @@ pub fn remote_control_text(state: &SlashState, argument: &str) -> Result<String>
         format!("cannot register \"{name}\"")
     };
     bail!(
-        "/remote-control is unavailable: the entitlement also reads the GrowthBook gate tengu_ccr_bridge, which the Rust CLI cannot query, and there is no bridge WebSocket client in this process to {target}. To attach one session over the transport that is implemented, run `claudex remote-control connect <WS_URL|SESSION_ID> <PROMPT>`."
+        "/remote-control is unavailable: the entitlement also reads the GrowthBook gate tengu_ccr_bridge, which the Rust CLI cannot query, and there is no bridge WebSocket client in this process to {target}. To attach one session over the transport that is implemented, run `codeness remote-control connect <WS_URL|SESSION_ID> <PROMPT>`."
     )
 }
 
@@ -21913,7 +21918,7 @@ fn clear_custom_api_configuration(state: &SlashState) -> Result<()> {
 pub fn advisor_text(state: &SlashState, argument: &str) -> Result<String> {
     if !state.gates.advisor_configurable {
         bail!(
-            "/advisor is unavailable: the command is gated by the GrowthBook config tengu_sage_compass (canUserConfigure), which the Rust CLI cannot read. Set CLAUDEX_ADVISOR_ALLOWED=1 to configure the advisor locally."
+            "/advisor is unavailable: the command is gated by the GrowthBook config tengu_sage_compass (canUserConfigure), which the Rust CLI cannot read. Set CODENESS_ADVISOR_ALLOWED=1 to configure the advisor locally."
         );
     }
     let argument = argument.trim().to_ascii_lowercase();
@@ -22051,7 +22056,7 @@ fn legacy_advisor_model_name_capable(model: &str) -> bool {
 ///   `claude.ts:1108-1111`, not at startup. `/advisor` differs on purpose —
 ///   `advisor_text` stores `normalizeModelStringForAPI(arg)`.
 ///
-/// The gate is the single `CLAUDEX_ADVISOR_ALLOWED` stand-in for
+/// The gate is the single `CODENESS_ADVISOR_ALLOWED` stand-in for
 /// `tengu_sage_compass` (`SlashGates::advisor_configurable`). Legacy does not
 /// even REGISTER the option when `canUserConfigureAdvisor()` is false, so a
 /// typed `--advisor` is commander's `error: unknown option '--advisor'`; the
@@ -22902,7 +22907,7 @@ pub fn ultraplan_text(
 ) -> Result<String> {
     if !state.gates.ultraplan_enabled {
         bail!(
-            "/ultraplan is unavailable: legacy registers it only when the ULTRAPLAN build feature is set and its isEnabled() is the literal `\"external\" === 'ant'` (src/commands/ultraplan.tsx:461-470, src/commands.ts:108-110), both false in this restored build. Set CLAUDEX_ULTRAPLAN_ENABLED=1 to exercise the ported command locally."
+            "/ultraplan is unavailable: legacy registers it only when the ULTRAPLAN build feature is set and its isEnabled() is the literal `\"external\" === 'ant'` (src/commands/ultraplan.tsx:461-470, src/commands.ts:108-110), both false in this restored build. Set CODENESS_ULTRAPLAN_ENABLED=1 to exercise the ported command locally."
         )
     }
     if state.non_interactive {
@@ -22999,7 +23004,7 @@ pub struct SlashRuntime {
     /// Redirect every wave command's configuration and data home. Production
     /// loops never set it (the print path installs `None`); a test installs
     /// a throwaway directory here so that dispatching a writing or deleting
-    /// command cannot touch the real `~/.claudex`.
+    /// command cannot touch the real `~/.codeness`.
     pub config_home_override: Option<std::path::PathBuf>,
     /// `getChromeFlagOverride()`: `--chrome` / `--no-chrome` as the front end
     /// parsed them. `Some(true)` is currently unreachable because `--chrome`
@@ -23049,7 +23054,7 @@ pub fn slash_model_override() -> Option<String> {
 }
 
 /// The configuration home a wave command should use: a test's throwaway
-/// directory when one was installed, otherwise the real `~/.claudex`. The
+/// directory when one was installed, otherwise the real `~/.codeness`. The
 /// front-end loop never sets this, so production always resolves normally.
 pub fn slash_config_home() -> Option<std::path::PathBuf> {
     slash_runtime().config_home_override.clone()
@@ -23076,10 +23081,10 @@ pub fn slash_disable_slash_commands() -> bool {
 /// The paste-cache directory (`pasteStore.ts:8` `PASTE_STORE_DIR =
 /// 'paste-cache'`), under the resolved config home (`getClaudeConfigHomeDir()`,
 /// `pasteStore.ts:13-15`; Rust resolves the same home through
-/// `config::claudex_home()`). Small and pure so both the sweep and its tests
+/// `config::codeness_home()`). Small and pure so both the sweep and its tests
 /// can name the one directory the cache lives in.
-pub fn paste_store_dir_in(claudex_home: &std::path::Path) -> std::path::PathBuf {
-    claudex_home.join("paste-cache")
+pub fn paste_store_dir_in(codeness_home: &std::path::Path) -> std::path::PathBuf {
+    codeness_home.join("paste-cache")
 }
 
 /// The mtime cutoff (`cleanup.ts:25-31` `getCutoffDate()`) `cleanup_old_pastes_in`
@@ -23137,14 +23142,14 @@ fn claim_paste_sweep() -> bool {
 /// any filesystem work; later callers return `None` without touching the
 /// paste-cache at all. The home directory and the current time are
 /// parameterised so tests can point the sweep at a throwaway tree and a
-/// fixed clock rather than the operator's real `~/.claudex`.
+/// fixed clock rather than the operator's real `~/.codeness`.
 ///
 /// The 24-hour recurring interval in legacy covers npm-cache and version
 /// cleanup ONLY (`backgroundHousekeeping.ts:84-91`) — the paste sweep is never
 /// part of it, so this function is deliberately not periodic: once per
 /// process is the whole of the contract.
 pub fn run_paste_sweep_once(
-    claudex_home: Option<&std::path::Path>,
+    codeness_home: Option<&std::path::Path>,
     paths: Option<&config::SettingsPaths>,
     enabled: &[config::SettingSource],
     policy: &config::PolicySources,
@@ -23179,10 +23184,10 @@ pub fn run_paste_sweep_once(
         });
     }
     let cutoff_ms = paste_cutoff_in(paths, enabled, policy, now_ms);
-    let paste_dir = match claudex_home {
+    let paste_dir = match codeness_home {
         Some(home) => paste_store_dir_in(home),
         None => {
-            let home = config::claudex_home()?;
+            let home = config::codeness_home()?;
             paste_store_dir_in(&home)
         }
     };
@@ -23203,7 +23208,7 @@ mod wave_tests {
         let root = tempfile::tempdir().expect("tempdir");
         let project = root.path().join("project");
         std::fs::create_dir_all(&project).expect("project dir");
-        let config = root.path().join("claudex");
+        let config = root.path().join("codeness");
         std::fs::create_dir_all(&config).expect("config dir");
         let mut state = SlashState::at(&project, &config);
         state.dump_dir = root.path().join("dumps");
@@ -23240,7 +23245,7 @@ mod wave_tests {
         billing: Option<&str>,
     ) -> SlashState {
         state.credentials = Some(SlashCredentials {
-            oauth_token: Some("claudex-test-bearer".to_owned()),
+            oauth_token: Some("codeness-test-bearer".to_owned()),
             subscription_type: subscription.map(str::to_owned),
             organization_role: None,
             billing_type: billing.map(str::to_owned),
@@ -23635,8 +23640,8 @@ mod wave_tests {
             api_key: "lane144-fixture-key".into(),
             bearer_auth: false,
             headers: Default::default(),
-            config_dir: root.path().join("claudex"),
-            state_dir: root.path().join("claudex"),
+            config_dir: root.path().join("codeness"),
+            state_dir: root.path().join("codeness"),
             data_dir: root.path().join("data"),
         })
         .unwrap()
@@ -23693,8 +23698,8 @@ mod wave_tests {
                 api_key: "fixture-key".into(),
                 bearer_auth: false,
                 headers: Default::default(),
-                config_dir: root.path().join("claudex"),
-                state_dir: root.path().join("claudex"),
+                config_dir: root.path().join("codeness"),
+                state_dir: root.path().join("codeness"),
                 data_dir: root.path().join("data"),
             })
             .unwrap();
@@ -23837,7 +23842,7 @@ mod wave_tests {
         )
         .unwrap_err();
         assert!(
-            error.to_string().contains("CLAUDEX_ULTRAPLAN_ENABLED"),
+            error.to_string().contains("CODENESS_ULTRAPLAN_ENABLED"),
             "{error}"
         );
         assert!(
@@ -24222,9 +24227,9 @@ mod wave_tests {
         std::fs::create_dir_all(&destination).unwrap();
         state.install_dir = Some(destination.clone());
         let binary = destination.join(if cfg!(windows) {
-            "claudex.exe"
+            "codeness.exe"
         } else {
-            "claudex"
+            "codeness"
         });
         let message = install_text(&state, "").unwrap();
         assert!(
@@ -24526,7 +24531,7 @@ mod wave_tests {
         let text = error.to_string();
         assert!(text.contains("tengu_cobalt_lantern"), "{text}");
         assert!(text.contains("allow_remote_sessions"), "{text}");
-        assert!(text.contains("CLAUDEX_WEB_SETUP_ALLOWED"), "{text}");
+        assert!(text.contains("CODENESS_WEB_SETUP_ALLOWED"), "{text}");
 
         // The availability leg fires even with the stand-in set
         // (index.ts:10 -> src/commands.ts:429-431): a non-subscriber never
@@ -24893,7 +24898,7 @@ mod wave_tests {
     fn advisor_flag_reads_the_parser_field() {
         use clap::Parser as _;
 
-        let argv = ["claudex", "--advisor", "claude-opus-4-6", "-p", "hi"];
+        let argv = ["codeness", "--advisor", "claude-opus-4-6", "-p", "hi"];
         let options = crate::cli_args::Options::try_parse_from(argv).unwrap();
         let (_root, mut state) = sandbox();
         state.gates.advisor_configurable = true;
@@ -24928,7 +24933,7 @@ mod wave_tests {
             "{}",
             reload_plugins_text(&state).unwrap()
         );
-        let plugins = state.project.join(".claudex/plugins");
+        let plugins = state.project.join(".codeness/plugins");
         let plugin = plugins.join("demo");
         std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
         std::fs::create_dir_all(plugin.join("commands")).unwrap();
@@ -25010,7 +25015,7 @@ mod wave_tests {
         // (`loadPluginHooks.ts:138-148`).
         let (_root, state) = sandbox();
         arm_hermetic_agent_roster();
-        let plugins = state.project.join(".claudex/plugins");
+        let plugins = state.project.join(".codeness/plugins");
         let plugin = plugins.join("demo");
         std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
         std::fs::create_dir_all(plugin.join("hooks")).unwrap();
@@ -25217,7 +25222,7 @@ mod wave_tests {
             non_interactive: true,
             ..Default::default()
         });
-        let path = crate::config::claudex_home().map(|home| home.join("config.json"));
+        let path = crate::config::codeness_home().map(|home| home.join("config.json"));
         let before = path.as_ref().and_then(|path| std::fs::read(path).ok());
         let rendered = vim_text("");
         let after = path.as_ref().and_then(|path| std::fs::read(path).ok());
@@ -25301,16 +25306,16 @@ mod wave_tests {
         use clap::Parser as _;
         for (argv, expected) in [
             (
-                &["claudex", "remote-control", "-p", "hi"][..],
-                &["claudex", "--remote", "-p", "hi"][..],
+                &["codeness", "remote-control", "-p", "hi"][..],
+                &["codeness", "--remote", "-p", "hi"][..],
             ),
             (
-                &["claudex", "remote-control", "workbench", "-p", "hi"][..],
-                &["claudex", "--remote", "workbench", "-p", "hi"][..],
+                &["codeness", "remote-control", "workbench", "-p", "hi"][..],
+                &["codeness", "--remote", "workbench", "-p", "hi"][..],
             ),
             (
-                &["claudex", "remote-control", "--print", "hi"][..],
-                &["claudex", "--remote", "--print", "hi"][..],
+                &["codeness", "remote-control", "--print", "hi"][..],
+                &["codeness", "--remote", "--print", "hi"][..],
             ),
         ] {
             let argv: Vec<String> = argv.iter().map(|value| (*value).to_owned()).collect();
@@ -25320,7 +25325,7 @@ mod wave_tests {
             assert!(options.print);
             assert_eq!(options.prompt_text(), "hi");
         }
-        let without_print = ["claudex".to_owned(), "remote-control".to_owned()];
+        let without_print = ["codeness".to_owned(), "remote-control".to_owned()];
         assert_eq!(remote_control_print_argv(&without_print), None);
     }
 
@@ -25395,7 +25400,7 @@ mod wave_tests {
 
     #[test]
     fn remote_control_print_real_binary_reaches_ordinary_session() {
-        let Some(binary) = std::env::var_os("CLAUDEX_TEST_BINARY") else {
+        let Some(binary) = std::env::var_os("CODENESS_TEST_BINARY") else {
             return;
         };
         let root = tempfile::tempdir().unwrap();
@@ -25412,9 +25417,9 @@ mod wave_tests {
                 .current_dir(root.path())
                 .env("HOME", &home)
                 .env("USERPROFILE", &home)
-                .env("CLAUDEX_CONFIG_DIR", &config_home)
+                .env("CODENESS_CONFIG_DIR", &config_home)
                 .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-                .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+                .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
                 .env("NODE_ENV", "test")
                 .env_remove("ANTHROPIC_AUTH_TOKEN")
                 .env_remove("ANTHROPIC_API_KEY")
@@ -25424,7 +25429,7 @@ mod wave_tests {
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             assert_eq!(
                 output.stderr,
-                b"claudex: set CLAUDEX_API_KEY, a provider API key, or an Anthropic OAuth bearer token\n",
+                b"codeness: set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth bearer token\n",
                 "remote-control must reach ordinary print setup, not argument rejection"
             );
             assert!(!output.stderr.starts_with(b"Error: Unknown argument:"));
@@ -25544,7 +25549,9 @@ mod wave_tests {
         assert!(error.to_string().contains("tengu_ccr_bridge"), "{error}");
         assert!(error.to_string().contains("\"desk\""), "{error}");
         assert!(
-            error.to_string().contains("claudex remote-control connect"),
+            error
+                .to_string()
+                .contains("codeness remote-control connect"),
             "{error}"
         );
 
@@ -25986,7 +25993,7 @@ mod wave_tests {
         let calls = api.calls.lock().unwrap();
         assert_eq!(calls.len(), 4, "{calls:?}");
         assert!(calls[0].1.ends_with("/api/oauth/usage"), "{calls:?}");
-        assert_eq!(calls[0].2["Authorization"], "Bearer claudex-test-bearer");
+        assert_eq!(calls[0].2["Authorization"], "Bearer codeness-test-bearer");
         assert_eq!(calls[0].2["anthropic-beta"], "oauth-2025-04-20");
         assert!(
             calls[1]
@@ -26630,7 +26637,7 @@ mod r154_l29_tests {
     #[test]
     fn agent_swarms_entitlement_matches_legacy() {
         let none: Vec<String> = Vec::new();
-        let flag = vec!["claudex".to_owned(), "--agent-teams".to_owned()];
+        let flag = vec!["codeness".to_owned(), "--agent-teams".to_owned()];
         // Ant builds bypass every external gate.
         assert!(agent_swarms_enabled(true, None, &none, false));
         // External builds need an opt-in AND the killswitch.
@@ -26727,22 +26734,22 @@ mod r154_l29_tests {
 
     #[test]
     fn image_store_paths_and_eviction_match_legacy() {
-        let home = std::path::Path::new("/home/tester/.claudex");
+        let home = std::path::Path::new("/home/tester/.codeness");
         assert_eq!(
             image_store_path(home, "session-1", 3, Some("image/png")),
-            std::path::PathBuf::from("/home/tester/.claudex/image-cache/session-1/3.png")
+            std::path::PathBuf::from("/home/tester/.codeness/image-cache/session-1/3.png")
         );
         assert_eq!(
             image_store_path(home, "session-1", 4, Some("image/jpeg")),
-            std::path::PathBuf::from("/home/tester/.claudex/image-cache/session-1/4.jpeg")
+            std::path::PathBuf::from("/home/tester/.codeness/image-cache/session-1/4.jpeg")
         );
         assert_eq!(
             image_store_path(home, "session-1", 5, Some("image/")),
-            std::path::PathBuf::from("/home/tester/.claudex/image-cache/session-1/5.png")
+            std::path::PathBuf::from("/home/tester/.codeness/image-cache/session-1/5.png")
         );
         assert_eq!(
             image_store_path(home, "session-1", 6, None),
-            std::path::PathBuf::from("/home/tester/.claudex/image-cache/session-1/6.png")
+            std::path::PathBuf::from("/home/tester/.codeness/image-cache/session-1/6.png")
         );
 
         let mut cache = Vec::new();
@@ -27256,11 +27263,11 @@ mod tests {
         };
         assert!(git(&["init", "-q"]).status.success());
         assert!(
-            git(&["config", "user.email", "claudex@example.test"])
+            git(&["config", "user.email", "codeness@example.test"])
                 .status
                 .success()
         );
-        assert!(git(&["config", "user.name", "Claudex"]).status.success());
+        assert!(git(&["config", "user.name", "CodeNess"]).status.success());
         std::fs::write(root.path().join("tracked.txt"), "before\n").expect("write");
         assert!(git(&["add", "tracked.txt"]).status.success());
         assert!(git(&["commit", "-qm", "initial commit"]).status.success());
@@ -27383,7 +27390,7 @@ mod tests {
     /// port even though legacy wrote them (`export.tsx:61`).
     #[test]
     fn export_path_joins_the_way_nodes_path_join_does() {
-        let cwd = std::env::temp_dir().join("claudex-export-cwd");
+        let cwd = std::env::temp_dir().join("codeness-export-cwd");
         assert_eq!(join_export_path(&cwd, "notes.txt"), cwd.join("notes.txt"));
         assert_eq!(
             join_export_path(&cwd, "../notes.txt"),
@@ -27443,7 +27450,7 @@ mod tests {
 
     /// The report minus the two rows that describe the process rather than the
     /// session: the working directory and the configured provider. Other tests
-    /// in this binary repoint `CLAUDEX_CONFIG_DIR` (`mcp.rs:13748`,
+    /// in this binary repoint `CODENESS_CONFIG_DIR` (`mcp.rs:13748`,
     /// `computer_use/lock.rs:1284`), so a flip between two renders would change
     /// those rows and nothing else; dropping them keeps an inequality about the
     /// session being genuinely about the session.
@@ -27472,7 +27479,7 @@ mod tests {
                 "missing {expected:?} in:\n{rendered}"
             );
         }
-        assert!(rendered.starts_with(&format!("Claudex {}", env!("CARGO_PKG_VERSION"))));
+        assert!(rendered.starts_with(&format!("CodeNess {}", env!("CARGO_PKG_VERSION"))));
     }
 
     /// The bug this function exists for: the rendered report follows the session
@@ -27707,7 +27714,7 @@ mod tests {
     #[test]
     fn context_panel_for_session_without_counter_keeps_legacy_zeros() {
         use clap::Parser as _;
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut session = crate::session::Session::new(None);
         session.messages = vec![crate::api::Message::user("hello")];
@@ -27742,7 +27749,7 @@ mod tests {
     #[test]
     fn context_panel_for_session_with_counter_renders_message_row() {
         use clap::Parser as _;
-        let options = Options::try_parse_from(["claudex"]).unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut session = crate::session::Session::new(None);
         session.messages = vec![crate::api::Message::user("hello")];
@@ -28125,11 +28132,11 @@ mod tests {
         };
         assert!(git(&["init", "-q"]).status.success());
         assert!(
-            git(&["config", "user.email", "claudex@example.test"])
+            git(&["config", "user.email", "codeness@example.test"])
                 .status
                 .success()
         );
-        assert!(git(&["config", "user.name", "Claudex"]).status.success());
+        assert!(git(&["config", "user.name", "CodeNess"]).status.success());
         std::fs::write(root.path().join("tracked.txt"), "before\n").unwrap();
         assert!(git(&["add", "tracked.txt"]).status.success());
         assert!(git(&["commit", "-qm", "initial"]).status.success());
@@ -28187,8 +28194,8 @@ mod tests {
         assert!(validate_provider_base_url("https://api.example.test/v1").is_ok());
         assert!(validate_provider_base_url("http://example.test/v1").is_err());
         assert!(validate_provider_base_url("https://user:secret@example.test").is_err());
-        assert!(validate_api_key_env_name("CLAUDEX_KEY").is_ok());
-        assert!(validate_api_key_env_name("claudex-key").is_err());
+        assert!(validate_api_key_env_name("CODENESS_KEY").is_ok());
+        assert!(validate_api_key_env_name("codeness-key").is_err());
     }
 
     #[test]
@@ -28198,15 +28205,15 @@ mod tests {
             fn drop(&mut self) {
                 unsafe {
                     match &self.0 {
-                        Some(value) => std::env::set_var("CLAUDEX_CONFIG_DIR", value),
-                        None => std::env::remove_var("CLAUDEX_CONFIG_DIR"),
+                        Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
+                        None => std::env::remove_var("CODENESS_CONFIG_DIR"),
                     }
                 }
             }
         }
 
         let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore(std::env::var_os("CLAUDEX_CONFIG_DIR"));
+        let _restore = EnvRestore(std::env::var_os("CODENESS_CONFIG_DIR"));
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.json"),
@@ -28222,7 +28229,7 @@ mod tests {
         )
         .unwrap();
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", dir.path());
+            std::env::set_var("CODENESS_CONFIG_DIR", dir.path());
         }
 
         provider_set_command(&[
@@ -28348,18 +28355,18 @@ mod tests {
 
     #[test]
     fn session_without_a_sub_command_reports_usage_instead_of_panicking() {
-        // Regression: `claudex session` with no action defaulted to "list" and
+        // Regression: `codeness session` with no action defaulted to "list" and
         // then sliced [1..] off an empty Vec, aborting with
         // `range start index 1 out of range for slice of length 0` (exit 101).
         // The empty-args case must be a usage error that never reaches config
-        // resolution, so this needs no CLAUDEX_CONFIG_DIR and must not panic —
+        // resolution, so this needs no CODENESS_CONFIG_DIR and must not panic —
         // a panic fails the test as a crash, not as an assertion.
         let outcome = session_command(&GenericArgs { args: Vec::new() });
         let message = outcome
             .expect_err("a bare `session` must not succeed")
             .to_string();
         assert!(
-            message.starts_with("usage: claudex session"),
+            message.starts_with("usage: codeness session"),
             "expected the session usage text, got: {message}"
         );
     }
@@ -28502,7 +28509,7 @@ mod tests {
     fn install_binary_is_atomic_and_requires_force_for_existing_target() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
-        let destination = root.path().join("bin/claudex");
+        let destination = root.path().join("bin/codeness");
         std::fs::write(&source, b"new binary").unwrap();
         install_binary_from(&source, &destination, false).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"new binary");
@@ -28622,7 +28629,7 @@ mod tests {
         )
         .unwrap();
         let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert!(on_disk.contains("claudexCredential"), "{on_disk}");
+        assert!(on_disk.contains("codenessCredential"), "{on_disk}");
         assert!(!on_disk.contains("legacy-access"), "{on_disk}");
         assert_eq!(
             read_oauth_credential_record(dir.path()).unwrap(),
@@ -28643,7 +28650,7 @@ mod tests {
             "{error:#}"
         );
         assert!(
-            format!("{error:#}").contains("claudex auth login"),
+            format!("{error:#}").contains("codeness auth login"),
             "{error:#}"
         );
 
@@ -28653,12 +28660,12 @@ mod tests {
             error.to_string().contains("exceeded the 262144-byte limit"),
             "{error}"
         );
-        assert!(error.to_string().contains("claudex auth login"), "{error}");
+        assert!(error.to_string().contains("codeness auth login"), "{error}");
 
         crate::auth::write_private_credential_file(&path, br#"{"access_token":"secret"}"#).unwrap();
         let mut envelope: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        envelope["claudexCredential"]["protection"] =
+        envelope["codenessCredential"]["protection"] =
             serde_json::Value::String("plaintext".to_owned());
         std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
         let error = read_oauth_credential_record(dir.path()).unwrap_err();
@@ -28668,7 +28675,7 @@ mod tests {
                 .contains("unsupported credential protection scheme"),
             "{error}"
         );
-        assert!(error.to_string().contains("claudex auth login"), "{error}");
+        assert!(error.to_string().contains("codeness auth login"), "{error}");
     }
 
     #[test]
@@ -28697,7 +28704,7 @@ mod tests {
 
     #[test]
     fn ssh_remote_command_quotes_prompt_and_directory() {
-        let command = build_remote_claudex_command(
+        let command = build_remote_codeness_command(
             Some("/tmp/user's project"),
             &["--model".into(), "model name".into(), "--continue".into()],
             "say 'hello'",
@@ -28943,8 +28950,8 @@ mod tests {
     #[test]
     fn denied_mcp_add_real_binary_exits_one_without_writing() {
         let (Some(binary), Some(settings)) = (
-            std::env::var_os("CLAUDEX_TEST_BINARY"),
-            std::env::var_os("CLAUDEX_TEST_DENIED_SETTINGS"),
+            std::env::var_os("CODENESS_TEST_BINARY"),
+            std::env::var_os("CODENESS_TEST_DENIED_SETTINGS"),
         ) else {
             return;
         };
@@ -28958,11 +28965,11 @@ mod tests {
             .arg(settings)
             .args(["mcp", "add", "demo", "cmd", "--", "/c", "exit", "0"])
             .current_dir(root.path())
-            .env("CLAUDEX_CONFIG_DIR", &config_home)
+            .env("CODENESS_CONFIG_DIR", &config_home)
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-            .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+            .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
             .env_remove("ANTHROPIC_AUTH_TOKEN")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
@@ -29048,7 +29055,7 @@ mod tests {
 
     #[test]
     fn missing_plugin_operations_real_binary_and_configuration_bytes() {
-        let Some(binary) = std::env::var_os("CLAUDEX_TEST_BINARY") else {
+        let Some(binary) = std::env::var_os("CODENESS_TEST_BINARY") else {
             return;
         };
         let root = tempfile::tempdir().unwrap();
@@ -29060,11 +29067,11 @@ mod tests {
             std::process::Command::new(&binary)
                 .args(args)
                 .current_dir(root.path())
-                .env("CLAUDEX_CONFIG_DIR", &config_home)
+                .env("CODENESS_CONFIG_DIR", &config_home)
                 .env("HOME", &home)
                 .env("USERPROFILE", &home)
                 .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-                .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+                .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
                 .env("NODE_ENV", "test")
                 .env_remove("ANTHROPIC_AUTH_TOKEN")
                 .env_remove("ANTHROPIC_API_KEY")
@@ -30092,18 +30099,18 @@ mod tests {
             fn drop(&mut self) {
                 unsafe {
                     match &self.0 {
-                        Some(value) => std::env::set_var("CLAUDEX_CONFIG_DIR", value),
-                        None => std::env::remove_var("CLAUDEX_CONFIG_DIR"),
+                        Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
+                        None => std::env::remove_var("CODENESS_CONFIG_DIR"),
                     }
                 }
             }
         }
 
         let _serial = crate::test_support::process_env_guard();
-        let _restore = EnvRestore(std::env::var_os("CLAUDEX_CONFIG_DIR"));
+        let _restore = EnvRestore(std::env::var_os("CODENESS_CONFIG_DIR"));
         let dir = tempfile::tempdir().unwrap();
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", dir.path());
+            std::env::set_var("CODENESS_CONFIG_DIR", dir.path());
         }
 
         for (argument, expected) in [
@@ -30235,7 +30242,7 @@ mod tests {
         persist_additional_directory(root.path(), &extra).unwrap();
 
         let settings: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(root.path().join(".claudex/settings.local.json")).unwrap(),
+            &std::fs::read_to_string(root.path().join(".codeness/settings.local.json")).unwrap(),
         )
         .unwrap();
         let directories = settings["permissions"]["additionalDirectories"]
@@ -30257,7 +30264,7 @@ mod tests {
         assert!(remove_additional_directory(root.path(), &extra).unwrap());
         assert!(configured_additional_directories(root.path()).is_empty());
         let settings: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(root.path().join(".claudex/settings.local.json")).unwrap(),
+            &std::fs::read_to_string(root.path().join(".codeness/settings.local.json")).unwrap(),
         )
         .unwrap();
         assert!(
@@ -30883,17 +30890,17 @@ mod tests {
     #[test]
     fn mcp_toggle_writes_the_project_disabled_list_and_is_idempotent() {
         let _serial = crate::test_support::process_env_guard();
-        let _restore = RestoreEnv::save(&["CLAUDEX_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
+        let _restore = RestoreEnv::save(&["CODENESS_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
         let home = tempfile::tempdir().unwrap();
-        let claudex = home.path().join("claudex");
+        let codeness = home.path().join("codeness");
         let legacy = home.path().join("legacy");
         let project = home.path().join("project");
-        for dir in [&claudex, &legacy, &project] {
+        for dir in [&codeness, &legacy, &project] {
             std::fs::create_dir_all(dir).unwrap();
         }
         // SAFETY: process-global mutation serialized by `process_env_guard`.
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
             std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
         }
         std::fs::write(
@@ -30947,15 +30954,15 @@ mod tests {
     #[test]
     fn logout_removes_the_remote_managed_settings_file() {
         let _serial = crate::test_support::process_env_guard();
-        let _restore = RestoreEnv::save(&["CLAUDEX_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
+        let _restore = RestoreEnv::save(&["CODENESS_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
         let home = tempfile::tempdir().unwrap();
-        let claudex = home.path().join("claudex");
+        let codeness = home.path().join("codeness");
         let legacy = home.path().join("legacy");
-        std::fs::create_dir_all(&claudex).unwrap();
+        std::fs::create_dir_all(&codeness).unwrap();
         std::fs::create_dir_all(&legacy).unwrap();
         // SAFETY: process-global mutation serialized by `process_env_guard`.
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
             std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
         }
         let remote = crate::remote_settings_sync::settings_path(&legacy);
@@ -30996,7 +31003,7 @@ mod tests {
         // The purpose of this assertion is that `/login` names a command a user
         // can actually run. Retargeted, not weakened: an output offering no
         // sign-in path at all still fails here, in two ways now.
-        assert!(login.contains("claudex auth login"), "{login}");
+        assert!(login.contains("codeness auth login"), "{login}");
 
         let status = terminal_setup_text("--status").unwrap();
         assert!(status.contains("Terminal setup status"), "{status}");
@@ -31667,18 +31674,18 @@ mod tests {
                 |key| env.get(key).is_some_and(|value| !value.is_empty()),
             )
         };
-        assert!(local("CLAUDEX_KEYBINDING_CUSTOMIZATION", "0").keybindings_disabled);
-        assert!(!local("CLAUDEX_KEYBINDING_CUSTOMIZATION", "1").keybindings_disabled);
-        assert!(!local("CLAUDEX_PASSES_AVAILABLE", "0").passes_available);
-        assert!(local("CLAUDEX_PASSES_AVAILABLE", "1").passes_available);
-        assert!(!local("CLAUDEX_SHOW_EXTENSIONS", "0").rust_extensions_visible);
-        assert!(local("CLAUDEX_SHOW_EXTENSIONS", "1").rust_extensions_visible);
-        assert!(!local("CLAUDEX_ADVISOR_ALLOWED", "0").advisor_configurable);
-        assert!(local("CLAUDEX_ADVISOR_ALLOWED", "1").advisor_configurable);
-        assert!(!local("CLAUDEX_THINKBACK_ALLOWED", "0").thinkback_enabled);
-        assert!(local("CLAUDEX_THINKBACK_ALLOWED", "1").thinkback_enabled);
-        assert!(!local("CLAUDEX_ULTRAREVIEW_ALLOWED", "0").ultrareview_enabled);
-        assert!(local("CLAUDEX_ULTRAREVIEW_ALLOWED", "1").ultrareview_enabled);
+        assert!(local("CODENESS_KEYBINDING_CUSTOMIZATION", "0").keybindings_disabled);
+        assert!(!local("CODENESS_KEYBINDING_CUSTOMIZATION", "1").keybindings_disabled);
+        assert!(!local("CODENESS_PASSES_AVAILABLE", "0").passes_available);
+        assert!(local("CODENESS_PASSES_AVAILABLE", "1").passes_available);
+        assert!(!local("CODENESS_SHOW_EXTENSIONS", "0").rust_extensions_visible);
+        assert!(local("CODENESS_SHOW_EXTENSIONS", "1").rust_extensions_visible);
+        assert!(!local("CODENESS_ADVISOR_ALLOWED", "0").advisor_configurable);
+        assert!(local("CODENESS_ADVISOR_ALLOWED", "1").advisor_configurable);
+        assert!(!local("CODENESS_THINKBACK_ALLOWED", "0").thinkback_enabled);
+        assert!(local("CODENESS_THINKBACK_ALLOWED", "1").thinkback_enabled);
+        assert!(!local("CODENESS_ULTRAREVIEW_ALLOWED", "0").ultrareview_enabled);
+        assert!(local("CODENESS_ULTRAREVIEW_ALLOWED", "1").ultrareview_enabled);
 
         // The presence helper is untouched: terminal/IDE detection must keep
         // accepting opaque tokens such as a Cursor GUID or a VS version.
@@ -31804,7 +31811,7 @@ mod sandbox_tests {
     /// is a temp path too, so the policy source never reads the real machine.
     fn paths(root: &std::path::Path) -> SettingsPaths {
         SettingsPaths::from_parts(
-            root.join("claudex"),
+            root.join("codeness"),
             root.join("legacy"),
             root.join("project"),
             root.join("managed"),
@@ -31920,7 +31927,7 @@ mod sandbox_tests {
         assert!(crate::command_registry::is_legacy_hidden("sandbox"));
 
         // Display-only, like `isHidden`: `/help`, `/commands`, the typeahead
-        // and `claudex completion` all read these two seams.
+        // and `codeness completion` all read these two seams.
         let (spec, availability) = crate::command_registry::lookup("sandbox")
             .expect("/sandbox stays registered for dispatch");
         assert_eq!(availability, crate::command_registry::Availability::Ready);
@@ -32284,9 +32291,9 @@ mod sandbox_tests {
 /// paste hash file is `<16-hex>.txt` while its sibling is checked by extension
 /// the same way.
 ///
-/// Scope: the Rust-native paste cache, `<claudex_home>/paste-cache/`
+/// Scope: the Rust-native paste cache, `<codeness_home>/paste-cache/`
 /// (`pasteStore.ts:8` is `paste-cache` under the config home; the Rust config
-/// home is `config::SettingsPaths::claudex_home`, `~/.claudex`). Legacy's other
+/// home is `config::SettingsPaths::codeness_home`, `~/.codeness`). Legacy's other
 /// sweeps (message files, session files, plans, debug logs) are deliberately
 /// NOT reproduced — the task scoped this lane to pastes only.
 // `cleanup_old_pastes_in` and the parameterized `paste_cutoff_in` are defined
@@ -32351,7 +32358,7 @@ fn now_millis() -> u64 {
 /// take the latch) had no production caller — so the once-per-process contract
 /// pinned by `tests/paste_lane_r119.rs` held only in tests.
 ///
-/// The inputs following `CLAUDEX_CONFIG_DIR` are the defaults
+/// The inputs following `CODENESS_CONFIG_DIR` are the defaults
 /// `SettingsPaths::resolve_with_settings` would pick for a normal start: every
 /// settings source enabled and no managed policy. A `SettingsPaths` resolution
 /// failure is swallowed — the sweep is bookkeeping and must never take startup
@@ -32401,7 +32408,7 @@ mod paste_cleanup_tests {
 
     fn paths_under(root: &std::path::Path) -> SettingsPaths {
         SettingsPaths::from_parts(
-            root.join("claudex"),
+            root.join("codeness"),
             root.join("legacy"),
             root.join("project"),
             root.join("managed"),
@@ -32506,9 +32513,9 @@ mod paste_cleanup_tests {
         // deletes nothing.
         let root = tempfile::tempdir().unwrap();
         let paths = paths_under(root.path());
-        std::fs::create_dir_all(paths.claudex_home.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(&paths.claudex_home).unwrap();
-        let paste_dir = paths.claudex_home.join("paste-cache");
+        std::fs::create_dir_all(paths.codeness_home.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&paths.codeness_home).unwrap();
+        let paste_dir = paths.codeness_home.join("paste-cache");
         std::fs::create_dir_all(&paste_dir).unwrap();
         let now = now_millis();
 
@@ -32561,7 +32568,7 @@ mod paste_cleanup_tests {
         // resolves the real `SettingsPaths`), but its detached-thread shape can
         // be asserted by construction: `spawn_paste_cleanup_sweep` returns `()`
         // and joins nothing, so this test pins only that calling it does not
-        // block or panic in a test process with no `CLAUDEX_CONFIG_DIR` set —
+        // block or panic in a test process with no `CODENESS_CONFIG_DIR` set —
         // the env-reading arm is the `SettingsPaths::resolve()` failure case,
         // which swallows by design.
         spawn_paste_cleanup_sweep();
@@ -32577,7 +32584,7 @@ mod paste_cleanup_tests {
 /// the real cache read, not the header line the slash smoke test already
 /// asserts. Both take [`crate::test_support::process_env_guard`]: `stats_text`
 /// resolves `LifecyclePaths` and `usage_text` resolves `config_home_dir`, and
-/// both read `CLAUDEX_CONFIG_DIR`.
+/// both read `CODENESS_CONFIG_DIR`.
 #[cfg(test)]
 mod stats_usage_tests {
     use super::wave_tests::{sandbox, subscriber};
@@ -32588,8 +32595,8 @@ mod stats_usage_tests {
     impl Drop for ConfigDirRestore {
         fn drop(&mut self) {
             match &self.0 {
-                Some(value) => unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", value) },
-                None => unsafe { std::env::remove_var("CLAUDEX_CONFIG_DIR") },
+                Some(value) => unsafe { std::env::set_var("CODENESS_CONFIG_DIR", value) },
+                None => unsafe { std::env::remove_var("CODENESS_CONFIG_DIR") },
             }
         }
     }
@@ -32668,13 +32675,13 @@ mod stats_usage_tests {
     #[test]
     fn stats_text_aggregates_the_store_and_orders_only_this_projects_tools() {
         let _serial = crate::test_support::process_env_guard();
-        let saved = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let saved = std::env::var_os("CODENESS_CONFIG_DIR");
         let _restore = ConfigDirRestore(saved);
         let saved_legacy = std::env::var_os("CLAUDE_CONFIG_DIR");
         let _restore_legacy = LegacyConfigDirRestore(saved_legacy);
         let home = tempfile::tempdir().unwrap();
         // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", home.path()) };
+        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", home.path()) };
         // SAFETY: see above; the legacy aggregate must not read the host home.
         unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", home.path()) };
 
@@ -32687,7 +32694,7 @@ mod stats_usage_tests {
         seeded_session(&store, &other, &["Grep"], 3_000, 4_000);
 
         let text = stats_text(&project).unwrap();
-        assert!(text.starts_with("Claudex usage statistics"), "{text}");
+        assert!(text.starts_with("CodeNess usage statistics"), "{text}");
         assert!(text.contains("sessions: 2 (1 in this project)"), "{text}");
         assert!(text.contains("messages: 4"), "{text}");
         assert!(text.contains("checkpoints: 0"), "{text}");
@@ -32712,13 +32719,13 @@ mod stats_usage_tests {
     #[test]
     fn stats_text_formats_session_milliseconds_as_calendar_dates() {
         let _serial = crate::test_support::process_env_guard();
-        let saved = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let saved = std::env::var_os("CODENESS_CONFIG_DIR");
         let _restore = ConfigDirRestore(saved);
         let saved_legacy = std::env::var_os("CLAUDE_CONFIG_DIR");
         let _restore_legacy = LegacyConfigDirRestore(saved_legacy);
         let home = tempfile::tempdir().unwrap();
         // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", home.path()) };
+        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", home.path()) };
         unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", home.path()) };
 
         let project = home.path().join("project");
@@ -32743,11 +32750,11 @@ mod stats_usage_tests {
     #[test]
     fn usage_text_reads_both_cache_files_and_states_when_none_exists() {
         let _serial = crate::test_support::process_env_guard();
-        let saved = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let saved = std::env::var_os("CODENESS_CONFIG_DIR");
         let _restore = ConfigDirRestore(saved);
         let home = tempfile::tempdir().unwrap();
         // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", home.path()) };
+        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", home.path()) };
         let (_root, state) = sandbox();
         let state = subscriber(state, Some("claude-ai"), None);
 
@@ -32789,13 +32796,13 @@ mod stats_usage_tests {
     #[test]
     fn stats_text_appends_the_legacy_utils_stats_aggregation() {
         let _serial = crate::test_support::process_env_guard();
-        let saved = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let saved = std::env::var_os("CODENESS_CONFIG_DIR");
         let _restore = ConfigDirRestore(saved);
         let saved_legacy = std::env::var_os("CLAUDE_CONFIG_DIR");
         let _restore_legacy = LegacyConfigDirRestore(saved_legacy);
         let home = tempfile::tempdir().unwrap();
         // SAFETY: process-global mutation serialized by `process_env_guard`.
-        unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", home.path()) };
+        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", home.path()) };
         // SAFETY: see above.
         unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", home.path()) };
 
@@ -32846,7 +32853,7 @@ mod stats_usage_tests {
         .unwrap();
 
         let text = stats_text(&project).unwrap();
-        assert!(text.starts_with("Claudex usage statistics"), "{text}");
+        assert!(text.starts_with("CodeNess usage statistics"), "{text}");
         assert!(
             text.contains("Claude Code stats (legacy projects):"),
             "{text}"
@@ -32880,13 +32887,13 @@ mod stats_usage_tests {
     fn doctor_paths() -> (tempfile::TempDir, crate::config::SettingsPaths) {
         let dir = crate::test_support::tempdir();
         let paths = crate::config::SettingsPaths::from_parts(
-            dir.path().join("claudex-home"),
+            dir.path().join("codeness-home"),
             dir.path().join("legacy-home"),
             dir.path().join("project"),
             dir.path().join("managed"),
         );
         for directory in [
-            &paths.claudex_home,
+            &paths.codeness_home,
             &paths.legacy_home,
             &paths.cwd,
             &paths.managed_dir,
@@ -32899,7 +32906,7 @@ mod stats_usage_tests {
     /// Process-global environment pin for the startup-discovery count.
     ///
     /// [`crate::mcp::discover_startup_servers`] reads the global config document
-    /// and the Rust-only `<claudex_home>/mcp.json` through
+    /// and the Rust-only `<codeness_home>/mcp.json` through
     /// `SettingsPaths::resolve()`, not through the `SettingsPaths` the doctor row
     /// was handed. Production resolves both from one environment; these tests
     /// must point that environment at the fixture or they would count the
@@ -32916,11 +32923,11 @@ mod stats_usage_tests {
         fn new(paths: &crate::config::SettingsPaths, root: &std::path::Path) -> Self {
             let guard = crate::test_support::process_env_guard();
             let values = [
-                ("CLAUDEX_CONFIG_DIR", paths.claudex_home.clone()),
+                ("CODENESS_CONFIG_DIR", paths.codeness_home.clone()),
                 ("CLAUDE_CONFIG_DIR", paths.legacy_home.clone()),
-                // A path that is not a file, so `$CLAUDEX_MCP_CONFIG` contributes
+                // A path that is not a file, so `$CODENESS_MCP_CONFIG` contributes
                 // nothing even when the host defines it.
-                ("CLAUDEX_MCP_CONFIG", root.join("no-such-mcp.json")),
+                ("CODENESS_MCP_CONFIG", root.join("no-such-mcp.json")),
                 ("HOME", root.join("home")),
                 ("USERPROFILE", root.join("home")),
             ];
@@ -32961,12 +32968,12 @@ mod stats_usage_tests {
         );
         assert_eq!(
             install_method_consistency("native (Rust CLI)", "not set"),
-            "not set (run `claudex install` to record it)"
+            "not set (run `codeness install` to record it)"
         );
         let mismatch = install_method_consistency("native (Rust CLI)", "npm-global");
         assert!(mismatch.starts_with("mismatch:"), "{mismatch}");
         assert!(mismatch.contains("config install method is 'npm-global'"));
-        assert!(mismatch.contains("run `claudex install`"));
+        assert!(mismatch.contains("run `codeness install`"));
         let skipped = install_method_consistency("development", "npm-global");
         assert!(skipped.starts_with("not checked"), "{skipped}");
         assert!(skipped.contains("development"));
@@ -33070,7 +33077,7 @@ mod stats_usage_tests {
         let _env = DoctorEnv::new(&paths, dir.path());
         let broken = paths
             .cwd
-            .join(".claudex/plugins/broken/.claude-plugin/plugin.json");
+            .join(".codeness/plugins/broken/.claude-plugin/plugin.json");
         std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
         std::fs::write(&broken, "{not a manifest").unwrap();
 
@@ -33110,7 +33117,7 @@ mod stats_usage_tests {
         assert!(line.contains(".mcp.json"), "{line}");
 
         std::fs::remove_file(&project).unwrap();
-        let user = paths.claudex_home.join("mcp.json");
+        let user = paths.codeness_home.join("mcp.json");
         std::fs::write(
             &user,
             r#"{"mcpServers":{"ok":{"type":"stdio","command":"echo"}}}"#,
@@ -33208,7 +33215,7 @@ mod stats_usage_tests {
     ) -> crate::plugins::DiscoveryReport {
         let manifest = paths
             .cwd
-            .join(".claudex/plugins/locked/.claude-plugin/plugin.json");
+            .join(".codeness/plugins/locked/.claude-plugin/plugin.json");
         std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
         std::fs::write(
             &manifest,
@@ -33216,9 +33223,9 @@ mod stats_usage_tests {
         )
         .unwrap();
         crate::plugins::discover(&[
-            paths.cwd.join(".claudex/plugins"),
+            paths.cwd.join(".codeness/plugins"),
             paths.cwd.join(".claude/plugins"),
-            paths.claudex_home.join("plugins"),
+            paths.codeness_home.join("plugins"),
         ])
     }
 
@@ -33295,13 +33302,13 @@ mod stats_usage_tests {
         assert!(line.contains("1 allowed by name/policy"), "{line}");
     }
 
-    /// The count must come from the fixture, never from `~/.claudex`. The decoy
+    /// The count must come from the fixture, never from `~/.codeness`. The decoy
     /// home carries a server, so any code path that resolved the MCP document
-    /// from `HOME`/`USERPROFILE` instead of `CLAUDEX_CONFIG_DIR` would count it.
+    /// from `HOME`/`USERPROFILE` instead of `CODENESS_CONFIG_DIR` would count it.
     #[test]
     fn doctor_mcp_health_empty_ignores_a_host_style_home_config() {
         let (dir, paths) = doctor_paths();
-        let decoy = dir.path().join("home/.claudex");
+        let decoy = dir.path().join("home/.codeness");
         std::fs::create_dir_all(&decoy).unwrap();
         std::fs::write(
             decoy.join("config.json"),
@@ -33320,7 +33327,7 @@ mod stats_usage_tests {
     }
 }
 
-/// `claudex install`'s post-copy `checkInstall(true)` wiring.
+/// `codeness install`'s post-copy `checkInstall(true)` wiring.
 ///
 /// The command body itself writes the user's home, so these tests drive the
 /// same helper over a temp install tree: the messages are legacy's

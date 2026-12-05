@@ -1,11 +1,11 @@
-# Claudex Architecture
+# CodeNess Architecture
 
 ## Overview
 
-Claudex is a Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoints. This document describes the architecture of the Rust implementation, which is migrating functionality from the original TypeScript codebase.
+CodeNess is a Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoints. This document describes the architecture of the Rust implementation, which is migrating functionality from the original TypeScript codebase.
 
 The checked-in executable is Windows-only: `Cargo.toml` declares a single
-`claudex` binary at `rust/main.rs`, and that file emits a compile error on any
+`codeness` binary at `rust/main.rs`, and that file emits a compile error on any
 other target. The old `src/` tree is reference material, not a second runtime:
 the npm legacy entry point is historical and `src/bootstrap-entry.ts` is absent.
 The Rust crate has no library target, so module examples in this document are
@@ -223,16 +223,16 @@ are retained for at most 256 agents.
 
 **Command Interface**:
 ```bash
-claudex mcp add --transport stdio|sse|http NAME ...   # configured scopes
-claudex mcp add-json NAME '{"type":"sse","url":"..."}'
-claudex mcp list
-claudex mcp get NAME
-claudex mcp remove NAME
+codeness mcp add --transport stdio|sse|http NAME ...   # configured scopes
+codeness mcp add-json NAME '{"type":"sse","url":"..."}'
+codeness mcp list
+codeness mcp get NAME
+codeness mcp remove NAME
 
 # Rust-only explicit stdio config helpers
-claudex mcp list CONFIG.json
-claudex mcp prompts CONFIG.json
-claudex mcp resource CONFIG.json SERVER URI
+codeness mcp list CONFIG.json
+codeness mcp prompts CONFIG.json
+codeness mcp resource CONFIG.json SERVER URI
 ```
 
 ### Terminal UI (`rust/tty.rs`, `rust/tty/`)
@@ -281,7 +281,7 @@ row can also show a pending `/effort` change as
 
 **Destinations**:
 - stdout (foreground requests)
-- Background logs (`~/.claudex/background/`)
+- Background logs (`~/.codeness/background/`)
 - Remote transport (WebSocket, CCR v2)
 
 **Error log sink (`error_log.rs`)**:
@@ -347,11 +347,11 @@ unbounded buffer or parked thread.
 
 **Commands**:
 ```bash
-claudex --background -p "prompt"  # Start background job
-claudex ps                        # List running jobs
-claudex logs ID                   # View job output
-claudex attach ID                 # Attach to job (headless)
-claudex kill ID                   # Stop job
+codeness --background -p "prompt"  # Start background job
+codeness ps                        # List running jobs
+codeness logs ID                   # View job output
+codeness attach ID                 # Attach to job (headless)
+codeness kill ID                   # Stop job
 ```
 
 **Limits**:
@@ -379,8 +379,8 @@ claudex kill ID                   # Stop job
 
 **Worktree Commands**:
 ```bash
-claudex worktree create NAME [REPOSITORY]
-claudex worktree remove PATH
+codeness worktree create NAME [REPOSITORY]
+codeness worktree remove PATH
 ```
 
 ### Plugins and Skills (`plugins.rs`, `plugin_grammar.rs`, `skills.rs`)
@@ -400,7 +400,7 @@ declarations. Native plugin components are not activated.
 
 **Discovery**:
 - Project `.claude/` directories
-- User plugin directory (`~/.claudex/plugins/`)
+- User plugin directory (`~/.codeness/plugins/`)
 - Marketplace manifests
 
 **Hardening**:
@@ -467,7 +467,7 @@ also persists some credentials:
 
 `oauth.json` and `github_token.json` use `write_private_credential_file`:
 the JSON payload is encrypted with current-user Windows DPAPI, wrapped in a
-versioned `claudexCredential` envelope, written to an exclusively created
+versioned `codenessCredential` envelope, written to an exclusively created
 sibling temp file, fsynced, and committed with `tempfile::persist`. A symlink
 destination is refused. Legacy plaintext files are still readable and are
 replaced with the protected form on the next write. Credential reads are
@@ -482,7 +482,7 @@ protection. Plaintext provider sidecars apply the same DACL step.
 
 The MCP OAuth/IDP store is a separate JSON file and currently uses a direct
 plaintext write without the DPAPI envelope or ACL helper. Its file is still
-inside the Claudex config directory; the hardened writer above does not cover
+inside the CodeNess config directory; the hardened writer above does not cover
 it. Diagnostics report credential source names and presence, never secret
 values.
 
@@ -577,7 +577,7 @@ capabilities, context/output/thinking limits and pricing; unknown IDs get the
 provider's conservative descriptor or that adapter's legacy fallback. An
 unknown spelling never inherits a family from a substring.
 
-`Chat` has a separate gateway negotiation mode. `CLAUDEX_CHAT_EFFORT_MODE=auto`
+`Chat` has a separate gateway negotiation mode. `CODENESS_CHAT_EFFORT_MODE=auto`
 uses standard `reasoning_effort` only at `api.openai.com`; other hosts use
 `enable_thinking` and include a level when selected. `standard` forces the
 standard fields, and `toggle-only` omits the gateway level. A one-time field
@@ -770,11 +770,11 @@ main
 
 ### Coexistence Model
 
-- **Rust Binary**: `claudex.exe` under Cargo's configured `target_directory`
+- **Rust Binary**: `codeness.exe` under Cargo's configured `target_directory`
   (`release\` for a native build; Windows-only)
 - **No Second Runtime**: `src/` is reference material; the npm legacy entry
   point is historical and `src/bootstrap-entry.ts` is absent
-- **Separate Data Directories**: `~/.claudex/` (Rust), `~/.doge/` (legacy
+- **Separate Data Directories**: `~/.codeness/` (Rust), `~/.doge/` (legacy
   compatibility read-through)
 - **Read-Through**: Rust can read selected legacy Doge provider configuration
   without writing it
@@ -809,9 +809,9 @@ require Node 24+ on `PATH`; neither dependency is a Rust crate.
 
 ### Clean and serial test runs
 
-Tests that resolve model names, effort, fast mode, or credentials read the process environment. Remove host-injected `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, and `DOGE_*` variables before a representative run. On Windows PowerShell, use `Remove-Item Env:NAME -ErrorAction SilentlyContinue`; do not print variable values.
+Tests that resolve model names, effort, fast mode, or credentials read the process environment. Remove host-injected `CLAUDE_*`, `ANTHROPIC_*`, `CODENESS_*`, `OPENAI_*`, and `DOGE_*` variables before a representative run. On Windows PowerShell, use `Remove-Item Env:NAME -ErrorAction SilentlyContinue`; do not print variable values.
 
-Process-global state (current directory, environment, background registry, hook stores, error ring) and loopback sockets need one test thread. Run the groups through `scripts\test.bat serial [filter]`, which is `cargo test --bin claudex -- --test-threads=1` with an optional filter. The timing-sensitive trio called out in the changelog is the session-index warm-list check, the MCP `headersHelper` deadline check, and the MCP loopback OAuth flow/reconnect check; they pass in the serial lane.
+Process-global state (current directory, environment, background registry, hook stores, error ring) and loopback sockets need one test thread. Run the groups through `scripts\test.bat serial [filter]`, which is `cargo test --bin codeness -- --test-threads=1` with an optional filter. The timing-sensitive trio called out in the changelog is the session-index warm-list check, the MCP `headersHelper` deadline check, and the MCP loopback OAuth flow/reconnect check; they pass in the serial lane.
 
 ## Performance Considerations
 

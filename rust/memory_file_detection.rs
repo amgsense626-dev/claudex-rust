@@ -1123,7 +1123,7 @@ pub fn is_memory_file_access(env: &MemoryDetectionEnv, tool_name: &str, input: &
 // * The RECORDING half is live. `tools/file_tools.rs:698-713` calls
 //   `strip_verbatim`, `get_file_mtime`, `record_file_modification` and
 //   `record_file_creation`, and none of those four appears among the 28
-//   never-used items `cargo check --bin claudex` reports for
+//   never-used items `cargo check --bin codeness` reports for
 //   `commit_attribution.rs` (run WITHOUT `--tests`, so anything reachable only
 //   from tests would be flagged). Attribution state therefore already accrues
 //   during a real session.
@@ -1180,7 +1180,7 @@ pub fn is_memory_file_access(env: &MemoryDetectionEnv, tool_name: &str, input: &
 // Counting command, so the next reader need not trust either number (the file
 // and line are on the `-->` line after the message, not on it):
 //
-//     cargo check --bin claudex 2>&1 | tee /tmp/w.log >/dev/null
+//     cargo check --bin codeness 2>&1 | tee /tmp/w.log >/dev/null
 //     grep -A 2 'is never used\|is never constructed' /tmp/w.log | grep -c memory_file_detection.rs
 //
 // That prints 40. Grepping the message lines alone prints 0 for the filename,

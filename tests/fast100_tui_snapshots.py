@@ -26,7 +26,7 @@ Usage
 -----
     export TEMP=E:/agent/tmp/r43 TMP=E:/agent/tmp/r43
     python tests/fast100_tui_snapshots.py \
-        --bin C:/Users/Administrator/Desktop/claudex-standalone-20261116/claudex.exe
+        --bin C:/Users/Administrator/Desktop/codeness-standalone-20261116/codeness.exe
 
     # one screen / one size while iterating
     python tests/fast100_tui_snapshots.py --bin ... --screen model --cols 80
@@ -387,9 +387,9 @@ def run_screen(
         "CLAUDE_CONFIG_DIR": str(config),
         "DOGE_CONFIG_DIR": str(config),
         "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
-        "CLAUDEX_BASE_URL": f"http://127.0.0.1:{port}",
+        "CODENESS_BASE_URL": f"http://127.0.0.1:{port}",
         "ANTHROPIC_API_KEY": "test-key",
-        "CLAUDEX_API_KEY": "test-key",
+        "CODENESS_API_KEY": "test-key",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "CLAUDE_CODE_GIT_BASH_PATH": r"E:\app\Git\bin\bash.exe",
         "NO_PROXY": "127.0.0.1,localhost",

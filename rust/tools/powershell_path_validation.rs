@@ -1771,7 +1771,7 @@ mod tests {
         WORKSPACE
             .get_or_init(|| {
                 let dir = std::env::temp_dir().join(format!(
-                    "claudex-psh-path-validation-{}",
+                    "codeness-psh-path-validation-{}",
                     std::process::id()
                 ));
                 std::fs::create_dir_all(dir.join("sub")).expect("create sub dir");

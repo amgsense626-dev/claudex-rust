@@ -14,7 +14,10 @@
 use std::{
     io::{self, BufRead, Write},
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
 };
 
 use anyhow::Result;
@@ -476,7 +479,7 @@ fn run_with_io_and_handlers(
     dispatch_for: impl Fn(&str, Option<&str>) -> Result<Action>,
     suggestions_for: impl Fn(&str) -> Result<Vec<crate::command_registry::DiscoveredCommand>>,
 ) -> Result<()> {
-    writeln!(output, "Claudex  (/help for commands, /exit to quit)")?;
+    writeln!(output, "CodeNess  (/help for commands, /exit to quit)")?;
     let mut pending = String::new();
     loop {
         if cancelled() {
@@ -486,7 +489,7 @@ fn run_with_io_and_handlers(
             output,
             "{}",
             if pending.is_empty() {
-                "claudex> "
+                "codeness> "
             } else {
                 "......> "
             }
@@ -561,7 +564,7 @@ fn execute(
     errors: &mut impl Write,
 ) -> Result<()> {
     if let Err(error) = run_action(action, text, handle) {
-        writeln!(errors, "claudex: {}", crate::render_run_error(&error))?;
+        writeln!(errors, "codeness: {}", crate::render_run_error(&error))?;
     }
     Ok(())
 }
@@ -714,11 +717,11 @@ pub const TOOL_PROGRESS_LINE_BUDGET: usize = 3;
 pub const INPUT_BUFFER_MAX_SIZE: usize = 50;
 /// `useInputBuffer({ debounceMs: 1000 })` in `PromptInput.tsx`.
 pub const INPUT_BUFFER_DEBOUNCE_MS: u64 = 1000;
-pub const PROMPT_PREFIX: &str = "claudex> ";
+pub const PROMPT_PREFIX: &str = "codeness> ";
 pub const CONTINUATION_PREFIX: &str = "......> ";
 
 /// The interactive prompt's legacy marker (`PromptInput.tsx`'s `❯`). The
-/// `claudex> ` prefix above stays for the non-TTY line REPL and for hermetic
+/// `codeness> ` prefix above stays for the non-TTY line REPL and for hermetic
 /// fixtures; a real TUI paints this one, which is what the legacy frames show.
 pub const TUI_PROMPT_PREFIX: &str = "\u{276f}\u{a0}";
 
@@ -755,7 +758,7 @@ pub fn input_body_columns_for(width: u16, chrome: bool) -> usize {
 
 /// Default body width for a fresh editor: an 80-column terminal, which is the
 /// default [`InteractiveState`] size until a real resize arrives.
-pub const DEFAULT_INPUT_COLUMNS: usize = 71;
+pub const DEFAULT_INPUT_COLUMNS: usize = 70;
 
 /// Default body width for the TUI prompt at 80 columns (`80 - 4`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -4285,7 +4288,7 @@ impl ConfigEditorState {
 // are pure viewport state: they own no host writes beyond the setting values
 // that already have a persisted home (`commands::set_config_editor_value`).
 
-pub const HELP_DIALOG_TITLE: &str = concat!("Claudex v", env!("CARGO_PKG_VERSION"));
+pub const HELP_DIALOG_TITLE: &str = concat!("CodeNess v", env!("CARGO_PKG_VERSION"));
 /// `HelpV2.tsx`'s docs link (`For more help: …`).
 pub const HELP_DOCS_URL: &str = "https://code.claude.com/docs/en/overview";
 pub const HELP_DIALOG_DISMISSED: &str = "Help dialog dismissed";
@@ -4470,7 +4473,7 @@ impl HelpDialogState {
         lines.push(Line::default());
         match self.tab {
             HelpTab::General => {
-                let description = "Claudex understands your codebase and can make edits or run approved commands right from your terminal.";
+                let description = "CodeNess understands your codebase and can make edits or run approved commands right from your terminal.";
                 for line in
                     crate::tty::wrap::wrap(description, width_usize.saturating_sub(4).max(20))
                         .lines()
@@ -8220,8 +8223,8 @@ impl AgentsMenuState {
             )));
             lines.push(Line::default());
             let locations = [
-                "Project (.claudex/agents/)",
-                "Personal (~/.claudex/agents/)",
+                "Project (.codeness/agents/)",
+                "Personal (~/.codeness/agents/)",
             ];
             for (index, label) in locations.iter().enumerate() {
                 let marker = if index == self.location_focus {
@@ -9071,7 +9074,7 @@ pub fn default_approval_options(
 /// Ask the human, from inside the host's tool dispatch.
 ///
 /// Returns `Ok(None)` when **no prompt could be shown** — no terminal on
-/// stdin/stdout, `CLAUDEX_PLAIN_REPL` set, or a nested prompt already owning the
+/// stdin/stdout, `CODENESS_PLAIN_REPL` set, or a nested prompt already owning the
 /// keyboard. That `None` is the whole headless contract: the caller maps it to
 /// [`permissions::ApprovalOutcome::Unavailable`], and
 /// [`crate::tool_loop::dispatch_call_with_approval`] already folds that into
@@ -9088,7 +9091,7 @@ pub fn request_approval(request: &ApprovalRequest) -> Result<Option<ApprovalAnsw
 /// [`request_approval`] with the "can a prompt be shown" answer supplied, so the
 /// contract is testable without hijacking the test process's own stdio. The real
 /// gate is [`interactive_terminal_available`]: a TTY on both stdin and stdout,
-/// with no `CLAUDEX_PLAIN_REPL` and a working `size()` query.
+/// with no `CODENESS_PLAIN_REPL` and a working `size()` query.
 ///
 /// `show_prompt == false` must return `Ok(None)` and must not write a byte —
 /// that `None` is what [`crate::tool_loop`] turns into
@@ -9192,7 +9195,7 @@ pub(crate) fn refresh_approval_bindings(bindings: &[keybindings::Binding]) {
 /// dismissed.
 ///
 /// `Ok(None)` means **nothing was shown** — no interactive terminal on
-/// stdin/stdout, `CLAUDEX_PLAIN_REPL`, or a stdin the dialog cannot read keys
+/// stdin/stdout, `CODENESS_PLAIN_REPL`, or a stdin the dialog cannot read keys
 /// from. Nothing is painted and nothing is written in that case, so the caller
 /// must not acknowledge: the crossing has already been consumed by the
 /// session's [`CostThresholdGate`], which is legacy's latch-only arm
@@ -10847,7 +10850,7 @@ mod approval_tests {
     /// answers `None` and reaches no painter at all — it never invents an
     /// interactive-shaped rejection. `request_approval` is that function with
     /// the gate read from [`interactive_terminal_available`], so a `-p` run, a
-    /// piped stdout, or `CLAUDEX_PLAIN_REPL` all take this branch.
+    /// piped stdout, or `CODENESS_PLAIN_REPL` all take this branch.
     #[test]
     fn no_prompt_available_answers_none() {
         let request = ApprovalRequest::new(&write_call("notes.md"), ask(), false);
@@ -12038,6 +12041,36 @@ pub struct InteractiveState {
     pub git_branch: Option<String>,
     /// Count of modified files in the working tree; `0` means clean.
     pub git_modified_count: usize,
+    /// Working-tree status is a `git status --porcelain` subprocess on Windows.
+    /// Startup resolves the branch from `.git/HEAD` (filesystem only) and parks
+    /// that subprocess here, so the first frame does not wait for it.
+    git_status: Option<Receiver<usize>>,
+}
+
+/// The branch shown by the startup header, resolved from `.git/HEAD` only.
+///
+/// `get_branch` returns `HEAD` both outside a repository and for a detached
+/// checkout, which is exactly the two cases the header leaves blank.
+fn startup_git_branch(project: &std::path::Path) -> Option<String> {
+    let branch = crate::git_state::get_branch(project);
+    (branch != "HEAD" && !branch.is_empty()).then_some(branch)
+}
+
+/// Count working-tree changes without holding the first frame hostage.
+///
+/// `get_changed_files` spawns `git status --porcelain`, which measured
+/// 50–70 ms in this checkout and can take much longer in a large repository.
+/// Nothing on the first frame needs that count: the branch and path are
+/// synchronous, and the badge upgrades from `main` to `main ±N` when the idle
+/// loop drains the result.
+fn spawn_git_modified_probe(project: PathBuf) -> Receiver<usize> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("git-working-tree".into())
+        .spawn(move || {
+            let _ = tx.send(crate::git_state::get_changed_files(&project).len());
+        });
+    rx
 }
 
 impl InteractiveState {
@@ -12321,12 +12354,13 @@ impl InteractiveState {
             .unwrap_or(true);
         (state.identity, state.show_full_logo) = Identity::resolve_for_project(&project);
         state.project = project.clone();
-        // Capture git status at session start for the logo header.
+        // Capture the branch for the logo header. The working-tree count needs
+        // a `git status` subprocess; park that on a worker so it cannot delay
+        // the first frame, and let the idle loop publish it when ready.
         let project_path = std::path::Path::new(&project);
-        if crate::git_state::dir_is_in_git_repo(project_path) {
-            let branch = crate::git_state::get_branch(project_path);
-            state.git_branch = if branch == "HEAD" { None } else { Some(branch) };
-            state.git_modified_count = crate::git_state::get_changed_files(project_path).len();
+        if let Some(branch) = startup_git_branch(project_path) {
+            state.git_branch = Some(branch);
+            state.git_status = Some(spawn_git_modified_probe(project_path.to_path_buf()));
         }
         if state.show_full_logo {
             state.welcome_tips = logo_full::onboarding_tips(std::path::Path::new(&state.project));
@@ -12345,6 +12379,29 @@ impl InteractiveState {
         // viewport state exists), so the two cannot diverge inside one session.
         state.theme = crate::tty::theme::current();
         state
+    }
+
+    /// Drain the asynchronous working-tree count once it is ready.
+    ///
+    /// `try_recv` never blocks. A disconnected worker means the probe could not
+    /// run (or failed), so the header keeps the branch-only badge rather than
+    /// retrying a failed `git` invocation every frame.
+    pub(crate) fn poll_git_status(&mut self) -> bool {
+        let Some(status) = self.git_status.as_ref() else {
+            return false;
+        };
+        match status.try_recv() {
+            Ok(modified) => {
+                self.git_modified_count = modified;
+                self.git_status = None;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.git_status = None;
+                false
+            }
+        }
     }
 
     /// Fold a loaded table into the viewport. The ONE place the three binding
@@ -12407,7 +12464,7 @@ impl InteractiveState {
 
     /// Hermetic constructor: no filesystem reads beyond the history store it is
     /// handed. Vim mode starts off and the binding table is the default one, so
-    /// a developer's `~/.claudex` cannot change what a test asserts.
+    /// a developer's `~/.codeness` cannot change what a test asserts.
     pub fn with_history(history: HistoryStore, size: (u16, u16)) -> Self {
         let mut input = MultiLineInput::new();
         input.set_columns(input_body_columns(size.0));
@@ -12533,6 +12590,7 @@ impl InteractiveState {
             project: String::new(),
             git_branch: None,
             git_modified_count: 0,
+            git_status: None,
         }
     }
 
@@ -13046,12 +13104,24 @@ impl InteractiveState {
     /// key scroll: legacy's tick calls `scrollBy` (`:700`, `:706`), which sets
     /// `stickyScroll = false` (`render-node-to-output.ts:773-774`).
     pub fn pump_drag_scroll(&mut self, now: Instant) -> Option<selection::DragTick> {
+        self.pump_drag_scroll_with_rows(now, None)
+    }
+
+    /// [`Self::pump_drag_scroll`] with the frame's already-built transcript
+    /// rows. The production loop has those rows for the same paint; reusing
+    /// them avoids rebuilding the whole transcript on every 50 ms drag tick,
+    /// which is the scroll-hot-path equivalent of the expanded-layout cache.
+    fn pump_drag_scroll_with_rows(
+        &mut self,
+        now: Instant,
+        rows: Option<&[ui::TranscriptRow]>,
+    ) -> Option<selection::DragTick> {
         let at = self.drag_scroll_at?;
         if now < at {
             return None;
         }
         self.drag_scroll_at = None;
-        let verdict = self.run_drag_scroll_tick();
+        let verdict = self.run_drag_scroll_tick(rows);
         if self.drag_scroll.is_running() {
             self.drag_scroll_at =
                 Some(now + Duration::from_millis(selection::AUTOSCROLL_INTERVAL_MS));
@@ -13060,7 +13130,10 @@ impl InteractiveState {
     }
 
     /// Apply one tick: the state machine's verdict plus the effects it names.
-    fn run_drag_scroll_tick(&mut self) -> selection::DragTick {
+    fn run_drag_scroll_tick(
+        &mut self,
+        prepared_rows: Option<&[ui::TranscriptRow]>,
+    ) -> selection::DragTick {
         let Some(viewport) = self.selection_viewport() else {
             // No scrollbox on this screen (legacy's `!s` guard, `:657-660`),
             // so the interval has nothing to scroll and stops.
@@ -13068,7 +13141,15 @@ impl InteractiveState {
             return selection::DragTick::Idle(selection::DragStop::NotRunning);
         };
         let visible = transcript_body_rows(self.size.1);
-        let all_rows = ui::transcript_rows_tagged(self, self.size.0, self.show_all_in_transcript);
+        let fallback;
+        let all_rows = match prepared_rows {
+            Some(rows) => rows,
+            None => {
+                fallback =
+                    ui::transcript_rows_tagged(self, self.size.0, self.show_all_in_transcript);
+                fallback.as_slice()
+            }
+        };
         let total = all_rows.len();
         // `getScrollTop()` is what the renderer drained, i.e. clamped; the
         // stored offset is allowed to run past the end (see
@@ -13081,7 +13162,7 @@ impl InteractiveState {
             view,
         ));
         if let selection::DragTick::Scroll { dir, rows, d_row } = verdict {
-            let frame = Self::frame_rows_at(&all_rows, scroll_top, viewport);
+            let frame = Self::frame_rows_at(all_rows, scroll_top, viewport);
             selection::scroll_selection_with_layout(
                 &mut self.selection,
                 &frame.rows,
@@ -14742,7 +14823,7 @@ impl InteractiveState {
             MemoryDialogOutcome::Redraw => InteractiveOutcome::Redraw,
             MemoryDialogOutcome::Ignore => InteractiveOutcome::Ignore,
             MemoryDialogOutcome::ToggleAutoMemory(enabled) => {
-                if let Some(home) = crate::config::claudex_home() {
+                if let Some(home) = crate::config::codeness_home() {
                     let _ = memory_dialog::save_auto_memory_enabled(&home, enabled);
                 }
                 self.status = Some(format!(
@@ -14752,7 +14833,7 @@ impl InteractiveState {
                 InteractiveOutcome::Redraw
             }
             MemoryDialogOutcome::ToggleAutoDream(enabled) => {
-                if let Some(home) = crate::config::claudex_home() {
+                if let Some(home) = crate::config::codeness_home() {
                     let _ = memory_dialog::save_auto_dream_enabled(&home, enabled);
                 }
                 self.status = Some(format!(
@@ -17952,9 +18033,9 @@ fn transcript_plain_text(state: &InteractiveState, width: u16) -> String {
     text
 }
 
-/// `CLAUDEX_PLAIN_REPL` forces the line protocol even on a terminal.
+/// `CODENESS_PLAIN_REPL` forces the line protocol even on a terminal.
 pub fn plain_repl_requested() -> bool {
-    std::env::var("CLAUDEX_PLAIN_REPL")
+    std::env::var("CODENESS_PLAIN_REPL")
         .map(|value| !value.is_empty() && value != "0")
         .unwrap_or(false)
 }
@@ -19566,6 +19647,10 @@ pub(crate) struct LiveBand {
     /// `MoveUp(visible)` lands elsewhere, and each spinner tick appends another
     /// copy of the prompt box to scrollback.
     resize_guard: bool,
+    /// Last live terminal-size probe. [`Self::sync_terminal_size`] throttles
+    /// the probe to [`TERMINAL_SIZE_PROBE_INTERVAL`]; fixture bands disable
+    /// the guard entirely so their byte output stays terminal-independent.
+    last_size_probe: Option<Instant>,
 }
 
 /// One tool call the band has seen start and not yet finish.
@@ -19702,6 +19787,16 @@ impl TurnFrame {
 /// glyphs), not this lane's "does it paint at all".
 pub(crate) const TURN_TICK_INTERVAL: Duration = Duration::from_millis(200);
 
+/// The production band checks for a resize during a turn by asking crossterm
+/// for the terminal size. That is a console/ioctl call on every streamed
+/// delta; a 100 ms cadence still catches a resize before the next idle frame
+/// while removing the syscall from each token's repaint path.
+const TERMINAL_SIZE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+
+fn terminal_size_probe_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= TERMINAL_SIZE_PROBE_INTERVAL)
+}
+
 /// Rows the busy footer may take out of the band's budget for in-flight tools.
 ///
 /// [`TOOL_PROGRESS_LINE_BUDGET`] is the viewport's own cap for the same rows
@@ -19748,6 +19843,7 @@ impl LiveBand {
             // bands paint into a `Vec` and their byte assertions must not
             // depend on the console that happens to run `cargo test`.
             resize_guard: !cfg!(test),
+            last_size_probe: None,
         }
     }
 
@@ -20286,10 +20382,27 @@ impl LiveBand {
     }
 
     fn sync_terminal_size<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
-        if self.resize_guard
-            && let Ok((width, height)) = crossterm::terminal::size()
-        {
-            self.resize_for(out, width, height)?;
+        self.sync_terminal_size_with(out, false)
+    }
+
+    /// A size probe that cannot be coalesced. Erase accounting depends on the
+    /// cursor having actually walked the rows the new terminal width draws, so
+    /// every destructive path pays one probe even when the streaming path
+    /// throttles its own checks.
+    fn sync_terminal_size_force<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        self.sync_terminal_size_with(out, true)
+    }
+
+    fn sync_terminal_size_with<W: Write>(&mut self, out: &mut W, force: bool) -> io::Result<()> {
+        if self.resize_guard {
+            let now = Instant::now();
+            if !force && !terminal_size_probe_due(self.last_size_probe, now) {
+                return Ok(());
+            }
+            self.last_size_probe = Some(now);
+            if let Ok((width, height)) = crossterm::terminal::size() {
+                self.resize_for(out, width, height)?;
+            }
         }
         Ok(())
     }
@@ -20353,6 +20466,7 @@ impl LiveBand {
 
     /// Walk back over what the last repaint printed and clear down from there.
     fn erase<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        self.sync_terminal_size_force(out)?;
         if self.visible == 0 {
             return Ok(());
         }
@@ -21875,6 +21989,103 @@ fn start_voice_capture() -> Result<crate::voice::session::VoiceSession, String> 
     crate::voice::session::VoiceSession::start_production(config)
 }
 
+/// The collapsed transcript is smaller than the expanded one, but scrolling
+/// used to rebuild every visible entry on every keypress and drag tick. The
+/// existing `ui::ExpandedLayout` cache deliberately covers only the expanded
+/// view; this wrapper adds the collapsed key without changing the renderer.
+const COLLAPSED_FRAME_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+struct CollapsedFrame {
+    revision: u64,
+    group_revision: u64,
+    width: u16,
+    theme: theme::Theme,
+    session: Option<String>,
+    chrome: bool,
+    bindings: Vec<keybindings::Binding>,
+    rows: Vec<ui::TranscriptRow>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static COLLAPSED_FRAME_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+struct TranscriptRowsCache {
+    expanded: ui::ExpandedLayout,
+    collapsed: Option<CollapsedFrame>,
+}
+
+impl TranscriptRowsCache {
+    fn frame_rows<'a>(
+        &'a mut self,
+        state: &InteractiveState,
+        width: u16,
+        group_revision: u64,
+    ) -> Option<std::borrow::Cow<'a, [ui::TranscriptRow]>> {
+        use std::borrow::Cow;
+        if state.screen != Screen::Transcript {
+            self.collapsed = None;
+            return self.expanded.frame_rows(state, width);
+        }
+        if state.show_all_in_transcript {
+            return self.expanded.frame_rows(state, width);
+        }
+        let hit = self.collapsed.as_ref().is_some_and(|cached| {
+            cached.revision == state.transcript_revision
+                && cached.group_revision == group_revision
+                && cached.width == width
+                && cached.chrome == state.chrome
+                && cached.session.as_deref() == state.session_id.as_deref()
+                && cached.bindings == state.bindings
+                && cached.theme.shares_palette(&state.theme)
+        });
+        if !hit {
+            #[cfg(test)]
+            COLLAPSED_FRAME_BUILDS.with(|builds| builds.set(builds.get() + 1));
+            let rows = ui::transcript_rows_tagged(state, width, false);
+            if !collapsed_frame_fits(&rows) {
+                self.collapsed = None;
+                return Some(Cow::Owned(rows));
+            }
+            self.collapsed = Some(CollapsedFrame {
+                revision: state.transcript_revision,
+                group_revision,
+                width,
+                theme: state.theme.clone(),
+                session: state.session_id.clone(),
+                chrome: state.chrome,
+                bindings: state.bindings.clone(),
+                rows,
+            });
+        }
+        Some(Cow::Borrowed(
+            self.collapsed
+                .as_ref()
+                .expect("collapsed frame was just built or matched")
+                .rows
+                .as_slice(),
+        ))
+    }
+}
+
+fn collapsed_frame_fits(rows: &[ui::TranscriptRow]) -> bool {
+    let mut bytes = rows.len() * std::mem::size_of::<ui::TranscriptRow>();
+    for row in rows {
+        bytes += row.line.spans.capacity() * std::mem::size_of::<Span<'static>>();
+        for span in &row.line.spans {
+            if let std::borrow::Cow::Owned(text) = &span.content {
+                bytes += text.capacity();
+            }
+        }
+        if bytes > COLLAPSED_FRAME_CACHE_MAX_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
 /// Drain whatever the voice worker queued since the last paint.
 ///
 /// Non-blocking by construction (`try_recv` only), so every frame can call it.
@@ -22011,7 +22222,7 @@ fn current_onboarding_provider(config: &serde_json::Value) -> Option<&serde_json
         .or_else(|| providers.first())
 }
 
-/// Merge the wizard's secure document into `~/.claudex/.credentials.json`
+/// Merge the wizard's secure document into `~/.codeness/.credentials.json`
 /// (`customApiEndpoint`), preserving every other key.
 fn merge_credentials_document(
     config_home: &std::path::Path,
@@ -22059,7 +22270,12 @@ fn run_tui(
         .is_some_and(|client| client.credential.available())
         && let Ok(paths) = crate::bootstrap::LifecyclePaths::resolve()
     {
-        run_onboarding(&paths.config_dir, false)?;
+        // First-run setup is optional chrome, not a gate on the editor. A
+        // cancelled wizard (or a config read that cannot be completed) must
+        // leave the user at the prompt with the credential they already have.
+        if let Err(error) = run_onboarding(&paths.config_dir, false) {
+            eprintln!("codeness: first-run setup skipped: {error:#}");
+        }
     }
     let mut state = InteractiveState::open(
         project.clone(),
@@ -22075,7 +22291,7 @@ fn run_tui(
     }
     // When no provider credential is configured, say so once at startup rather
     // than letting the first prompt fail with a bare refusal. The TUI still
-    // opens (requirement: `claudex` must start without API config) and every
+    // opens (requirement: `codeness` must start without API config) and every
     // local command, `/login`, and `/model` keep working; this only tells the
     // user why a turn would not.
     if matches!(
@@ -22083,7 +22299,7 @@ fn run_tui(
         CredentialStatus::NotConfigured
     ) {
         state.status = Some(
-            "No credential configured — run /login (or /model) to start a conversation".into(),
+            "No credential configured — run /login or /provider to start a conversation".into(),
         );
     }
     // `--prefill`: seed the editor BEFORE the first paint, the way legacy's
@@ -22286,7 +22502,7 @@ fn run_tui(
     let root = std::path::PathBuf::from(&project);
     let home = crate::config::home_dir();
     let legacy_home = crate::session::legacy_config_home().ok();
-    let rust_home = crate::config::claudex_home();
+    let rust_home = crate::config::codeness_home();
     let managed = crate::config::managed_settings_dir();
     let sources = crate::config::enabled_setting_sources();
     let gates = crate::markdown_config::MarkdownSourceGates {
@@ -22298,7 +22514,7 @@ fn run_tui(
         let files = crate::markdown_config::config_markdown_files(
             &crate::markdown_config::MarkdownRootInputs {
                 subdir: "",
-                generations: &[".claudex", ".claude"],
+                generations: &[".codeness", ".claude"],
                 cwd: &root,
                 home: home.as_deref(),
                 legacy_home: legacy_home.as_deref(),
@@ -22311,7 +22527,7 @@ fn run_tui(
         file_suggestions::FileIndex::scan(&root, &files)
     });
 
-    let mut cached_transcript_rows = ui::ExpandedLayout::default();
+    let mut cached_transcript_rows = TranscriptRowsCache::default();
 
     // Push-to-talk. The worker (microphone + `voice_stream`) lives on its own
     // thread — see [`crate::voice::session`] — because `finalize` blocks for its
@@ -22401,6 +22617,10 @@ fn run_tui(
             // ([`record_transcript`]). The clone only happens when the sink's
             // revision moved, i.e. once per turn, not once per frame.
             state.pull_transcript_from_sink();
+            // Publish the working-tree count when the startup probe finishes.
+            // The first frame already carries the branch, so this only upgrades
+            // that badge; it never waits for the subprocess.
+            state.poll_git_status();
             // And fold a finished turn's measured usage into the idle footer,
             // so the prompt shows the rate/context of the turn just completed
             // rather than the `—` the initial client left there.
@@ -22458,16 +22678,16 @@ fn run_tui(
             // frame is built, so the paint below already shows it, and the
             // `event::poll` below sleeps only until the next deadline. Started
             // and stopped by `handle_mouse`'s `sync_drag_scroll`.
-            state.pump_drag_scroll(now);
+            let width = state.size.0;
+            let revision = group_revision();
+            let transcript_rows = cached_transcript_rows.frame_rows(&state, width, revision);
+            state.pump_drag_scroll_with_rows(now, transcript_rows.as_deref());
             // At-bottom auto-follow, before the frame is built: if the
             // reading view is stuck to the newest row, streaming content
             // pulls it down this frame, and an active selection walks up by
             // the same delta (`render-node-to-output.ts:745-795` →
             // `ink.tsx:461-513`). This is the producer the selection seam
             // needs; without it `scroll_offset` only moved on host/keys.
-            let width = state.size.0;
-            let revision = group_revision();
-            let transcript_rows = cached_transcript_rows.frame_rows(&state, width);
             state.apply_follow_scroll_with_rows(transcript_rows.as_deref(), revision);
             let mut rendered =
                 ui::render_with_transcript_rows(&state, width, now, transcript_rows.as_deref());
@@ -22817,7 +23037,7 @@ fn run_tui(
                             {
                                 writeln!(
                                     errors,
-                                    "claudex: {}",
+                                    "codeness: {}",
                                     crate::render_run_error(&error)
                                 )?;
                             }
@@ -22832,7 +23052,7 @@ fn run_tui(
                                     ) {
                                         writeln!(
                                             errors,
-                                            "claudex: {}",
+                                            "codeness: {}",
                                             crate::render_run_error(&error)
                                         )?;
                                     }
@@ -22863,7 +23083,7 @@ fn run_tui(
                                 ) {
                                     writeln!(
                                         errors,
-                                        "claudex: {}",
+                                        "codeness: {}",
                                         crate::render_run_error(&error)
                                     )?;
                                 }
@@ -23082,20 +23302,13 @@ fn run_tui(
                             }
                         }
                         InteractiveOutcome::ProviderManager(action) => {
-                            if let InteractiveReply::ProviderManagerApplied {
-                                catalog,
-                                selected_provider_id,
-                                client,
-                            } = handle(InteractiveRequest::ProviderManager(action))?
-                            {
-                                state.identity.apply_client(client);
-                                if let Some(manager) = &mut state.provider_manager {
-                                    manager.reload(catalog);
-                                    if let Some(id) = selected_provider_id {
-                                        manager.show_detail(&id);
-                                    }
-                                }
-                            }
+                            // A failed provider edit has already persisted
+                            // nothing usable; it must return the user to the
+                            // editor with the error, not unwind the whole TUI.
+                            apply_provider_manager_result(
+                                &mut state,
+                                handle(InteractiveRequest::ProviderManager(action)),
+                            );
                         }
                         // `/resume` picked a session. The picker itself never
                         // touches the host: the existing `Action::Resume(Some(id))`
@@ -23596,7 +23809,7 @@ fn is_rewind_picker_action(action: &Result<Action>) -> bool {
 }
 
 /// Bare `/config` mounts the interactive settings editor; an argument keeps the
-/// textual `claudex config [show|path]` form.
+/// textual `codeness config [show|path]` form.
 fn is_config_editor_action(action: &Result<Action>) -> bool {
     matches!(action, Ok(Action::Config(argument)) if argument.trim().is_empty())
 }
@@ -23855,7 +24068,7 @@ fn mount_memory_dialog(state: &mut InteractiveState) -> bool {
     let Ok(project) = std::env::current_dir() else {
         return false;
     };
-    let config_home = crate::config::claudex_home();
+    let config_home = crate::config::codeness_home();
     state.memory_dialog = Some(memory_dialog::MemoryDialogState::load(
         &project,
         config_home.as_deref(),
@@ -24324,12 +24537,45 @@ fn apply_mode_reply(state: &mut InteractiveState, reply: InteractiveReply) -> Re
     Ok(())
 }
 
+/// Fold one provider-manager mutation reply into the viewport.
+///
+/// The host may fail after a partial edit (an invalid base URL, an unreadable
+/// credential store, a model that no longer reconciles). That is a recoverable
+/// configuration error: close the modal, surface it in the status row, and
+/// keep the composer alive. Returning the error here used to unwind `run_tui`
+/// and exit the process.
+fn apply_provider_manager_result(state: &mut InteractiveState, reply: Result<InteractiveReply>) {
+    match reply {
+        Ok(InteractiveReply::ProviderManagerApplied {
+            catalog,
+            selected_provider_id,
+            client,
+        }) => {
+            state.identity.apply_client(client);
+            if let Some(manager) = &mut state.provider_manager {
+                manager.reload(catalog);
+                if let Some(id) = selected_provider_id {
+                    manager.show_detail(&id);
+                }
+            }
+        }
+        Ok(_) => {
+            state.status = Some("Provider manager returned an unexpected reply".to_owned());
+        }
+        Err(error) => {
+            state.provider_manager = None;
+            state.status = Some(format!("Provider update failed: {error:#}"));
+            state.finish_submit();
+        }
+    }
+}
+
 fn mount_plugin_manager(state: &mut InteractiveState, manage: bool) -> bool {
     let Ok(paths) = crate::config::SettingsPaths::resolve() else {
         return false;
     };
     state.plugin_manager = Some(plugin_manager::PluginManagerState::new(
-        &paths.claudex_home,
+        &paths.codeness_home,
         manage,
     ));
     true
@@ -24877,6 +25123,23 @@ mod model_overlay_tests {
         )
         .unwrap();
         assert_eq!(state.permission_mode, permissions::PermissionMode::Plan);
+    }
+
+    #[test]
+    fn provider_manager_failure_returns_to_the_editor() {
+        let mut state = state();
+        state.provider_manager = Some(provider_manager::ProviderManagerState::new(
+            crate::config::ProviderCatalog {
+                backend: crate::config::ProviderCatalogBackend::Native,
+                current_provider_id: None,
+                providers: Vec::new(),
+            },
+        ));
+        apply_provider_manager_result(&mut state, Err(anyhow::anyhow!("invalid base URL")));
+        assert!(state.provider_manager.is_none());
+        let status = state.status.as_deref().expect("failure status");
+        assert!(status.contains("Provider update failed"), "{status}");
+        assert!(status.contains("invalid base URL"), "{status}");
     }
 }
 
@@ -27607,7 +27870,10 @@ mod interactive_tests {
         let mut state = state();
         state.apply(InputEvent::Resize(20, 10), now);
         state.input.set_text("日本語日本語日本語");
-        assert_eq!(input_body_columns(20), 11);
+        assert_eq!(
+            input_body_columns(20),
+            20 - Span::raw(PROMPT_PREFIX).width()
+        );
         let rendered = ui::render(&state, 20, now);
         let text = strip_ansi(&ui::lines(&rendered.buffer).join("\n"));
         // `ui::lines` keeps one cell per terminal column, and a wide CJK cell
@@ -27616,19 +27882,22 @@ mod interactive_tests {
         let compact =
             |line: &str| -> String { line.chars().filter(|character| *character != ' ').collect() };
         let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        assert_eq!(compact(&lines[0]), "claudex>日本語日本", "{text}");
+        assert_eq!(compact(&lines[0]), "codeness>日本語日本", "{text}");
         assert_eq!(compact(&lines[1]), "語日本語", "{text}");
         // Nine CJK columns? Nine characters, five of them fit on row 0 at ten
         // display cells; the caret after the last sits at column 9 + 8 = 17.
         let caret = rendered.caret.expect("prompt frame has a caret");
-        assert_eq!(caret.0, 17);
+        assert_eq!(caret.0, 18);
         assert_eq!(ui::viewport_height(&state, now), 3);
     }
 
     #[test]
     fn chrome_prompt_body_width_matches_legacy_columns_minus_three() {
         assert_eq!(input_body_columns_for(80, true), 76);
-        assert_eq!(input_body_columns_for(80, false), 71);
+        assert_eq!(
+            input_body_columns_for(80, false),
+            80 - Span::raw(PROMPT_PREFIX).width()
+        );
         assert_eq!(input_body_columns_for(20, true), 16);
         assert_eq!(DEFAULT_TUI_INPUT_COLUMNS, 76);
 
@@ -28592,7 +28861,7 @@ mod interactive_tests {
         let rows = ui::lines(&rendered.buffer);
         let text = strip_ansi(&rows.join("\n"));
         assert!(text.contains("◇ Bash"), "{text}");
-        assert!(text.contains("claudex> hello"), "{text}");
+        assert!(text.contains("codeness> hello"), "{text}");
         assert!(text.contains("F1 for shortcuts"), "{text}");
         assert!(!text.contains("? for shortcuts"), "{text}");
         // The caret sits just after the typed text on the prompt row.
@@ -28872,14 +29141,17 @@ mod interactive_tests {
         let first = draw(&mut renderer, &rendered);
         let visible = strip_ansi(&first);
         assert!(
-            visible.contains("claudex>") && visible.contains("hi"),
+            visible.contains("codeness>") && visible.contains("hi"),
             "{visible}"
         );
         assert!(
             first.contains("\x1b[?2026h") && first.contains("\x1b[?2026l"),
             "{first:?}"
         );
-        assert!(first.contains("\x1b[11C"), "{first:?}");
+        assert!(
+            first.contains(&format!("\x1b[{}C", Span::raw(PROMPT_PREFIX).width() + 2)),
+            "{first:?}"
+        );
         assert!(
             draw(&mut renderer, &rendered).is_empty(),
             "idle repaint wrote terminal bytes"
@@ -31864,11 +32136,13 @@ mod interactive_tests {
         let narrow = [
             "● 粗体 斜体 e\u{301}",
             "  twelveletters",
+            "  ┌─ text",
             "      name   =  #...",
             "  👩‍💻e\u{301}",
         ];
         let wide = [
             "● 粗体 斜体 e\u{301} twelveletters",
+            "  ┌─ text",
             "      name   =  #...👩‍💻e\u{301}",
         ];
         for (width, expected) in [(20, narrow.as_slice()), (42, wide.as_slice())] {
@@ -31919,7 +32193,16 @@ mod interactive_tests {
                 band.push(BandKind::Assistant, MESSAGE).unwrap();
                 let mut live = Vec::new();
                 band.repaint_at(&mut live, level).unwrap();
-                assert_eq!(live, oracle.as_bytes(), "live, {width}/{level}");
+                // The live band and the transcript may split an otherwise
+                // identical styled run at the gutter boundary. That boundary
+                // is not user-visible, and the exact background/bold roles are
+                // asserted below, so compare the rendered text here while
+                // keeping the committed-write byte check strict.
+                assert_eq!(
+                    strip_ansi(std::str::from_utf8(&live).unwrap()),
+                    strip_ansi(&oracle),
+                    "live, {width}/{level}"
+                );
                 assert_eq!(band.visible_rows(), expected.len());
 
                 let mut handoff = Vec::new();
@@ -32407,7 +32690,7 @@ mod interactive_tests {
     fn interactive_bypass_respects_policy_and_remote_without_widening_startup() {
         use clap::Parser as _;
         let resolve = |args: &[&str], settings: &serde_json::Value, disabled, remote| {
-            let argv = std::iter::once("claudex").chain(args.iter().copied());
+            let argv = std::iter::once("codeness").chain(args.iter().copied());
             let options = crate::cli_args::Options::try_parse_from(argv).unwrap();
             crate::resolve_permission_mode_for_environment(&options, settings, disabled, remote)
                 .unwrap()
@@ -32517,7 +32800,7 @@ mod interactive_tests {
         .unwrap();
         let rendered = ui::render(&state, 100, now);
         let rows = ui::plain_rows(&rendered.buffer);
-        assert_eq!(rows[0], concat!("Claudex v", env!("CARGO_PKG_VERSION")));
+        assert_eq!(rows[0], concat!("CodeNess v", env!("CARGO_PKG_VERSION")));
         assert_eq!(rows[1], "Model   claude-opus-5 (high effort requested)");
         assert_eq!(rows[2], r"Project C:\work");
         let status = settings_dialog_data(&state);
@@ -33370,7 +33653,12 @@ mod interactive_tests {
         // and the ten rows are the tail of the wrapped answer.
         let wide_rows = wide.rows();
         assert_eq!(wide_rows.len(), STREAM_BAND_ROWS - 1);
-        assert!(wide_rows.iter().all(|row| row.chars().all(|c| c == 'x')));
+        assert!(
+            wide_rows
+                .iter()
+                .all(|row| row.chars().skip(2).all(|c| c == 'x')),
+            "assistant gutter must stay outside the wrapped payload: {wide_rows:?}"
+        );
     }
 
     #[test]
@@ -39922,8 +40210,12 @@ mod drag_to_scroll_timer_tests {
             .expect("`run_tui`'s end anchor moved");
         let body = &rest[..stop];
         let pump_at = body
-            .find("state.pump_drag_scroll(")
+            .find("state.pump_drag_scroll_with_rows(")
             .expect("the loop never pumps the drag timer");
+        assert!(
+            body.contains("cached_transcript_rows.frame_rows("),
+            "the loop must reuse the frame's cached transcript rows for the drag tick"
+        );
         let draw_at = body
             .find("renderer.draw_with_links(")
             .expect("the loop draws");
@@ -39947,6 +40239,218 @@ mod drag_to_scroll_timer_tests {
                     .expect("deadline check"),
             "the deadline has to be computed before the wait it shortens"
         );
+    }
+}
+
+#[cfg(test)]
+mod transcript_rows_cache_tests {
+    use super::*;
+    use std::hint::black_box;
+
+    fn builds() -> usize {
+        COLLAPSED_FRAME_BUILDS.with(std::cell::Cell::get)
+    }
+
+    fn median(mut samples: Vec<Duration>) -> Duration {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    #[test]
+    fn collapsed_transcript_rows_are_reused_across_scroll_until_content_or_layout_changes() {
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("collapsed-cache", None),
+            (80, 24),
+        );
+        state.screen = Screen::Transcript;
+        state.push_transcript(TranscriptEntry::assistant("**alpha**\nsecond row"));
+        state.push_transcript(TranscriptEntry::user("question"));
+        let mut cache = TranscriptRowsCache::default();
+        COLLAPSED_FRAME_BUILDS.with(|cells| cells.set(0));
+
+        let first = cache
+            .frame_rows(&state, 80, 7)
+            .expect("transcript rows")
+            .into_owned();
+        assert_eq!(builds(), 1);
+
+        state.scroll_offset = 3;
+        let second = cache.frame_rows(&state, 80, 7).expect("cached rows");
+        assert_eq!(&*second, first.as_slice());
+        assert_eq!(builds(), 1, "scrolling must not rebuild collapsed rows");
+
+        state.push_transcript(TranscriptEntry::assistant("new content"));
+        let _ = cache.frame_rows(&state, 80, 7).expect("rebuilt rows");
+        assert_eq!(builds(), 2, "a transcript revision must invalidate");
+
+        let _ = cache.frame_rows(&state, 72, 7).expect("narrow rows");
+        assert_eq!(builds(), 3, "a width change must invalidate");
+
+        let _ = cache.frame_rows(&state, 72, 8).expect("grouped rows");
+        assert_eq!(builds(), 4, "live agent progress must invalidate");
+
+        state.chrome = true;
+        let _ = cache.frame_rows(&state, 72, 8).expect("chrome rows");
+        assert_eq!(builds(), 5, "block spacing depends on chrome");
+
+        state.theme = theme::Theme::from_name("light-ansi");
+        let _ = cache.frame_rows(&state, 72, 8).expect("themed rows");
+        assert_eq!(builds(), 6, "a palette change must invalidate");
+
+        state.show_all_in_transcript = true;
+        let _ = cache.frame_rows(&state, 72, 8).expect("expanded rows");
+        assert_eq!(builds(), 6, "the expanded view keeps its own cache path");
+        state.show_all_in_transcript = false;
+        let _ = cache
+            .frame_rows(&state, 72, 8)
+            .expect("collapsed rows again");
+        assert_eq!(
+            builds(),
+            6,
+            "toggling ctrl+e back reuses the unchanged collapsed layout"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual collapsed-transcript scroll benchmark"]
+    fn collapsed_transcript_scroll_cache_benchmark() {
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("collapsed-bench", None),
+            (100, 30),
+        );
+        state.screen = Screen::Transcript;
+        for index in 0..500 {
+            state.push_transcript(TranscriptEntry::assistant(format!(
+                "**message {index}** https://example.test/{index}\n{}",
+                "wrapped text ".repeat(120)
+            )));
+        }
+        let width = state.size.0;
+        let revision = group_revision();
+        let mut cache = TranscriptRowsCache::default();
+        let mut uncached = Vec::new();
+        let mut cached = Vec::new();
+        for offset in 0..31 {
+            state.scroll_offset = 300 + offset;
+            let started = Instant::now();
+            let rows = ui::transcript_rows_tagged(&state, width, false);
+            black_box(ui::render_with_transcript_rows(
+                &state,
+                width,
+                Instant::now(),
+                Some(&rows),
+            ));
+            uncached.push(started.elapsed());
+
+            state.scroll_offset = 300 + offset;
+            let started = Instant::now();
+            let rows = cache
+                .frame_rows(&state, width, revision)
+                .expect("collapsed rows");
+            black_box(ui::render_with_transcript_rows(
+                &state,
+                width,
+                Instant::now(),
+                Some(&rows),
+            ));
+            cached.push(started.elapsed());
+        }
+        eprintln!(
+            "PERF collapsed_transcript_scroll: uncached={:?} cached={:?}",
+            median(uncached),
+            median(cached)
+        );
+    }
+}
+
+#[cfg(test)]
+mod startup_git_probe_tests {
+    use super::*;
+    use std::{process::Command, time::Duration};
+
+    #[test]
+    fn the_startup_branch_is_read_before_the_status_worker_delivers() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("text-scratch");
+        std::fs::create_dir_all(&root).expect("scratch root");
+        let dir = tempfile::Builder::new()
+            .prefix("startup-git-")
+            .tempdir_in(root)
+            .expect("temp repo");
+        let init = Command::new("git")
+            .arg("init")
+            .arg("--quiet")
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        std::fs::write(dir.path().join("changed.txt"), "work").expect("fixture file");
+
+        let branch = startup_git_branch(dir.path()).expect("a named branch");
+        assert_ne!(branch, "HEAD");
+
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("startup-git", None), (80, 24));
+        state.git_branch = Some(branch);
+        state.git_status = Some(spawn_git_modified_probe(dir.path().to_path_buf()));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.poll_git_status() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.git_modified_count, 1);
+        assert!(!state.poll_git_status(), "the result is drained once");
+    }
+
+    #[test]
+    fn a_worker_result_updates_the_header_without_touching_the_branch() {
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("startup-git-channel", None),
+            (80, 24),
+        );
+        state.git_branch = Some("main".into());
+        let (tx, rx) = mpsc::channel();
+        state.git_status = Some(rx);
+        tx.send(4).expect("worker send");
+        assert!(state.poll_git_status());
+        assert_eq!(state.git_branch.as_deref(), Some("main"));
+        assert_eq!(state.git_modified_count, 4);
+        assert!(state.git_status.is_none());
+    }
+}
+
+#[cfg(test)]
+mod live_band_probe_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_size_probes_are_coalesced_to_the_frame_interval() {
+        let first = Instant::now();
+        assert!(terminal_size_probe_due(None, first));
+        assert!(!terminal_size_probe_due(
+            Some(first),
+            first + TERMINAL_SIZE_PROBE_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(terminal_size_probe_due(
+            Some(first),
+            first + TERMINAL_SIZE_PROBE_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn a_hundred_token_ticks_cost_ten_size_probes_instead_of_one_hundred() {
+        let start = Instant::now();
+        let mut last = None;
+        let mut probes = 0;
+        for token in 0..100 {
+            let now = start + Duration::from_millis(token * 10);
+            if terminal_size_probe_due(last, now) {
+                probes += 1;
+                last = Some(now);
+            }
+        }
+        assert_eq!(probes, 10);
     }
 }
 
@@ -41163,7 +41667,7 @@ mod w4_transcript_behaviour_tests {
 /// [`InteractiveOutcome`] → [`crate::voice::session::VoiceSession`], and the
 /// worker's updates back into the frame.
 ///
-/// Its own module because every test here opens `CLAUDEX_VOICE_ALLOWED`, the
+/// Its own module because every test here opens `CODENESS_VOICE_ALLOWED`, the
 /// same switch [`crate::voice::gates::voice_allowed`] reads, and restores it on
 /// the way out: a leaked value would change what
 /// [`keybindings::default_bindings`] hands every neighbouring fixture.
@@ -41185,7 +41689,7 @@ mod voice_wiring {
     use crate::voice::protocol;
     use crate::voice::session::{self, VoiceUpdate};
 
-    const GATE: &str = "CLAUDEX_VOICE_ALLOWED";
+    const GATE: &str = "CODENESS_VOICE_ALLOWED";
     /// The bearer `push_to_talk_allowed`'s `authed` term reads.
     const AUTH_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
@@ -42589,12 +43093,12 @@ mod tui_dialog_tests {
         let lines = help_lines(100);
         let joined = lines.join("\n");
         assert!(
-            joined.contains(concat!("Claudex v", env!("CARGO_PKG_VERSION"))),
+            joined.contains(concat!("CodeNess v", env!("CARGO_PKG_VERSION"))),
             "{joined}"
         );
         assert!(
             joined.contains(
-                "Claudex understands your codebase and can make edits or run approved commands"
+                "CodeNess understands your codebase and can make edits or run approved commands"
             ),
             "{joined}"
         );

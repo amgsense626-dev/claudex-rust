@@ -30,7 +30,7 @@
 //! Known divergence: legacy swallows a failed `mkdir(<config home>/usage-data)`
 //! and then throws from its own `writeFile` (`insights.ts:3004-3010`). This
 //! port has no writer to fail, so an unusable directory is replaced by
-//! `<temp>/claudex-usage-data` and the prompt says so, instead of handing the
+//! `<temp>/codeness-usage-data` and the prompt says so, instead of handing the
 //! model a path nothing can be written to.
 //!
 //! It re-reads nothing: discovery is [`session_jsonl::discover`], the legacy
@@ -108,7 +108,7 @@ const SESSION_META_DIR: &str = "session-meta";
 /// (`insights.ts:3004-3010`); this port has no writer, so a writable
 /// replacement keeps the prompt's pointer honest instead of failing the
 /// command.
-const FALLBACK_USAGE_DATA_DIR: &str = "claudex-usage-data";
+const FALLBACK_USAGE_DATA_DIR: &str = "codeness-usage-data";
 
 /// The narrative sections legacy generates in parallel model calls
 /// (`insights.ts:1336-1476`, rendered at `:1966-2269`), in report order.
@@ -905,7 +905,7 @@ fn report_prompt_for_home(home: &Path) -> Result<String> {
 enum ReportDir {
     /// `<config home>/usage-data`, legacy's `getDataDir()` (`insights.ts:420-425`).
     Legacy(PathBuf),
-    /// `<temp>/claudex-usage-data` standing in for an unusable legacy
+    /// `<temp>/codeness-usage-data` standing in for an unusable legacy
     /// directory, with the legacy path kept for the prompt's disclosure.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Fallback { path: PathBuf, legacy: PathBuf },

@@ -177,7 +177,7 @@ fn explicit_file_inline_and_default_settings_share_the_same_native_session() {
         (None, "--resume", "third"),
     ] {
         let mut cmd = scrubbed_command(dir.path(), &url);
-        cmd.env("CLAUDEX_MIRROR_LEGACY_SESSION", "0");
+        cmd.env("CODENESS_MIRROR_LEGACY_SESSION", "0");
         if let Some(value) = settings {
             cmd.args(["--settings", value]);
         }
@@ -594,27 +594,27 @@ fn isolated_command(dir: &std::path::Path) -> Command {
     let roaming = home.join("AppData/Roaming");
     std::fs::create_dir_all(&local).unwrap();
     std::fs::create_dir_all(&roaming).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("LOCALAPPDATA", local)
         .env("APPDATA", roaming)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         // Redirect the LEGACY home (~/.doge) into an EMPTY temp dir as well:
         // the provenance read walks it for the custom-api store + managed
         // primaryApiKey (auth.ts:257/1084), and this host has a real ~/.doge.
         // An empty store is what makes "none" deterministic AND keeps provider
         // resolution on the loopback mock (no Doge provider to hijack base_url).
-        // It is a DIFFERENT directory from CLAUDEX_CONFIG_DIR on purpose: when
+        // It is a DIFFERENT directory from CODENESS_CONFIG_DIR on purpose: when
         // the two homes coincide, the native auto-memory path is by definition
         // "inside the read-only legacy home", and `ensure_memory_directory`
         // (prompt_memory.rs:536-561) correctly refuses to create it — which made
         // every fixture here die at startup. Emptiness, not coincidence, is what
         // the provenance assertions need.
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_API_KEY", "fixture")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         // The init envelope computes apiKeySource from the process env
         // (auth.ts:227-351 port); NODE_ENV/CI inherited from a harness shell
@@ -639,11 +639,11 @@ fn isolated_command(dir: &std::path::Path) -> Command {
         .env_remove("CLAUDE_CODE_EFFORT_LEVEL")
         .env_remove("MAX_THINKING_TOKENS")
         .env_remove("ANTHROPIC_MODEL")
-        .env_remove("CLAUDEX_MODEL")
-        .env_remove("CLAUDEX_MODEL_FAST")
-        .env_remove("CLAUDEX_MODEL_BALANCE")
-        .env_remove("CLAUDEX_MODEL_QUALITY")
-        .env_remove("CLAUDEX_LEGACY_MODEL_MIGRATION")
+        .env_remove("CODENESS_MODEL")
+        .env_remove("CODENESS_MODEL_FAST")
+        .env_remove("CODENESS_MODEL_BALANCE")
+        .env_remove("CODENESS_MODEL_QUALITY")
+        .env_remove("CODENESS_LEGACY_MODEL_MIGRATION")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
@@ -762,9 +762,9 @@ fn an_openai_request_does_not_preconnect_to_an_unselected_messages_endpoint() {
     let (active_url, requests, active) = server(vec![response("selected endpoint")]);
     let mut command = scrubbed_command(dir.path(), &active_url);
     for key in [
-        "CLAUDEX_HTTPS_PROXY",
-        "CLAUDEX_HTTP_PROXY",
-        "CLAUDEX_PROXY",
+        "CODENESS_HTTPS_PROXY",
+        "CODENESS_HTTP_PROXY",
+        "CODENESS_PROXY",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -947,7 +947,7 @@ fn main_agent_model_selection_cannot_escape_the_active_profile_or_allowlist() {
         std::fs::write(native.join("settings.json"), settings.to_string()).unwrap();
         let output = isolated_command(dir.path())
             .env("LAB_TEST_KEY", "fixture")
-            .env("CLAUDEX_MAX_RETRIES", "0")
+            .env("CODENESS_MAX_RETRIES", "0")
             .args([
                 "-p",
                 "--no-session-persistence",
@@ -1121,7 +1121,7 @@ fn persistence_policy_controls_session_files_but_not_the_provider_reply() {
         }
         let (url, rx, server) = server(vec![response("complete reply")]);
         let mut command = scrubbed_command(dir.path(), &url);
-        command.env("CLAUDEX_MIRROR_LEGACY_SESSION", "1").arg("-p");
+        command.env("CODENESS_MIRROR_LEGACY_SESSION", "1").arg("-p");
         if explicit_off {
             command.arg("--no-session-persistence");
         }
@@ -1221,7 +1221,7 @@ fn init_envelope_leads_stream_with_runtime_api_key_source() {
     // persistence (legacy getSessionId is process-level, state.ts:331).
     assert!(!init["uuid"].as_str().unwrap().is_empty());
     assert!(!init["session_id"].as_str().unwrap().is_empty());
-    // claude_code_version is the bare package version, not the "(Claudex
+    // claude_code_version is the bare package version, not the "(CodeNess
     // Legacy)" --version label: systemInit.ts:74 emits MACRO.VERSION, which is
     // `pkg.legacyVersion ?? pkg.version` (bootstrapMacro.ts:14) = `0.1.0-legacy`.
     // Read from package.json, not restated: the crate has no lib target to link,
@@ -1653,7 +1653,7 @@ fn invalid_structured_final_text_is_neither_retried_nor_committed() {
     let env = [
         ("MAX_STRUCTURED_OUTPUT_RETRIES", "2"),
         ("CLAUDE_CODE_MAX_RETRIES", "0"),
-        ("CLAUDEX_MIRROR_LEGACY_SESSION", "0"),
+        ("CODENESS_MIRROR_LEGACY_SESSION", "0"),
     ];
     let (url, rx, handle) = server(vec![response("previous valid answer")]);
     let first = cli_with_env(dir.path(), &url, &["-p", "--session-id", id, "first"], &env);

@@ -31,7 +31,7 @@ impl PluralCategory {
     }
 }
 
-/// Supported locales in claudex
+/// Supported locales in codeness
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Locale {
     #[serde(rename = "en")]
@@ -157,13 +157,13 @@ impl LocaleDetector {
 
     /// The raw value of an explicit UI-language environment override.
     ///
-    /// `CLAUDEX_LANG` is the documented spelling; `CLAUDEX_LOCALE` is accepted
+    /// `CODENESS_LANG` is the documented spelling; `CODENESS_LOCALE` is accepted
     /// as a synonym because the setting and the CLI flag both call the value a
     /// locale. The raw string is returned (rather than a parsed locale) so the
     /// precedence helper can ignore a malformed override and continue to the
     /// next source instead of failing startup.
     pub fn explicit_env_value(&self) -> Option<String> {
-        for var in ["CLAUDEX_LANG", "CLAUDEX_LOCALE"] {
+        for var in ["CODENESS_LANG", "CODENESS_LOCALE"] {
             if let Ok(value) = std::env::var(var) {
                 return Some(value);
             }

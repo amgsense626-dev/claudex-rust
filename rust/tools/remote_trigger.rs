@@ -386,7 +386,7 @@ impl CallContext {
     /// reproduces legacy's "not authenticated" throw. Fill the two options via
     /// [`resolve_access_token`] / [`resolve_organization_uuid`], which port
     /// legacy's lookup chains; the orchestrator's auth wiring owns where the
-    /// JSON documents come from (`~/.claudex/oauth.json` for the token record,
+    /// JSON documents come from (`~/.codeness/oauth.json` for the token record,
     /// the global config for `oauthAccount`).
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn production() -> Self {

@@ -262,17 +262,17 @@ struct Run<'a> {
 }
 
 fn cli(run: Run<'_>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(run.work)
-        .env("CLAUDEX_CONFIG_DIR", run.config)
-        .env("CLAUDEX_API_KEY", "r137-apiverify-fixture-key")
+        .env("CODENESS_CONFIG_DIR", run.config)
+        .env("CODENESS_API_KEY", "r137-apiverify-fixture-key")
         .env("ANTHROPIC_API_KEY", "r137-apiverify-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         // The startup bootstrap fetch would be a second, non-model request.
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env_remove("NODE_ENV")
-        .env("CLAUDEX_BASE_URL", run.base_url)
+        .env("CODENESS_BASE_URL", run.base_url)
         .env("ANTHROPIC_BASE_URL", run.base_url)
         .env("HTTP_PROXY", "http://127.0.0.1:9")
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
@@ -281,7 +281,7 @@ fn cli(run: Run<'_>) -> Output {
         // The legacy name outranks the native one; remove an inherited value so
         // a developer shell cannot silently change the retry budget.
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env("API_TIMEOUT_MS", "20000")
         .args([
             "--api-format",
@@ -301,7 +301,7 @@ fn cli(run: Run<'_>) -> Output {
     command
         .args(run.args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 fn ndjson(output: &Output) -> Vec<Value> {
@@ -418,7 +418,7 @@ fn x_should_retry_true_reissues_a_fatal_status_on_the_wire() {
         config: config.path(),
         base_url: &url,
         streaming: false,
-        env: vec![("CLAUDEX_MAX_RETRIES", "2")],
+        env: vec![("CODENESS_MAX_RETRIES", "2")],
         args: vec!["-p", "ping"],
     });
     drop(stop);
@@ -476,7 +476,7 @@ fn an_http_date_retry_after_delays_the_live_retry() {
         config: config.path(),
         base_url: &url,
         streaming: false,
-        env: vec![("CLAUDEX_MAX_RETRIES", "2")],
+        env: vec![("CODENESS_MAX_RETRIES", "2")],
         args: vec!["-p", "ping"],
     });
     drop(stop);
@@ -517,7 +517,7 @@ fn a_429_unified_reset_delays_the_live_retry() {
         config: config.path(),
         base_url: &url,
         streaming: false,
-        env: vec![("CLAUDEX_MAX_RETRIES", "2")],
+        env: vec![("CODENESS_MAX_RETRIES", "2")],
         args: vec!["-p", "ping"],
     });
     drop(stop);
@@ -553,7 +553,7 @@ fn retry_after_outranks_the_429_reset_header_on_the_wire() {
         config: config.path(),
         base_url: &url,
         streaming: false,
-        env: vec![("CLAUDEX_MAX_RETRIES", "2")],
+        env: vec![("CODENESS_MAX_RETRIES", "2")],
         args: vec!["-p", "ping"],
     });
     drop(stop);
@@ -587,7 +587,7 @@ fn the_exponential_backoff_waits_before_the_second_attempt() {
         config: config.path(),
         base_url: &url,
         streaming: false,
-        env: vec![("CLAUDEX_MAX_RETRIES", "1")],
+        env: vec![("CODENESS_MAX_RETRIES", "1")],
         args: vec!["-p", "ping"],
     });
     drop(stop);
@@ -624,7 +624,7 @@ fn an_exhausted_retry_budget_stops_after_the_configured_attempts() {
         config: config.path(),
         base_url: &url,
         streaming: false,
-        env: vec![("CLAUDEX_MAX_RETRIES", "2")],
+        env: vec![("CODENESS_MAX_RETRIES", "2")],
         args: vec!["-p", "ping"],
     });
     drop(stop);

@@ -134,9 +134,9 @@ const MAX_PROVIDER_CREDENTIAL_BYTES: u64 = 1024 * 1024;
 pub struct ImportTarget {
     /// Legacy documents root (`CLAUDE_CONFIG_DIR` else `~/.doge`).
     pub legacy_root: PathBuf,
-    /// Native home (`CLAUDEX_CONFIG_DIR` else `~/.claudex`).
+    /// Native home (`CODENESS_CONFIG_DIR` else `~/.codeness`).
     pub native_home: PathBuf,
-    /// Whether `CLAUDEX_CONFIG_DIR` was pinned by the user (an isolated home).
+    /// Whether `CODENESS_CONFIG_DIR` was pinned by the user (an isolated home).
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub pinned_home: bool,
 }
@@ -145,28 +145,28 @@ pub struct ImportTarget {
 ///
 /// Rules (mirroring `config.rs::doge_root` and `SettingsPaths::resolve`):
 /// - Legacy root: `CLAUDE_CONFIG_DIR` (non-empty) else `~/.doge`.
-/// - Native home: `CLAUDEX_CONFIG_DIR` (non-empty) else `~/.claudex`.
-/// - When the native home is pinned (`CLAUDEX_CONFIG_DIR` set) the import is
+/// - Native home: `CODENESS_CONFIG_DIR` (non-empty) else `~/.codeness`.
+/// - When the native home is pinned (`CODENESS_CONFIG_DIR` set) the import is
 ///   refused unless the caller passes `allow_pinned: true` (the `--from`
 ///   explicit-path case). This matches the isolated-home guard: a pinned home
 ///   must not silently acquire credentials from a different user's default
 ///   legacy home.
 pub fn resolve_import_target(allow_pinned: bool) -> anyhow::Result<ImportTarget> {
     let pinned_home =
-        std::env::var_os("CLAUDEX_CONFIG_DIR").is_some_and(|value| !value.as_os_str().is_empty());
+        std::env::var_os("CODENESS_CONFIG_DIR").is_some_and(|value| !value.as_os_str().is_empty());
     if pinned_home && !allow_pinned {
         bail!(
-            "refusing to import legacy providers into a pinned CLAUDEX_CONFIG_DIR \
+            "refusing to import legacy providers into a pinned CODENESS_CONFIG_DIR \
              (isolated home); pass --from <legacy-dir> to import explicitly"
         );
     }
 
-    let native_home = std::env::var_os("CLAUDEX_CONFIG_DIR")
+    let native_home = std::env::var_os("CODENESS_CONFIG_DIR")
         .map(PathBuf::from)
         .filter(|value| !value.as_os_str().is_empty())
         .map(|value| crate::config::normalize_path_nfc(&value))
-        .or_else(|| crate::config::home_dir().map(|home| home.join(".claudex")))
-        .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?;
+        .or_else(|| crate::config::home_dir().map(|home| home.join(".codeness")))
+        .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?;
 
     let legacy_root = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
@@ -184,16 +184,16 @@ pub fn resolve_import_target(allow_pinned: bool) -> anyhow::Result<ImportTarget>
 
 /// The isolated-home guard for a caller-supplied `--from <legacy-dir>`.
 ///
-/// When `CLAUDEX_CONFIG_DIR` is pinned the import is allowed ONLY if the
+/// When `CODENESS_CONFIG_DIR` is pinned the import is allowed ONLY if the
 /// caller explicitly supplied a legacy path; a default-home lookup would
 /// borrow a different user's legacy home into an isolated native home.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn check_pinned_home_guard(allow_pinned: bool) -> anyhow::Result<()> {
     let pinned =
-        std::env::var_os("CLAUDEX_CONFIG_DIR").is_some_and(|value| !value.as_os_str().is_empty());
+        std::env::var_os("CODENESS_CONFIG_DIR").is_some_and(|value| !value.as_os_str().is_empty());
     if pinned && !allow_pinned {
         bail!(
-            "refusing to import legacy providers into a pinned CLAUDEX_CONFIG_DIR \
+            "refusing to import legacy providers into a pinned CODENESS_CONFIG_DIR \
              (isolated home); pass --from <legacy-dir> to import explicitly"
         );
     }
@@ -343,7 +343,7 @@ pub fn read_legacy_documents_checked(root: &Path) -> anyhow::Result<(Value, Valu
     Ok((credentials, global))
 }
 
-/// Write the secure sidecar document (`~/.claudex/.credentials.json`) in the
+/// Write the secure sidecar document (`~/.codeness/.credentials.json`) in the
 /// same `{customApiEndpoint:{providers:[{id,apiKey}]}}` shape legacy uses
 /// (`customApiStorage.ts:236` / `plainTextStorage.ts:15`). Legacy's `0o600`
 /// (`plainTextStorage.ts:64`) is not expressible on Windows, so the shared
@@ -384,7 +384,7 @@ pub fn write_secure_sidecar(native_home: &Path, secure_entries: &[Value]) -> any
     Ok(())
 }
 
-/// Write the settings document (`~/.claudex/config.json`) with `providers` +
+/// Write the settings document (`~/.codeness/config.json`) with `providers` +
 /// `current_provider_id` from the import, merged over any existing content.
 ///
 /// The settings document MUST NOT contain any `apiKey` (verified by the
@@ -432,7 +432,7 @@ pub fn write_settings_document(native_home: &Path, settings_file: &Value) -> any
 ///
 /// `legacy_root` is the source directory (`CLAUDE_CONFIG_DIR` else `~/.doge`,
 /// or an explicit `--from` path); `native_home` is the destination
-/// (`CLAUDEX_CONFIG_DIR` else `~/.claudex`).
+/// (`CODENESS_CONFIG_DIR` else `~/.codeness`).
 ///
 /// Returns the number of profiles imported and how many carried a key.
 pub fn run_import_legacy_providers(
@@ -481,7 +481,7 @@ pub fn run_import_legacy_providers(
 }
 
 /// The result of an explicit compatibility import: two documents the caller
-/// may adopt (into `~/.claudex/config.json` and a secure sidecar file) or
+/// may adopt (into `~/.codeness/config.json` and a secure sidecar file) or
 /// discard. Nothing here writes anything anywhere.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RustCompatImport {
@@ -1098,9 +1098,9 @@ mod tests {
             );
         }
         let envelope: Value = serde_json::from_str(&on_disk).unwrap();
-        assert_eq!(envelope["claudexCredential"]["version"], 1);
+        assert_eq!(envelope["codenessCredential"]["version"], 1);
         assert_eq!(
-            envelope["claudexCredential"]["protection"],
+            envelope["codenessCredential"]["protection"],
             "dpapi-current-user"
         );
 
@@ -1140,7 +1140,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), oversized);
 
         let wrong_envelope = json!({
-            "claudexCredential": {
+            "codenessCredential": {
                 "version": 1,
                 "protection": "plaintext",
                 "payload": "AAAA"
@@ -1178,7 +1178,7 @@ mod tests {
     #[test]
     fn legacy_config_explicit_import_writes_sidecar_and_settings_without_touching_legacy() {
         // Option B end-to-end: import from a temp ~/.doge fixture into a temp
-        // CLAUDEX_CONFIG_DIR; verify 0600 perms (or Windows equivalent) and
+        // CODENESS_CONFIG_DIR; verify 0600 perms (or Windows equivalent) and
         // legacy files untouched.
         let legacy_dir = tempfile::tempdir().unwrap();
         std::fs::write(legacy_dir.path().join(".credentials.json"), CREDENTIALS).unwrap();
@@ -1282,17 +1282,17 @@ mod tests {
 
     #[test]
     fn legacy_config_resolve_target_refuses_pinned_home_without_allow() {
-        // The isolated-home guard: a pinned CLAUDEX_CONFIG_DIR refuses an
+        // The isolated-home guard: a pinned CODENESS_CONFIG_DIR refuses an
         // implicit import; with allow_pinned (the --from case) it proceeds.
         // Env vars are process-global, so serialize through a lock is not
         // available here without a test harness; this test pins the guard
         // function directly and restores the environment after.
         let _env_guard = crate::test_support::process_env_guard();
-        let prev_claudex = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let prev_codeness = std::env::var_os("CODENESS_CONFIG_DIR");
         let prev_claude = std::env::var_os("CLAUDE_CONFIG_DIR");
         let dir = tempfile::tempdir().unwrap();
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", dir.path());
+            std::env::set_var("CODENESS_CONFIG_DIR", dir.path());
             std::env::set_var("CLAUDE_CONFIG_DIR", dir.path());
         }
 
@@ -1320,9 +1320,9 @@ mod tests {
 
         // Restore.
         unsafe {
-            match prev_claudex {
-                Some(value) => std::env::set_var("CLAUDEX_CONFIG_DIR", value),
-                None => std::env::remove_var("CLAUDEX_CONFIG_DIR"),
+            match prev_codeness {
+                Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
+                None => std::env::remove_var("CODENESS_CONFIG_DIR"),
             }
             match prev_claude {
                 Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),

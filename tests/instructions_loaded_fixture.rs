@@ -108,7 +108,7 @@ fn provider() -> (String, thread::JoinHandle<Value>) {
 }
 
 fn cli(root: &Path, url: &str, extra_env: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "PATHEXT", "SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
@@ -121,15 +121,15 @@ fn cli(root: &Path, url: &str, extra_env: &[(&str, &str)]) -> Output {
         .env("TMP", root.join("tmp"))
         .env("TMPDIR", root.join("tmp"))
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
         .env("LOCALAPPDATA", root.join("home"))
         .env("APPDATA", root.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-only")
+        .env("CODENESS_API_KEY", "fixture-only")
         .env(
-            "CLAUDEX_INSTRUCTIONS_FIXTURE_LOG",
+            "CODENESS_INSTRUCTIONS_FIXTURE_LOG",
             root.join("events.jsonl"),
         )
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
@@ -346,7 +346,7 @@ fn instructions_loaded_cli_audit_hook_cannot_block_the_model() {
     let output = cli(
         dir.path(),
         &url,
-        &[("CLAUDEX_INSTRUCTIONS_FIXTURE_BLOCK", "true")],
+        &[("CODENESS_INSTRUCTIONS_FIXTURE_BLOCK", "true")],
     );
     success(&output);
     server.join().unwrap();

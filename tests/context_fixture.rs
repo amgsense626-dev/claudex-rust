@@ -86,7 +86,7 @@ fn cli_prompt(
     env: &[(&str, &str)],
     prompt: &str,
 ) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
@@ -99,13 +99,13 @@ fn cli_prompt(
         .env("TMP", root.join("tmp"))
         .env("TMPDIR", root.join("tmp"))
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
         .env("LOCALAPPDATA", root.join("home"))
         .env("APPDATA", root.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-only")
+        .env("CODENESS_API_KEY", "fixture-only")
         .env("API_TIMEOUT_MS", "1500")
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
         .args([

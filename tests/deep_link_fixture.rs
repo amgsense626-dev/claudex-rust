@@ -10,11 +10,11 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn run(args: &[&str], config_dir: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(args)
-        .env("CLAUDEX_CONFIG_DIR", config_dir)
+        .env("CODENESS_CONFIG_DIR", config_dir)
         .output()
-        .expect("claudex binary runs")
+        .expect("codeness binary runs")
 }
 
 #[test]

@@ -1,4 +1,4 @@
-﻿/// The `claudex plugin` verb grammar, help text, and error bytes.
+﻿/// The `codeness plugin` verb grammar, help text, and error bytes.
 ///
 /// This is the presentation/dispatch layer for the plugin CLI: it decides what
 /// `plugin`, `plugin <verb>`, `plugin --help`, `plugin bogus`, and the whole
@@ -744,8 +744,8 @@ pub mod plugin_verb {
 
     /// `commandUsage` (`help.js:276-291`): every ANCESTOR's plain `name()`, then
     /// this command's name-with-first-alias, then `cmd.usage()`. Ancestors do NOT
-    /// carry their aliases — so the prefix reads `claudex plugin` even when the
-    /// user typed `claudex plugins`, which is why `plugins --help` is
+    /// carry their aliases — so the prefix reads `codeness plugin` even when the
+    /// user typed `codeness plugins`, which is why `plugins --help` is
     /// byte-identical to `plugin --help`.
     fn command_usage(program: &str, ancestors: &[&str], verb: &Verb) -> String {
         let mut usage = program.to_owned();
@@ -772,11 +772,11 @@ pub mod plugin_verb {
         }
         let mut node = &PLUGIN;
         // `commandUsage`'s chain starts at the TOP command's own name —
-        // `plugin marketplace` measures `Usage: claudex plugin marketplace …`,
+        // `plugin marketplace` measures `Usage: codeness plugin marketplace …`,
         // so `plugin` has to be in it even though `first` above was matched,
         // not consumed. The draft seeded this empty and popped the node's own
         // name off the end, so the nested listing printed
-        // `claudex marketplace` — 7 bytes short of legacy's 1002 and caught by
+        // `codeness marketplace` — 7 bytes short of legacy's 1002 and caught by
         // the byte-exact corpus.
         let mut ancestors: Vec<&'static str> = vec![PLUGIN.name];
         for name in rest {

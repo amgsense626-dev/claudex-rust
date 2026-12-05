@@ -1,4 +1,4 @@
-Usage: claudex agents [options]
+Usage: codeness agents [options]
 
 List configured agents
 

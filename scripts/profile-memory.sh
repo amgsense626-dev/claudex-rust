@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# Monitor memory usage of claudex during operation
+# Monitor memory usage of codeness during operation
 
 set -e
 
-if [ ! -f target/release/claudex.exe ] && [ ! -f target/release/claudex ]; then
+if [ ! -f target/release/codeness.exe ] && [ ! -f target/release/codeness ]; then
     echo "Error: Build release binary first"
     exit 1
 fi
 
-BINARY="target/release/claudex.exe"
-[ -f target/release/claudex ] && BINARY="target/release/claudex"
+BINARY="target/release/codeness.exe"
+[ -f target/release/codeness ] && BINARY="target/release/codeness"
 
 echo "=== Memory Profiling ==="
-echo "Starting claudex and monitoring memory usage..."
+echo "Starting codeness and monitoring memory usage..."
 echo "Press Ctrl+C to stop"
 echo ""
 
-# Start claudex in background
+# Start codeness in background
 $BINARY &
 PID=$!
 

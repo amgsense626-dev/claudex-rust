@@ -1,4 +1,4 @@
-﻿//! The spinner tip: the production caller of [`crate::tips`].
+//! The spinner tip: the production caller of [`crate::tips`].
 //!
 //! `rust/tips.rs` ported the whole tip corpus, the relevance predicates and the
 //! rotation rule, but nothing in the built binary ever called into it. This
@@ -60,7 +60,7 @@ pub type MaybeTip = Option<String>;
 #[derive(Debug, Clone)]
 pub struct TipStore {
     /// The config directory holding `config.json` — legacy's
-    /// `getGlobalClaudeFile()`'s parent, this port's `SettingsPaths::claudex_home`.
+    /// `getGlobalClaudeFile()`'s parent, this port's `SettingsPaths::codeness_home`.
     pub dir: PathBuf,
     /// `getGlobalConfig().numStartups` (`tipHistory.ts:4`).
     pub num_startups: u64,
@@ -108,7 +108,7 @@ impl TipStore {
     }
 
     /// The config file, mirroring `rust/compact.rs:1433` and
-    /// `rust/main.rs:4007` (`claudex_home.join("config.json")`).
+    /// `rust/main.rs:4007` (`codeness_home.join("config.json")`).
     fn file(dir: &Path) -> PathBuf {
         dir.join("config.json")
     }
@@ -380,7 +380,7 @@ impl SpinnerTipState {
     }
 
     /// Resolve everything the tip system needs from `config_dir` (the
-    /// `~/.claudex`-shaped directory legacy's global config lives in) and the
+    /// `~/.codeness`-shaped directory legacy's global config lives in) and the
     /// merged settings object.
     ///
     /// Takes the directory and the settings as arguments — the same seam
@@ -723,7 +723,8 @@ mod tests {
 
     #[test]
     fn store_read_falls_back_to_defaults_without_a_config_file() {
-        let dir = std::env::temp_dir().join(format!("claudex-tips-missing-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("codeness-tips-missing-{}", std::process::id()));
         let store = TipStore::read(&dir);
         assert_eq!(store.num_startups, 0);
         assert!(store.history.is_empty());
@@ -782,7 +783,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         std::env::temp_dir().join(format!(
-            "claudex-tips-{label}-{}-{nanos}",
+            "codeness-tips-{label}-{}-{nanos}",
             std::process::id()
         ))
     }
@@ -790,7 +791,7 @@ mod tests {
     #[test]
     fn persisting_keeps_unrelated_config_keys() {
         let dir = std::env::temp_dir().join(format!(
-            "claudex-tips-keep-{}-{}",
+            "codeness-tips-keep-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -6,7 +6,7 @@ use crate::cli_args::{InputFormat, Options, OutputFormat};
 /// Validation failure whose Display text is the exact user-visible message.
 /// `main()` prints it as `Error: {text}` and exits 1, matching the legacy
 /// validation sites (`src/main.tsx:1824-1865`) rather than the generic
-/// `claudex:` prefix used for runtime errors.
+/// `codeness:` prefix used for runtime errors.
 ///
 /// `red` records whether legacy writes this refusal through `chalk.red`
 /// (`src/main.tsx:441,467,1298,1304,1318,1344,1352,1361,1373,1382`) instead of
@@ -437,7 +437,7 @@ fn validate_service_command(options: &Options) -> Result<(), ValidationError> {
 /// Legacy's system-prompt file handling (`src/main.tsx:1348-1389`) resolves the
 /// flag and reads it before the run starts; a missing file exits 1 with
 /// `Error: <label> file not found: <resolved>` from the CLI's own exit path, not
-/// the generic `claudex:` runtime prefix. The read itself stays in
+/// the generic `codeness:` runtime prefix. The read itself stays in
 /// `main::system_prompt` — this only reproduces the not-found arm at the same
 /// pre-run point.
 fn validate_system_prompt_files(options: &Options) -> Result<(), ValidationError> {
@@ -594,7 +594,7 @@ mod tests {
     use clap::Parser;
 
     fn parse(args: &[&str]) -> Options {
-        Options::try_parse_from(std::iter::once("claudex").chain(args.iter().copied())).unwrap()
+        Options::try_parse_from(std::iter::once("codeness").chain(args.iter().copied())).unwrap()
     }
 
     #[test]
@@ -880,7 +880,7 @@ mod tests {
         // form is asserted to fail parsing in `cli_args`, and the backstop's
         // rejection is asserted here on a directly-assigned value.
         assert!(
-            Options::try_parse_from(["claudex", "--thinking", "invalid"]).is_err(),
+            Options::try_parse_from(["codeness", "--thinking", "invalid"]).is_err(),
             "the parser must refuse a value outside legacy's .choices"
         );
         let mut options = parse(&["--thinking", "enabled"]);

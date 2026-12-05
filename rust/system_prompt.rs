@@ -64,6 +64,8 @@ pub struct PromptInput {
     pub undercover: bool,
     pub interactive: bool,
     pub tools: HashSet<String>,
+    /// Tools the request advertises only after `ToolSearch` loads them.
+    pub deferred_tools: HashSet<String>,
     pub has_skills: bool,
     pub repl: bool,
     pub embedded_search: bool,
@@ -136,9 +138,13 @@ pub fn actions_section() -> String {
 /// `getUsingYourToolsSection`: REPL mode hides the dedicated-tool guidance and
 /// an empty REPL-without-task-tool section stays empty, exactly as legacy.
 pub fn using_your_tools_section(input: &PromptInput) -> String {
-    let task = if input.tools.contains("TaskCreate") {
+    let directly_available = |name: &str| {
+        input.tools.contains(name)
+            && !(input.tools.contains("ToolSearch") && input.deferred_tools.contains(name))
+    };
+    let task = if directly_available("TaskCreate") {
         "TaskCreate"
-    } else if input.tools.contains("TodoWrite") {
+    } else if directly_available("TodoWrite") {
         "TodoWrite"
     } else {
         "none"
@@ -185,6 +191,23 @@ pub fn session_specific_guidance_section(input: &PromptInput) -> Option<String> 
     }
     if input.has_skills && input.tools.contains("Skill") {
         items.push(text("session_skills"));
+    }
+    if input.tools.contains("ToolSearch") {
+        let deferred: Vec<&str> = ["TaskCreate", "TaskUpdate", "TodoWrite"]
+            .into_iter()
+            .filter(|name| input.tools.contains(*name) && input.deferred_tools.contains(*name))
+            .collect();
+        if !deferred.is_empty() {
+            let names = deferred
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            items.push(format!(
+                "The {names} tool schemas are deferred. Before using them for multi-step work, load the needed tool with ToolSearch (for example, query \"select:{}\"); do not call a deferred task tool before it is loaded.",
+                deferred[0]
+            ));
+        }
     }
     if items.is_empty() {
         return None;
@@ -313,9 +336,6 @@ pub fn get_uname_sr(input: &PromptEnvironmentInput) -> String {
 ///
 /// Legacy decides the DiscoverSkills arm from the build feature plus the
 /// enabled-tool set; the caller passes the already-gated guidance here.
-/// `agents.rs` owns the production subagent prompt assembly and is outside this
-/// lane's file scope, so this function has no production caller yet.
-#[allow(dead_code)]
 pub fn enhance_system_prompt_with_env_details(
     existing_system_prompt: &[String],
     environment: &PromptEnvironmentInput,
@@ -330,12 +350,25 @@ pub fn enhance_system_prompt_with_env_details(
     result
 }
 
+/// The subagent prompt assembly legacy performs before its first model call:
+/// the agent body, the cross-agent operating notes, and the captured
+/// environment. The notes and environment are both load-bearing: without the
+/// working directory a child guesses relative paths, and without the note that
+/// its cwd resets between shell calls it treats a relative path as stable.
+pub fn enhance_subagent_system_prompt(
+    system_prompt: &str,
+    environment: &PromptEnvironmentInput,
+) -> String {
+    enhance_system_prompt_with_env_details(&[system_prompt.to_owned()], environment, None)
+        .join("\n\n")
+}
+
 /// `getSystemPrompt`'s section assembly. The legacy name is kept for parity;
 /// [`sections`] is the live alias used by the session registry.
 pub fn get_system_prompt(input: &PromptInput, mcp: &[(String, String)]) -> Vec<String> {
     if input.bare {
         let identity = if input.compatible_provider {
-            CLAUDEX_IDENTITY
+            CODENESS_IDENTITY
         } else {
             cli_sysprompt_prefix(true, false)
         };
@@ -347,7 +380,7 @@ pub fn get_system_prompt(input: &PromptInput, mcp: &[(String, String)]) -> Vec<S
 
     let mut result = Vec::new();
     if input.compatible_provider {
-        result.push(CLAUDEX_IDENTITY.to_owned());
+        result.push(CODENESS_IDENTITY.to_owned());
     }
     result.push(simple_intro_section(input.output_style.as_ref()));
     result.push(simple_system_section());
@@ -361,7 +394,7 @@ pub fn get_system_prompt(input: &PromptInput, mcp: &[(String, String)]) -> Vec<S
             tasks = tasks
                 .replace(
                     "Get help with using Claude Code",
-                    "Get help with using Claudex",
+                    "Get help with using CodeNess",
                 )
                 .replace(
                     "https://github.com/anthropics/claude-code/issues",
@@ -453,7 +486,7 @@ pub fn cli_sysprompt_prefix(interactive: bool, has_append: bool) -> &'static str
     }
 }
 
-const CLAUDEX_IDENTITY: &str = "You are the coding agent in Claudex, a terminal client connected to the user's selected model.";
+const CODENESS_IDENTITY: &str = "You are the coding agent in CodeNess, a terminal client connected to the user's selected model.";
 
 /// [`wire_text`] for the RICH transport: keeps the dynamic boundary marker as
 /// its own element so the adapter can recover legacy's static/dynamic cache
@@ -526,7 +559,7 @@ mod tests {
                 version: String::new(),
                 release: "6.6.4".into(),
             },
-            model_id: "[REDACTED]".into(),
+            model_id: "claude-sonnet-4-6".into(),
             model: PromptModelInfo::default(),
         }
     }
@@ -995,6 +1028,16 @@ The scratchpad directory is session-specific, isolated from the user's project, 
     }
 
     #[test]
+    fn a_subagent_prompt_carries_both_the_environment_and_the_agent_notes() {
+        let environment = environment();
+        let prompt = enhance_subagent_system_prompt("agent body", &environment);
+        assert!(prompt.starts_with("agent body\n\nNotes:\n"));
+        assert!(prompt.contains("only use absolute file paths"));
+        assert!(prompt.contains("Working directory: /fixture/project"));
+        assert!(prompt.contains("OS Version: Linux 6.6.4"));
+    }
+
+    #[test]
     fn environment_helpers_delegate_to_prompt_environment() {
         let environment = environment();
         assert_eq!(
@@ -1067,6 +1110,53 @@ The scratchpad directory is session-specific, isolated from the user's project, 
             .unwrap();
         assert!(tools.contains("with the TaskCreate tool"));
         assert!(!tools.contains("with the TodoWrite tool"));
+    }
+
+    #[test]
+    fn a_deferred_task_tool_is_not_advertised_as_directly_available() {
+        let input = PromptInput {
+            tools: HashSet::from([
+                "TaskCreate".into(),
+                "TaskUpdate".into(),
+                "ToolSearch".into(),
+            ]),
+            deferred_tools: HashSet::from(["TaskCreate".into(), "TaskUpdate".into()]),
+            ..PromptInput::default()
+        };
+        let result = sections(&input, &[]);
+        let tools = result
+            .iter()
+            .find(|section| section.starts_with("# Using your tools"))
+            .unwrap();
+        assert!(
+            !tools.contains("with the TaskCreate tool"),
+            "a deferred tool must not be presented as directly callable: {tools}"
+        );
+        let guidance = result
+            .iter()
+            .find(|section| section.starts_with("# Session-specific guidance"))
+            .expect("deferred task guidance");
+        assert!(guidance.contains("`TaskCreate`"));
+        assert!(guidance.contains("`TaskUpdate`"));
+        assert!(guidance.contains("query \"select:TaskCreate\""));
+        assert!(guidance.contains("before it is loaded"));
+    }
+
+    #[test]
+    fn a_deferred_task_tool_is_direct_when_tool_search_is_not_advertised() {
+        let input = PromptInput {
+            tools: HashSet::from(["TaskCreate".into()]),
+            deferred_tools: HashSet::from(["TaskCreate".into()]),
+            ..PromptInput::default()
+        };
+        let tools = sections(&input, &[])
+            .into_iter()
+            .find(|section| section.starts_with("# Using your tools"))
+            .unwrap();
+        assert!(
+            tools.contains("with the TaskCreate tool"),
+            "without ToolSearch the request sends the deferred tool directly: {tools}"
+        );
     }
 
     #[test]

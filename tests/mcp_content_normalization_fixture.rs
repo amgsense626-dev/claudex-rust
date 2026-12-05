@@ -20,7 +20,7 @@
 //!   `StdioMcpClient::call_tool_cancelable` (`:4796`→`:4816`) does NOT go through
 //!   `:4924` at all; it calls `tool_result_from_reply` directly. The stdio cancelable
 //!   arm is the one the live CLI actually uses.
-//! * Baseline gate before any edit: `cargo test --bin claudex -- --list` rc=0,
+//! * Baseline gate before any edit: `cargo test --bin codeness -- --list` rc=0,
 //!   "4309 tests, 0 benchmarks" (`.lane/preflight.log`).
 //!
 //! ## The MAP — which arms feed the model unnormalized
@@ -461,17 +461,17 @@ fn final_message(text: &str) -> Value {
 /// Drive the real binary. Env is controlled exactly as `read_image_wire_fixture`
 /// controls it and for the same reasons: `NODE_ENV` removed because
 /// `rust/context.rs:31-33` suppresses meta context under it, and the base contained
-/// under BOTH names because `CLAUDEX_BASE_URL` containment is what survives.
+/// under BOTH names because `CODENESS_BASE_URL` containment is what survives.
 fn cli(work_dir: &Path, config_dir: &Path, base_url: &str, mcp: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work_dir)
-        .env("CLAUDEX_CONFIG_DIR", config_dir)
-        .env("CLAUDEX_API_KEY", "mcpnorm-fixture-key")
-        .env("CLAUDEX_MCP_OUTPUT_DIR", config_dir.join("mcp-output"))
+        .env("CODENESS_CONFIG_DIR", config_dir)
+        .env("CODENESS_API_KEY", "mcpnorm-fixture-key")
+        .env("CODENESS_MCP_OUTPUT_DIR", config_dir.join("mcp-output"))
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_MAX_RETRIES", "0")
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .args([
             "--api-format",
@@ -492,7 +492,7 @@ fn cli(work_dir: &Path, config_dir: &Path, base_url: &str, mcp: &Path) -> std::p
             "mcp__srv__probe",
         ])
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 /// The `tool_result` block for `id` in a follow-up request.

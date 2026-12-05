@@ -1924,7 +1924,7 @@ mod tests {
         );
 
         let parsed = crate::cli_args::Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--sdk-url",
             "ws://127.0.0.1:4000/session",
         ])
@@ -2098,7 +2098,7 @@ mod tests {
     #[test]
     fn early_missing_input_gate_refuses_bare_print_with_legacy_bytes() {
         for stdin in [StdinInput::PipeEmpty, StdinInput::Tty] {
-            let refusal = gate(&["claudex", "-p"], stdin).expect("`-p` with no input must refuse");
+            let refusal = gate(&["codeness", "-p"], stdin).expect("`-p` with no input must refuse");
             assert_eq!(refusal, PrintIoRefusal::MISSING_INPUT);
             assert_eq!(refusal.exit_code, 1);
             assert_eq!(
@@ -2109,11 +2109,11 @@ mod tests {
         // The long spelling and an EMPTY argument (falsy in legacy, so `-p ''`
         // is still a missing-input case) take the same path.
         assert_eq!(
-            gate(&["claudex", "--print"], StdinInput::PipeEmpty),
+            gate(&["codeness", "--print"], StdinInput::PipeEmpty),
             Some(PrintIoRefusal::MISSING_INPUT)
         );
         assert_eq!(
-            gate(&["claudex", "-p", ""], StdinInput::PipeEmpty),
+            gate(&["codeness", "-p", ""], StdinInput::PipeEmpty),
             Some(PrintIoRefusal::MISSING_INPUT)
         );
     }
@@ -2125,17 +2125,17 @@ mod tests {
     #[test]
     fn early_missing_input_gate_stands_down_whenever_input_is_present() {
         // Text piped with bytes: `[prompt, data].filter(Boolean)` is non-empty.
-        assert!(gate(&["claudex", "-p"], StdinInput::PipeData).is_none());
+        assert!(gate(&["codeness", "-p"], StdinInput::PipeData).is_none());
         // A non-empty prompt argument makes `inputPrompt` truthy.
-        assert!(gate(&["claudex", "-p", "hi"], StdinInput::PipeEmpty).is_none());
+        assert!(gate(&["codeness", "-p", "hi"], StdinInput::PipeEmpty).is_none());
         // Whitespace is TRUTHY in legacy (`!!'   '`), so it must NOT refuse —
         // a `.trim()`-based gate would wrongly exempt it.
-        assert!(gate(&["claudex", "-p", "   "], StdinInput::PipeEmpty).is_none());
+        assert!(gate(&["codeness", "-p", "   "], StdinInput::PipeEmpty).is_none());
         // A valid resume supplies the session (`hasValidResumeSessionId`).
         assert!(
             gate(
                 &[
-                    "claudex",
+                    "codeness",
                     "-p",
                     "--resume",
                     "01234567-89ab-cdef-0123-456789abcdef"
@@ -2146,7 +2146,7 @@ mod tests {
         );
         assert!(
             gate(
-                &["claudex", "-p", "--resume", "saved-session.jsonl"],
+                &["codeness", "-p", "--resume", "saved-session.jsonl"],
                 StdinInput::PipeEmpty
             )
             .is_none()
@@ -2155,14 +2155,14 @@ mod tests {
         // stays a missing-input refusal.
         assert_eq!(
             gate(
-                &["claudex", "-p", "--resume", "some search term"],
+                &["codeness", "-p", "--resume", "some search term"],
                 StdinInput::PipeEmpty
             ),
             Some(PrintIoRefusal::MISSING_INPUT)
         );
         // Not print mode: interactive / one-shot never reach the gate.
-        assert!(gate(&["claudex"], StdinInput::PipeEmpty).is_none());
-        assert!(gate(&["claudex", "hello"], StdinInput::PipeEmpty).is_none());
+        assert!(gate(&["codeness"], StdinInput::PipeEmpty).is_none());
+        assert!(gate(&["codeness", "hello"], StdinInput::PipeEmpty).is_none());
     }
 
     /// `--input-format=stream-json` hands back `process.stdin` itself for a pipe,
@@ -2171,7 +2171,7 @@ mod tests {
     #[test]
     fn early_missing_input_gate_handles_stream_json_by_stdin_kind() {
         let argv = [
-            "claudex",
+            "codeness",
             "-p",
             "--input-format",
             "stream-json",
@@ -2192,7 +2192,7 @@ mod tests {
     /// from being able to print two different sentences for one invocation.
     #[test]
     fn early_gate_and_decide_name_the_same_sentence() {
-        let gate = gate(&["claudex", "-p"], StdinInput::PipeEmpty).expect("gate refuses");
+        let gate = gate(&["codeness", "-p"], StdinInput::PipeEmpty).expect("gate refuses");
         let decide = PrintIoPlan::decide(&PrintIoOptions {
             print: true,
             ..PrintIoOptions::default()

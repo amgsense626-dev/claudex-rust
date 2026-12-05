@@ -1,4 +1,4 @@
-//! Performance monitoring system for claudex
+//! Performance monitoring system for codeness
 //!
 //! Provides real-time metrics collection, historical storage, visualization,
 //! alerting, and diagnostic tools for identifying performance bottlenecks.
@@ -16,7 +16,7 @@
 //! # Usage
 //!
 //! ```rust,no_run
-//! use claudex::perf::{MetricsCollector, Dashboard, AlertingConfig};
+//! use codeness::perf::{MetricsCollector, Dashboard, AlertingConfig};
 //!
 //! let mut collector = MetricsCollector::new();
 //! let dashboard = Dashboard::new();

@@ -1881,7 +1881,7 @@ pub const TELEPORT_RESUME_NOTICE: &str = "This session is being continued from a
 /// `--teleport` with no value opens the interactive picker in legacy
 /// (`main.tsx:3511-3520`). This host has no picker, so it refuses by name
 /// instead of pretending the flag did something.
-pub const TELEPORT_INTERACTIVE_REFUSAL: &str = "Error: --teleport without a session id requires the interactive session picker, which this host does not implement. Pass a session id: claudex --teleport <session-id>.";
+pub const TELEPORT_INTERACTIVE_REFUSAL: &str = "Error: --teleport without a session id requires the interactive session picker, which this host does not implement. Pass a session id: codeness --teleport <session-id>.";
 
 /// The two shapes of `--teleport [session]` (`main.tsx:3510-3525`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6044,7 +6044,7 @@ mod tests {
         assert_eq!(
             outcome.error.as_deref(),
             Some(
-                "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable."
+                "Authentication failed: invalid or missing API key. Run 'codeness auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable."
             )
         );
         let _ = server.finish();

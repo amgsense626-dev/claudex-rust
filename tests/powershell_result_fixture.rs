@@ -8,7 +8,7 @@
 //! failure throws `ShellError` and is rendered as `Exit code N`, stderr, then
 //! stdout by `getErrorParts` (`src/utils/toolErrors.ts:30-42`).
 //!
-//! This file spawns the real `claudex` binary against a loopback Messages
+//! This file spawns the real `codeness` binary against a loopback Messages
 //! endpoint, asks for PowerShell calls, and asserts on the model-facing
 //! `tool_result` blocks of the final request. `powershell.exe` is Windows
 //! PowerShell 5.1 on this host, the edition the tool description names.
@@ -150,7 +150,7 @@ struct Run {
     /// Owns the scratch directory; `work` is its path for the assertions.
     _work: tempfile::TempDir,
     work: PathBuf,
-    /// Owns `CLAUDEX_CONFIG_DIR`.
+    /// Owns `CODENESS_CONFIG_DIR`.
     _config: tempfile::TempDir,
     output: std::process::Output,
     requests: Vec<Captured>,
@@ -220,15 +220,15 @@ fn run_powershell(calls: &[(&str, &str)]) -> Run {
     replies.push(final_turn());
     let (url, rx, handle) = mock(replies);
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work.path())
-        .env("CLAUDEX_CONFIG_DIR", config.path())
-        .env("CLAUDEX_API_KEY", "r141-powershell-fixture-key")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_CONFIG_DIR", config.path())
+        .env("CODENESS_API_KEY", "r141-powershell-fixture-key")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .env("CLAUDE_CODE_USE_POWERSHELL_TOOL", "1")
-        .env("CLAUDEX_BASE_URL", &url)
+        .env("CODENESS_BASE_URL", &url)
         .env("ANTHROPIC_BASE_URL", &url)
         .args([
             "--api-format",
@@ -245,7 +245,7 @@ fn run_powershell(calls: &[(&str, &str)]) -> Run {
             "--allowed-tools",
             "PowerShell",
         ]);
-    let output = command.output().expect("the claudex binary runs");
+    let output = command.output().expect("the codeness binary runs");
     let requests = take(rx);
     handle.join().unwrap();
     assert_eq!(

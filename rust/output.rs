@@ -3018,7 +3018,7 @@ impl InitDiscoveryEnv {
         const VARIABLES: [&str; 5] = [
             "HOME",
             "USERPROFILE",
-            "CLAUDEX_CONFIG_DIR",
+            "CODENESS_CONFIG_DIR",
             "CLAUDE_CONFIG_DIR",
             "CLAUDE_CODE_DISABLE_POLICY_SKILLS",
         ];
@@ -3029,7 +3029,7 @@ impl InitDiscoveryEnv {
         unsafe {
             std::env::set_var("HOME", home);
             std::env::set_var("USERPROFILE", home);
-            std::env::set_var("CLAUDEX_CONFIG_DIR", home.join(".claudex"));
+            std::env::set_var("CODENESS_CONFIG_DIR", home.join(".codeness"));
             std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".doge"));
             std::env::remove_var("CLAUDE_CODE_DISABLE_POLICY_SKILLS");
         }
@@ -3297,7 +3297,7 @@ mod tests {
 
     fn writer(args: &[&str]) -> OutputWriter {
         let options =
-            Options::try_parse_from(std::iter::once("claudex").chain(args.iter().copied()))
+            Options::try_parse_from(std::iter::once("codeness").chain(args.iter().copied()))
                 .unwrap();
         OutputWriter::new(&options)
     }
@@ -4293,7 +4293,7 @@ mod tests {
         assert!(writer.write_to("\"wrong\"", &mut bytes).is_err());
         assert!(bytes.is_empty());
         let invalid_writer = OutputWriter::new(
-            &Options::try_parse_from(["claudex", "--output-format", "text", "--json-schema", "{"])
+            &Options::try_parse_from(["codeness", "--output-format", "text", "--json-schema", "{"])
                 .unwrap(),
         );
         assert!(invalid_writer.write_to("hello", &mut bytes).is_err());
@@ -4450,7 +4450,7 @@ mod tests {
             .unwrap_err();
         assert!(bytes.is_empty());
         let no_schema = OutputWriter::new(
-            &Options::try_parse_from(["claudex", "--output-format", "stream-json", "--verbose"])
+            &Options::try_parse_from(["codeness", "--output-format", "stream-json", "--verbose"])
                 .unwrap(),
         );
         no_schema
@@ -4729,7 +4729,7 @@ mod tests {
             .unwrap_err();
         assert!(rejected.is_empty());
         let disabled = OutputWriter::new(
-            &Options::try_parse_from(["claudex", "--output-format", "stream-json", "--verbose"])
+            &Options::try_parse_from(["codeness", "--output-format", "stream-json", "--verbose"])
                 .unwrap(),
         );
         disabled

@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Claudex Rust will be documented in this file.
+All notable changes to CodeNess Rust will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -138,10 +138,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documented TUI layout and effort status, provider/model/effort resolution,
   agent worktree and lifecycle safety, transport bounds, credential/ACL
   behavior, plugin/skill/MCP hardening, and background job limits.
-- Documented the current build/test/launcher flow: `bin/claudex.cjs`, the Node
+- Documented the current build/test/launcher flow: `bin/codeness.cjs`, the Node
   launcher suite, the `python`-on-PATH fixture requirement, and
-  `CLAUDEX_BINARY`/target-directory handling.
-- Updated the GitHub upload runbook for the tracked `bin/claudex.cjs` launcher,
+  `CODENESS_BINARY`/target-directory handling.
+- Updated the GitHub upload runbook for the tracked `bin/codeness.cjs` launcher,
   the complete tracked Markdown set, ignored binaries/targets, and the stray
   `$null` artifact.
 - Added ARCHITECTURE.md with system design documentation
@@ -151,7 +151,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2024-11-28
 
-Initial Rust implementation of Claudex CLI. This release represents the migration foundation with core functionality ported from the TypeScript codebase.
+Initial Rust implementation of CodeNess CLI. This release represents the migration foundation with core functionality ported from the TypeScript codebase.
 
 ### Added
 
@@ -171,7 +171,7 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
 - One-way migration from legacy JSONL sessions (`--migrate-session`)
 - File locking for concurrent access safety
 - Session metadata: ID, title, parent lineage, working directory
-- Commands: `claudex session list`, `claudex session search`, `claudex session show`
+- Commands: `codeness session list`, `codeness session search`, `codeness session show`
 
 #### Tools
 - File operations: `Read`, `Write`, `Edit`, `Glob`
@@ -187,7 +187,7 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
 - Server discovery from `.mcp.json`, plugin manifests, explicit config
 - Tool list fetching and invocation (JSON-RPC 2.0)
 - Prompt and resource discovery
-- Commands: `claudex mcp add/list/get/remove/prompts/resources`
+- Commands: `codeness mcp add/list/get/remove/prompts/resources`
 
 #### Permission System
 - Permission modes: `default`, `acceptEdits`, `bypassPermissions`, `dontAsk`, `plan`
@@ -206,13 +206,13 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
 
 #### Background Jobs
 - Detached request execution
-- Commands: `claudex ps`, `claudex logs`, `claudex attach`, `claudex kill`
+- Commands: `codeness ps`, `codeness logs`, `codeness attach`, `codeness kill`
 - Persistent job tracking
 - Log file management
 
 #### Git Integration
 - Repository state detection (branch, HEAD, remotes)
-- Worktree management: `claudex worktree create/remove`
+- Worktree management: `codeness worktree create/remove`
 - Safe Git boundaries (no arbitrary directory deletion)
 - Interactive `/diff` command for working tree status
 
@@ -246,7 +246,7 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
 - Prompt-only plugin loading
 - Bundle format: `.mcpb` / `.dxt` (DEFLATE-compressed)
 - Marketplace manifests
-- Commands: `claudex plugin list/add/remove/update`
+- Commands: `codeness plugin list/add/remove/update`
 
 #### Hooks
 - Command hooks (shell commands)
@@ -255,8 +255,8 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
 - Configuration via `hooks/hooks.json`
 
 #### Remote Connectivity
-- WebSocket direct connect (`claudex server connect`)
-- Remote control client (`claudex remote-control connect`)
+- WebSocket direct connect (`codeness server connect`)
+- Remote control client (`codeness remote-control connect`)
 - Bearer token authentication for remote sessions
 - TLS enforcement for non-loopback endpoints
 
@@ -266,29 +266,29 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
 - `stream-json` - NDJSON event stream
 
 #### Configuration
-- Config directory: `~/.claudex/` (Windows: `%USERPROFILE%\.claudex\`)
+- Config directory: `~/.codeness/` (Windows: `%USERPROFILE%\.codeness\`)
 - Config file: `config.json` with API format, base URL, model, max tokens
-- Environment variables: `CLAUDEX_*`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
+- Environment variables: `CODENESS_*`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
 - Legacy Doge config read-through (read-only, `~/.doge/`)
-- Commands: `claudex config show`, `claudex config path`
+- Commands: `codeness config show`, `codeness config path`
 
 #### Developer Tools
-- `claudex doctor --details` - Environment diagnostics
-- `claudex auth status` - Credential source inspection
-- `claudex completion bash|zsh|fish|powershell` - Shell completion scripts
+- `codeness doctor --details` - Environment diagnostics
+- `codeness auth status` - Credential source inspection
+- `codeness completion bash|zsh|fish|powershell` - Shell completion scripts
 - `--dump-system-prompt` - Offline system prompt preview
 
 #### Authentication
 - API keys from environment variables
-- Bearer tokens from OAuth PKCE flow (`claudex auth login`)
-- Refresh token exchange (`claudex auth login --refresh-token`)
+- Bearer tokens from OAuth PKCE flow (`codeness auth login`)
+- Refresh token exchange (`codeness auth login --refresh-token`)
 - Token storage in credential file (separate from config)
-- Commands: `claudex auth status`, `claudex auth login`, `claudex auth logout`
+- Commands: `codeness auth status`, `codeness auth login`, `codeness auth logout`
 
 ### Changed
 - **Breaking**: Windows-only build (enforced at compile time)
 - **Breaking**: Rust-native session format (not compatible with legacy JSONL without migration)
-- **Breaking**: Separate config directory (`~/.claudex/` vs `~/.doge/`)
+- **Breaking**: Separate config directory (`~/.codeness/` vs `~/.doge/`)
 - Default package scripts now use Rust binary (`bun run dev`, `bun run start`)
 
 ### Fixed
@@ -328,9 +328,9 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
 ### Migration Notes
 
 #### From Legacy TypeScript
-- **Config Directory**: `~/.doge/` → `~/.claudex/`
+- **Config Directory**: `~/.doge/` → `~/.codeness/`
 - **Session Format**: JSONL → versioned JSON (use `--migrate-session` for one-way import)
-- **API Keys**: Now read from `CLAUDEX_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
+- **API Keys**: Now read from `CODENESS_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
 - **Legacy Compatibility**: Rust can read legacy Doge config (read-only, no writes)
 - **Legacy Runtime**: No runnable Bun fallback exists in this checkout; `src/`
   remains reference material
@@ -340,7 +340,7 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
   points are not runnable in this checkout
 - Separate data directories (no conflicts)
 - Legacy config read-through enabled by default
-- Use `CLAUDEX_CONFIG_DIR` to fully isolate Rust configuration
+- Use `CODENESS_CONFIG_DIR` to fully isolate Rust configuration
 
 ### Dependencies
 - Rust 1.98+ required

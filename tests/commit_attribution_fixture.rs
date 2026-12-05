@@ -91,7 +91,7 @@ fn live_legacy_agrees_with_the_corpus_the_rust_port_is_pinned_to() {
         eprintln!(
             "SKIP live_legacy_agrees_with_the_corpus_the_rust_port_is_pinned_to: \
              this checkout has no full legacy tree and/or no Bun; set \
-             CLAUDEX_LEGACY_ROOT and CLAUDEX_LEGACY_BUN to run the live oracle."
+             CODENESS_LEGACY_ROOT and CODENESS_LEGACY_BUN to run the live oracle."
         );
         return;
     }
@@ -228,13 +228,13 @@ fn live_legacy_agrees_with_the_corpus_the_rust_port_is_pinned_to() {
 /// Found via `git --git-common-dir`, which names mainline's `.git` from any
 /// worktree. A parent-directory walk cannot work: a lane lives at
 /// `E:/agent/doge-lanes/<lane>` and mainline at `E:/agent/doge-code-main`, so no
-/// ancestor of the former contains the latter. `CLAUDEX_LEGACY_ROOT` overrides.
+/// ancestor of the former contains the latter. `CODENESS_LEGACY_ROOT` overrides.
 fn legacy_root() -> PathBuf {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_ROOT") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_ROOT") {
         let candidate = PathBuf::from(&from_env);
         assert!(
             is_legacy_tree(&candidate),
-            "CLAUDEX_LEGACY_ROOT={} is not a legacy tree (needs \
+            "CODENESS_LEGACY_ROOT={} is not a legacy tree (needs \
              src/utils/commitAttribution.ts and node_modules)",
             candidate.display()
         );
@@ -264,7 +264,7 @@ fn legacy_root() -> PathBuf {
     assert!(
         is_legacy_tree(&root),
         "{} is not a legacy tree (needs src/utils/commitAttribution.ts and \
-         node_modules). Set CLAUDEX_LEGACY_ROOT to the checkout that has them.",
+         node_modules). Set CODENESS_LEGACY_ROOT to the checkout that has them.",
         root.display()
     );
     root
@@ -272,7 +272,7 @@ fn legacy_root() -> PathBuf {
 
 /// The same discovery as [`legacy_root`], but absent instead of fatal.
 fn legacy_oracle_root_if_present() -> Option<PathBuf> {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_ROOT") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_ROOT") {
         let candidate = PathBuf::from(&from_env);
         return is_legacy_tree(&candidate).then_some(candidate);
     }
@@ -297,7 +297,7 @@ fn legacy_oracle_root_if_present() -> Option<PathBuf> {
 }
 
 fn bun_available() -> bool {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_BUN") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_BUN") {
         return Path::new(&from_env).is_file();
     }
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -332,13 +332,13 @@ fn is_legacy_tree(root: &Path) -> bool {
 /// On this box `bun` on PATH is a POSIX sh shim with a `.cmd` beside it, and
 /// neither is spawnable by `CreateProcess`, so `Command::new("bun")` fails. The
 /// real binary is one `node_modules` hop below the shim's own directory, which
-/// is where the shim's last line execs it from. `CLAUDEX_LEGACY_BUN` overrides.
+/// is where the shim's last line execs it from. `CODENESS_LEGACY_BUN` overrides.
 fn bun_program() -> PathBuf {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_BUN") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_BUN") {
         let candidate = PathBuf::from(&from_env);
         assert!(
             candidate.is_file(),
-            "CLAUDEX_LEGACY_BUN={candidate:?} is not a file"
+            "CODENESS_LEGACY_BUN={candidate:?} is not a file"
         );
         return candidate;
     }
@@ -365,7 +365,7 @@ fn bun_program() -> PathBuf {
     }
     panic!(
         "no spawnable bun found on PATH (a POSIX sh shim is not one). Set \
-         CLAUDEX_LEGACY_BUN to bun.exe — the live-legacy half of this fixture is \
+         CODENESS_LEGACY_BUN to bun.exe — the live-legacy half of this fixture is \
          not optional."
     )
 }
@@ -480,7 +480,7 @@ fn replay(corpus: &Path) -> Replay {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/commit_attribution_legacy_driver.mjs");
     assert!(driver.is_file(), "{} is missing", driver.display());
     let probe_root =
-        std::env::temp_dir().join(format!("claudex-cattr-fixture-{}", std::process::id()));
+        std::env::temp_dir().join(format!("codeness-cattr-fixture-{}", std::process::id()));
     std::fs::create_dir_all(&probe_root).expect("probe root is creatable");
 
     let mut child = Command::new(&bun)

@@ -3691,8 +3691,8 @@ mod tests {
     #[test]
     fn posix_cwd_truncates_windows_drive() {
         assert_eq!(
-            posix_cwd("E:\\agent\\claudex-loop", true),
-            "/agent/claudex-loop"
+            posix_cwd("E:\\agent\\codeness-loop", true),
+            "/agent/codeness-loop"
         );
         assert_eq!(posix_cwd("C:\\", true), "/");
         assert_eq!(posix_cwd("/home/x", false), "/home/x");

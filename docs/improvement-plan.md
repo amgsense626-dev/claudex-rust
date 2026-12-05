@@ -1,4 +1,4 @@
-# Claudex 改进推进计划
+# CodeNess 改进推进计划
 
 > 版本：v1.1（2026-12-05，评审修订版）  
 > 目标：用主控代理 + A1~A9 分工，在 8~16 周内把当前单体结构、错误处理、全局状态、
@@ -67,27 +67,27 @@
 ## 3. 目标架构
 
 ```
-┌──────────────────────── claudex (bin，只做组装) ───────────────────────┐
+┌──────────────────────── codeness (bin，只做组装) ───────────────────────┐
 │  main: 读 env/参数 → 构造 AppContext → 跑主循环 → anyhow 兜底退出       │
 ├────────────────────────────────────────────────────────────────────────┤
 │  同步核心 (blocking + 线程，全部平台无关，可在 Linux 编译测试)          │
-│  crates/claudex-core     类型 / 配置 / 路径 / 破循环的共享类型          │
-│  crates/claudex-api      reqwest blocking 客户端 / providers / auth    │
-│  crates/claudex-tools    工具定义与执行器 / permissions 纯函数校验     │
-│  crates/claudex-session  会话生命周期 / jsonl 持久化 / compact         │
-│  crates/claudex-tui      crossterm 渲染与输入                          │
+│  crates/codeness-core     类型 / 配置 / 路径 / 破循环的共享类型          │
+│  crates/codeness-api      reqwest blocking 客户端 / providers / auth    │
+│  crates/codeness-tools    工具定义与执行器 / permissions 纯函数校验     │
+│  crates/codeness-session  会话生命周期 / jsonl 持久化 / compact         │
+│  crates/codeness-tui      crossterm 渲染与输入                          │
 ├────────────────────────────────────────────────────────────────────────┤
 │  隔离层                                                                 │
-│  crates/claudex-mcp      专属 IO 线程独占 tokio runtime，               │
+│  crates/codeness-mcp      专属 IO 线程独占 tokio runtime，               │
 │                          对外仅暴露同步 channel API（屏蔽 async）         │
-│  crates/claudex-platform Win32 FFI：pty / clipboard / DPAPI / 进程，   │
+│  crates/codeness-platform Win32 FFI：pty / clipboard / DPAPI / 进程，   │
 │                          以 trait 对外暴露，cfg(windows) 隔离           │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
 - 产品仍是 Windows-only，但核心 crate 必须能在 Linux 上 `cargo check` + 跑测试，
-  换取快速 CI；平台差异全部收敛在 `claudex-platform`。
-- 单一产物不变：workspace 多 crate、最终仍只发布一个 `claudex.exe`。
+  换取快速 CI；平台差异全部收敛在 `codeness-platform`。
+- 单一产物不变：workspace 多 crate、最终仍只发布一个 `codeness.exe`。
 
 ---
 
@@ -95,7 +95,7 @@
 
 | # | 决策 | 内容 | 否决的备选 |
 |---|---|---|---|
-| D1 | 同步核心 + 边缘隔离 | tokio 只存在于 `claudex-mcp` 内部；核心层禁止出现 `async fn`、`.await`、tokio 类型；同步化前先完成 MCP 需求分析（并发连接数、取消语义、超时、背压），分析不过不施工 | 全面 async 化（4~6 周纯成本）；立刻删 tokio 重写传输层（风险集中） |
+| D1 | 同步核心 + 边缘隔离 | tokio 只存在于 `codeness-mcp` 内部；核心层禁止出现 `async fn`、`.await`、tokio 类型；同步化前先完成 MCP 需求分析（并发连接数、取消语义、超时、背压），分析不过不施工 | 全面 async 化（4~6 周纯成本）；立刻删 tokio 重写传输层（风险集中） |
 | D2 | 配置注入 | `AppContext { config, paths, shutdown }` 构造函数注入；删除 `set_var` 全局写、删除 `OnceLock` 配置缓存 | 继续用 env 作传递通道 |
 | D3 | 错误分层（分类处置） | crate 级 `thiserror` 枚举 + `#[from]` 链；anyhow 仅 bin 边界；锁用 parking_lot 或 poison 时返回错误；`expect` 仅允许 ②③ 类场景（固定正则/静态数据/明示不变量）且须备案注释 | 全仓 anyhow + `bail!` 字符串；为归零而机械替换所有 `unwrap` |
 | D4 | PARK 默认删（审计后） | 先过功能对照审计（§7 第 0 步）确认原版状态，再判定：无调用方 + 无路线图 = 删；有路线图 = crate 级 `feature` 门禁；禁止新增 item 级 allow（存量只减不增，CI 计数守门） | 继续贴 allow 观望；仅凭 Rust 无调用方直接删 |
@@ -137,7 +137,7 @@
   记录性能基线（启动耗时、首次响应耗时、内存占用、工具调用延迟、大 session 处理耗时），
   固定测试环境与工作负载，后续同口径对比，并据此定性能回归阈值（写入矩阵）。
 - [ ] A7：增加 `rust-toolchain.toml` 锁定版本；本阶段内完成。
-- 完成标准：`cargo check --bin claudex` 0 warning（先修现有 3 个），
+- 完成标准：`cargo check --bin codeness` 0 warning（先修现有 3 个），
   `cargo clippy --all-targets -- -D warnings` 通过；功能矩阵与性能基线均已建账。
 
 ### 第 1 阶段：速赢与止血（第 1~2 周）
@@ -147,7 +147,7 @@
   要么接上 [scripts/check_regression.py](../scripts/check_regression.py)，要么删除该 step（禁止假门禁）；
   依赖去重（base64 双版本、getrandom 三版本、chrono/time 二选一），
   [deny.toml](../deny.toml) 的 `multiple-versions` 改为 `deny`。
-- A7：仓库卫生——[.gitignore](../.gitignore) 补 `.claude-home/`、`.claudex-home/`；
+- A7：仓库卫生——[.gitignore](../.gitignore) 补 `.claude-home/`、`.codeness-home/`；
   已跟踪运行时数据（80+30 文件）从仓库移除；根目录一次性脚本归档到 `scripts/archive/`；
   [LICENSE](../LICENSE) 换标准 SPDX 文本。
 - A5：[audit-backlog-2026-12-04.md](audit-backlog-2026-12-04.md) 逐条复核，
@@ -158,11 +158,11 @@
 
 ### 第 2 阶段：解耦地基（第 2~7 周，与第 1 阶段尾部交叠）
 
-- A1：抽 `claudex-core`，迁入 `PlanModeState`、`ToolCall` 等循环类型，破除
+- A1：抽 `codeness-core`，迁入 `PlanModeState`、`ToolCall` 等循环类型，破除
   `tools ↔ permissions` 循环（参照已完成的 `provider_types` 模式）。
 - A4：落 `AppContext`，[rust/config.rs](../rust/config.rs) 改为纯函数读 env →
   `Settings`；全仓生产 `set_var` 清零（启动瞬间的那一次集中到 bootstrap 并加注释说明）。
-- A3：`claudex-api` 错误枚举落地；[rust/api.rs](../rust/api.rs)、[rust/session.rs](../rust/session.rs)
+- A3：`codeness-api` 错误枚举落地；[rust/api.rs](../rust/api.rs)、[rust/session.rs](../rust/session.rs)
   按 §2 原则 5 分类处置：外部输入/IO/锁中毒类 `unwrap/expect/lock().unwrap()` 清零改错误返回；
   固定正则类改 `LazyLock` 只编译一次并备案“不变量”注释；不追求字面归零（D3）。
 - A2：PARK 第二批删除（有争议项按 §7 流程在每周拍板会上处理）。
@@ -171,10 +171,10 @@
 
 ### 第 3 阶段：搬家与隔离（第 5~12 周）
 
-- A1+A8：逐个剥离 `claudex-api`、`claudex-tools`、`claudex-session`、`claudex-tui`；
+- A1+A8：逐个剥离 `codeness-api`、`codeness-tools`、`codeness-session`、`codeness-tui`；
   拆分 [rust/tty.rs](../rust/tty.rs)、[rust/commands.rs](../rust/commands.rs)、[rust/plugins.rs](../rust/plugins.rs)
   至单文件 <3,000 行；bin 的 [rust/main.rs](../rust/main.rs) 只剩组装与分发。
-- A1+A9：`claudex-mcp` 隔离改造前先做需求分析并留档：预期同时连接的 MCP server 数、
+- A1+A9：`codeness-mcp` 隔离改造前先做需求分析并留档：预期同时连接的 MCP server 数、
   每连接消息速率、取消语义（取消时 in-flight 请求如何处置）、超时策略、背压策略
   （队列满时丢弃/阻塞/报错）、关机时资源释放顺序。分析结论决定 channel 容量与超时参数。
 - A1：按上条参数实施隔离改造——tokio runtime 收进专属线程，公共 API 改同步
@@ -185,7 +185,7 @@
 - A6：随每个 crate 拆出，把对应 `#[path]` 测试迁为 lib 集成测试；
   随：env/cwd 注入完成，serial group 逐组消除（以 `cargo test` 并行全绿为准，
   不接受“加回名单”）。
-- A5：平台层（pty/clipboard/DPAPI）收敛进 `claudex-platform`，核心层删除直接 Win32 调用。
+- A5：平台层（pty/clipboard/DPAPI）收敛进 `codeness-platform`，核心层删除直接 Win32 调用。
 - 完成标准：`cargo check`（Linux）通过核心 crate；`#[path]` 挂载 <10 处；
   [.config/nextest.toml](../.config/nextest.toml) 无 serial group 或仅剩子进程隔离类。
 
@@ -285,7 +285,7 @@
 
 ```powershell
 # 计数类指标用 Select-String 全仓扫描 rust/（排除 target/.claude）
-cargo check --bin claudex
+cargo check --bin codeness
 cargo clippy --all-targets -- -D warnings
 cargo test --locked            # 并行全绿，无 --skip 名单
 ```

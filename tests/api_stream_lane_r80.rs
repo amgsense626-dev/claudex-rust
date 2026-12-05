@@ -12,7 +12,7 @@
 //!
 //! 2. **The SSE decoder and its state machine** (`SseDecoder` +
 //!    `StreamState`/`providers::RichStream`, `rust/api.rs`), driven black-box:
-//!    the real `claudex` binary is spawned against a loopback fixture that
+//!    the real `codeness` binary is spawned against a loopback fixture that
 //!    writes the SSE bytes, so the frames travel through the real HTTP read
 //!    path, the real line splitter and the real parser. No module in `tests/`
 //!    can name `SseDecoder` (`Cargo.toml` declares a `[[bin]]` and no `[lib]`),
@@ -454,20 +454,20 @@ fn run_streaming(
     config: &std::path::Path,
     base_url: &str,
 ) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work)
-        .env("CLAUDEX_CONFIG_DIR", config)
-        .env("CLAUDEX_API_KEY", "lane-api-r80-key")
+        .env("CODENESS_CONFIG_DIR", config)
+        .env("CODENESS_API_KEY", "lane-api-r80-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         // Containment. Both names are set because `ANTHROPIC_BASE_URL` is deleted
         // by `applyPersistedCustomApiEndpointEnv` before provider resolution,
-        // while `CLAUDEX_BASE_URL` survives. A run that loses both would reach
+        // while `CODENESS_BASE_URL` survives. A run that loses both would reach
         // the real service, which no test here is allowed to do.
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         // No retries: every assertion is about what one stream does.
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
         .args([
             "--api-format",
@@ -482,7 +482,7 @@ fn run_streaming(
             "ping",
         ])
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 /// Assert every `data:` observation the SSE test cares about, from one run.
@@ -760,15 +760,15 @@ fn multi_line_data_fields_are_joined_with_a_newline_like_legacy() {
         let _ = socket.shutdown(std::net::Shutdown::Both);
     });
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work.path())
-        .env("CLAUDEX_CONFIG_DIR", config.path())
-        .env("CLAUDEX_API_KEY", "lane-api-r80-key")
+        .env("CODENESS_CONFIG_DIR", config.path())
+        .env("CODENESS_API_KEY", "lane-api-r80-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
-        .env("CLAUDEX_BASE_URL", &url)
+        .env("CODENESS_BASE_URL", &url)
         .env("ANTHROPIC_BASE_URL", &url)
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
         .args([
             "--api-format",
@@ -783,7 +783,7 @@ fn multi_line_data_fields_are_joined_with_a_newline_like_legacy() {
             "ping",
         ])
         .output()
-        .expect("the claudex binary runs");
+        .expect("the codeness binary runs");
     server.join().unwrap();
     assert_stream_completed(&output, "pong");
 }

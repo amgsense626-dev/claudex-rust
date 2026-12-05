@@ -1,10 +1,10 @@
 //! R11 — the R10 `TaskCreated` / `TaskCompleted` hooks and the
-//! `task_assignment` mailbox write, end to end through the real `claudex`
+//! `task_assignment` mailbox write, end to end through the real `codeness`
 //! binary.
 //!
 //! ## What is driven
 //!
-//! * a temp project whose `$CLAUDEX_CONFIG_DIR/settings.json` carries a
+//! * a temp project whose `$CODENESS_CONFIG_DIR/settings.json` carries a
 //!   `TaskCreated` command hook (appends the payload it receives on stdin to a
 //!   log and writes a sentinel) and a `TaskCompleted` command hook that writes
 //!   its own sentinel, prints `the suite is red` on stderr and exits 2;
@@ -50,7 +50,7 @@
 //!
 //! Nothing here touches the network beyond the loopback mock, a GUI, a browser
 //! or an editor; `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
-//! `CLAUDEX_CONFIG_DIR` and `CLAUDE_CONFIG_DIR` all point inside the scratch
+//! `CODENESS_CONFIG_DIR` and `CLAUDE_CONFIG_DIR` all point inside the scratch
 //! directory.
 
 use serde_json::{Value, json};
@@ -91,12 +91,12 @@ const SENDER: &str = "team-lead";
 const FINAL_TEXT: &str = "task-hooks done";
 
 fn binary() -> PathBuf {
-    let path = std::env::var_os("CLAUDEX_BIN")
+    let path = std::env::var_os("CODENESS_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_claudex")));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_codeness")));
     assert!(
         path.is_file(),
-        "the shipped claudex binary is missing at {}; build it with the cargo mutex first",
+        "the shipped codeness binary is missing at {}; build it with the cargo mutex first",
         path.display()
     );
     path
@@ -364,7 +364,7 @@ fn run_cli(root: &Path, provider_url: &str, with_hooks: bool) -> Run {
         .env("USERPROFILE", &home)
         .env("APPDATA", &home)
         .env("LOCALAPPDATA", &home)
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         // Both task-list id and mailbox scope (see the module docs).
         .env("CLAUDE_CODE_TASK_LIST_ID", TASK_LIST_ID)
@@ -373,7 +373,7 @@ fn run_cli(root: &Path, provider_url: &str, with_hooks: bool) -> Run {
         // `isAgentSwarmsEnabled()`'s environment half.
         .env("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1")
         .env("ENABLE_TOOL_SEARCH", "false")
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("API_TIMEOUT_MS", "20000")
         .env("CLAUDE_CODE_MAX_RETRIES", "0")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
@@ -401,7 +401,7 @@ fn run_cli(root: &Path, provider_url: &str, with_hooks: bool) -> Run {
             "--",
             "create a task, assign it to worker, then complete it",
         ]);
-    let mut child = command.spawn().expect("spawn claudex");
+    let mut child = command.spawn().expect("spawn codeness");
     // Drain both pipes from their own threads: the `system/init` frame carries
     // the advertised tool table, and a poll-then-read loop can deadlock on a
     // full pipe.
@@ -419,7 +419,7 @@ fn run_cli(root: &Path, provider_url: &str, with_hooks: bool) -> Run {
     });
     let deadline = Instant::now() + Duration::from_secs(60);
     let code = loop {
-        match child.try_wait().expect("wait claudex") {
+        match child.try_wait().expect("wait codeness") {
             Some(status) => break status.code(),
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
             None => {
@@ -494,7 +494,7 @@ fn model_visible_tool_results(bodies: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// `<CLAUDEX_CONFIG_DIR>/tasks/<task list id>/<id>.json` — `TaskStore::tasks_dir`
+/// `<CODENESS_CONFIG_DIR>/tasks/<task list id>/<id>.json` — `TaskStore::tasks_dir`
 /// plus `sanitize_path_component` (`rust/tools/task_store.rs:114-125`,
 /// `:433-444`).
 fn task_file(root: &Path, id: &str) -> Value {
@@ -509,7 +509,7 @@ fn task_file(root: &Path, id: &str) -> Value {
         .unwrap_or_else(|error| panic!("task file {} is not JSON: {error}", path.display()))
 }
 
-/// `<CLAUDEX_CONFIG_DIR>/teams/<task list id>/inboxes/<owner>.json` — the
+/// `<CODENESS_CONFIG_DIR>/teams/<task list id>/inboxes/<owner>.json` — the
 /// `getInboxPath` layout (`rust/tools/team.rs:114-124`) that
 /// `TeamStore::write_to_mailbox` (`:205-239`) appends to.
 fn inbox_entries(root: &Path, owner: &str) -> Vec<Value> {

@@ -223,16 +223,16 @@ fn validate_secret_token(secret: &str, token: &str) -> Result<(), SetupError> {
     if secret == OAUTH_SECRET && looks_like_github_credential(token) {
         return Err(SetupError::Secret(
             "refusing to use a GitHub access token as CLAUDE_CODE_OAUTH_TOKEN; \
-             the workflow needs a Claude OAuth token from `claudex auth login` \
-             or `claudex setup-token`"
+             the workflow needs a Claude OAuth token from `codeness auth login` \
+             or `codeness setup-token`"
                 .to_owned(),
         ));
     }
     if secret == OAUTH_SECRET && token.starts_with("sk-ant-api") {
         return Err(SetupError::Secret(
             "refusing to use an Anthropic API key as CLAUDE_CODE_OAUTH_TOKEN; \
-             the workflow's OAuth field needs a token from `claudex auth login` \
-             or `claudex setup-token`"
+             the workflow's OAuth field needs a token from `codeness auth login` \
+             or `codeness setup-token`"
                 .to_owned(),
         ));
     }

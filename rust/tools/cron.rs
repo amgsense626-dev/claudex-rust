@@ -81,7 +81,7 @@
 //! it; the tools are dead code in the restored source, which is why
 //! `FEATURE_INVENTORY.md` can call Cron `NOT_STARTED`). This port therefore
 //! keeps the surface behind an explicit opt-in — [`cron_enabled`] with
-//! `CLAUDEX_CRON_ENABLED`, the same convention `commands.rs` uses for the
+//! `CODENESS_CRON_ENABLED`, the same convention `commands.rs` uses for the
 //! `ULTRAPLAN`-gated `/ultraplan` — so the default advertised tool list is
 //! unchanged and a caller can exercise the ported path deliberately.
 //!
@@ -89,10 +89,10 @@
 //!
 //! 1. **Store path.** Legacy writes `<projectRoot>/.claude/scheduled_tasks.json`
 //!    (`cronTasks.ts:74`, and every string in it says `.doge/`, the fork's home
-//!    name). The locked contract is that Rust writes `.claudex` and treats the
+//!    name). The locked contract is that Rust writes `.codeness` and treats the
 //!    legacy tree's state as read-only, so the Rust file is
-//!    `<projectRoot>/.claudex/scheduled_tasks.json`, overridable with
-//!    `CLAUDEX_CRON_FILE`. [`CRON_CONFIG_DIR`] is the one constant that decides
+//!    `<projectRoot>/.codeness/scheduled_tasks.json`, overridable with
+//!    `CODENESS_CRON_FILE`. [`CRON_CONFIG_DIR`] is the one constant that decides
 //!    it; the tool text interpolates it, so flipping it flips everything. The
 //!    record layout, key order and byte formatting match legacy exactly (see
 //!    [`CronStore::write`]).
@@ -152,8 +152,8 @@ const MAX_ID_ALLOCATION_ATTEMPTS: usize = 64;
 pub const DEFAULT_MAX_AGE_DAYS: u64 = 7;
 
 /// `cronTasks.ts:74` — `join('.claude', 'scheduled_tasks.json')`. Divergence 1
-/// in the module header: Rust writes the same file name under `.claudex`.
-pub const CRON_CONFIG_DIR: &str = ".claudex";
+/// in the module header: Rust writes the same file name under `.codeness`.
+pub const CRON_CONFIG_DIR: &str = ".codeness";
 /// `cronTasks.ts:74` — the file name itself, unchanged from legacy.
 pub const CRON_FILE_NAME: &str = "scheduled_tasks.json";
 /// How long a store mutation waits for another process's update lease. Legacy's
@@ -172,10 +172,10 @@ const CRON_OWNER_LEASE_BUDGET: Duration = Duration::from_secs(5);
 pub const DISABLE_CRON_ENV: &str = "CLAUDE_CODE_DISABLE_CRON";
 /// This port's opt-in, because `feature('AGENT_TRIGGERS')` is compiled off in
 /// the restored tree (module header). `1|true|yes|on`, per `isEnvTruthy`.
-pub const CRON_ENABLED_ENV: &str = "CLAUDEX_CRON_ENABLED";
+pub const CRON_ENABLED_ENV: &str = "CODENESS_CRON_ENABLED";
 /// Escape hatch pointing the store at an explicit file (tests, and a caller that
 /// has no project root of its own — legacy's `dir` argument to each helper).
-pub const CRON_FILE_ENV: &str = "CLAUDEX_CRON_FILE";
+pub const CRON_FILE_ENV: &str = "CODENESS_CRON_FILE";
 
 /// `isEnvTruthy` (`src/utils/envUtils.ts`): the allowlist `1|true|yes|on` after
 /// trimming and lowercasing. An allowlist, not a denylist — `maybe` is falsey.
@@ -225,7 +225,7 @@ pub fn cron_enabled() -> bool {
 /// `isDurableCronEnabled()` — `tengu_kairos_cron_durable`, default `true`, and
 /// deliberately *not* affected by `CLAUDE_CODE_DISABLE_CRON` (`prompt.ts:56`).
 pub fn durable_cron_enabled() -> bool {
-    !env_truthy(std::env::var("CLAUDEX_DISABLE_DURABLE_CRON").ok())
+    !env_truthy(std::env::var("CODENESS_DISABLE_DURABLE_CRON").ok())
 }
 
 /// The `agentId` of the in-process teammate this call belongs to, or `None` for
@@ -1009,7 +1009,7 @@ pub struct CronStore {
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CronStore {
-    /// `<project root>/.claude|claudex/scheduled_tasks.json` — legacy's
+    /// `<project root>/.claude|codeness/scheduled_tasks.json` — legacy's
     /// `getCronFilePath()` with `dir` defaulting to `getProjectRoot()`. The root
     /// is captured here, at construction, matching legacy's `projectRoot` (set
     /// once at startup; `EnterWorktree` deliberately does not move it).
@@ -1018,7 +1018,7 @@ impl CronStore {
     }
 
     /// An explicit path, the equivalent of legacy's `dir` argument.
-    /// `CLAUDEX_CRON_FILE` overrides, so a test needs no path plumbing.
+    /// `CODENESS_CRON_FILE` overrides, so a test needs no path plumbing.
     pub fn at(path: impl Into<PathBuf>) -> Self {
         let env_path = std::env::var_os(CRON_FILE_ENV).filter(|value| !value.is_empty());
         Self {
@@ -2350,7 +2350,7 @@ impl CronScheduler {
         if let Err(error) = self.try_set_owner(is_owner) {
             self.is_owner = false;
             self.owner_lease = None;
-            eprintln!("claudex: could not update the cron scheduler lease: {error:#}");
+            eprintln!("codeness: could not update the cron scheduler lease: {error:#}");
         }
     }
 
@@ -3225,11 +3225,11 @@ mod tests {
         );
     }
 
-    const CRON_OWNER_CHILD_ROOT: &str = "CLAUDEX_TEST_CRON_OWNER_ROOT";
-    const CRON_OWNER_CHILD_RESULT: &str = "CLAUDEX_TEST_CRON_OWNER_RESULT";
-    const CRON_OWNER_CHILD_RELEASE: &str = "CLAUDEX_TEST_CRON_OWNER_RELEASE";
-    const CRON_OWNER_CHILD_HOLD: &str = "CLAUDEX_TEST_CRON_OWNER_HOLD";
-    const CRON_OWNER_CHILD_BUDGET_MS: &str = "CLAUDEX_TEST_CRON_OWNER_BUDGET_MS";
+    const CRON_OWNER_CHILD_ROOT: &str = "CODENESS_TEST_CRON_OWNER_ROOT";
+    const CRON_OWNER_CHILD_RESULT: &str = "CODENESS_TEST_CRON_OWNER_RESULT";
+    const CRON_OWNER_CHILD_RELEASE: &str = "CODENESS_TEST_CRON_OWNER_RELEASE";
+    const CRON_OWNER_CHILD_HOLD: &str = "CODENESS_TEST_CRON_OWNER_HOLD";
+    const CRON_OWNER_CHILD_BUDGET_MS: &str = "CODENESS_TEST_CRON_OWNER_BUDGET_MS";
 
     fn spawn_owner_child(
         root: &Path,
@@ -4397,7 +4397,7 @@ mod tests {
         assert_eq!(
             notification,
             "The following one-shot scheduled tasks were missed while Claude was not running. \
-             They have already been removed from .claudex/scheduled_tasks.json.\n\n\
+             They have already been removed from .codeness/scheduled_tasks.json.\n\n\
              Do NOT execute these prompts yet. First use the AskUserQuestion tool to ask whether to run each one now. \
              Only execute if the user confirms.\n\n\
              [Every day at 9:00 AM, created 2026/3/1 09:07:00]\n```\nrun the smoke test\n```\n\n\

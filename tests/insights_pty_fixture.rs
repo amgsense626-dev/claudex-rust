@@ -3,7 +3,7 @@
 //! `tests/insights_fixture.rs` pins the command against piped stdio: exit
 //! status, request counts, cached facets and `report.html`. What it cannot
 //! observe is the terminal class the shipped CLI actually runs in. This
-//! fixture closes that gap for the whole chain — a real `claudex` child on a
+//! fixture closes that gap for the whole chain — a real `codeness` child on a
 //! ConPTY, a loopback OpenAI-shaped provider, one substantive legacy session, a
 //! facet extraction, the eight narrative calls, the report write, and the
 //! user-facing `<message>` relayed back through the console:
@@ -19,11 +19,11 @@
 //!    `at_a_glance` (`rust/insights_narrative.rs`). Nine replies is also the
 //!    assertion: a surplus reply would leave the provider thread waiting, and a
 //!    short run would leave the last reply unserved.
-//! 3. `claudex --api-format openai --base-url <loopback> --model fixture -p
+//! 3. `codeness --api-format openai --base-url <loopback> --model fixture -p
 //!    /insights` runs under [`PtySession`], with a complete environment block
 //!    rather than an overlay: every credential, provider-endpoint, proxy and
 //!    config-home variable is REMOVED from the inherited environment and
-//!    replaced with the fixture's own values. `CLAUDEX_CONFIG_DIR` and
+//!    replaced with the fixture's own values. `CODENESS_CONFIG_DIR` and
 //!    `CLAUDE_CONFIG_DIR` name the same scratch directory on purpose —
 //!    `session::legacy_config_home()` follows the legacy variable, and pointing
 //!    both at one tree lets the report-path assertion be written the way the
@@ -102,15 +102,15 @@ const NARRATIVE_BODIES: [&str; 8] = [
 /// [`isolated_env`] is also filtered here so `CreateProcessW` never sees the
 /// same name twice (it resolves duplicates ambiguously).
 const REMOVED_KEYS: &[&str] = &[
-    "CLAUDEX_CONFIG_DIR",
+    "CODENESS_CONFIG_DIR",
     "CLAUDE_CONFIG_DIR",
     "HOME",
     "USERPROFILE",
-    "CLAUDEX_API_KEY",
+    "CODENESS_API_KEY",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
-    "CLAUDEX_BASE_URL",
+    "CODENESS_BASE_URL",
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
     "GEMINI_API_KEY",
@@ -121,7 +121,7 @@ const REMOVED_KEYS: &[&str] = &[
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_MAX_RETRIES",
-    "CLAUDEX_MAX_RETRIES",
+    "CODENESS_MAX_RETRIES",
     "API_TIMEOUT_MS",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -134,7 +134,7 @@ const REMOVED_KEYS: &[&str] = &[
 ];
 
 fn binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_claudex"))
+    PathBuf::from(env!("CARGO_BIN_EXE_codeness"))
 }
 
 /// Scratch under the crate's own `target/`, the convention the other PTY
@@ -198,12 +198,12 @@ fn isolated_env(
     let config = config.to_string_lossy().into_owned();
     let home = home.to_string_lossy().into_owned();
     for (key, value) in [
-        ("CLAUDEX_CONFIG_DIR", config.clone()),
+        ("CODENESS_CONFIG_DIR", config.clone()),
         ("CLAUDE_CONFIG_DIR", config),
         ("HOME", home.clone()),
         ("USERPROFILE", home),
-        ("CLAUDEX_API_KEY", "fixture-key".to_string()),
-        ("CLAUDEX_MAX_RETRIES", "0".to_string()),
+        ("CODENESS_API_KEY", "fixture-key".to_string()),
+        ("CODENESS_MAX_RETRIES", "0".to_string()),
         ("API_TIMEOUT_MS", "30000".to_string()),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_string()),
         // `prompt_memory::ensure_memory_directory` refuses to run when the
@@ -213,7 +213,7 @@ fn isolated_env(
         // split the config home and lose the report path the plan names.
         ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1".to_string()),
         ("NO_PROXY", "127.0.0.1,localhost".to_string()),
-        ("CLAUDEX_BASE_URL", base_url.to_string()),
+        ("CODENESS_BASE_URL", base_url.to_string()),
     ] {
         pairs.push((key.to_string(), value));
     }

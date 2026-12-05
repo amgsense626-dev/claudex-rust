@@ -1,6 +1,6 @@
 # Documentation
 
-Project documentation for Claudex. Start with the root [README](../README.md).
+Project documentation for CodeNess. Start with the root [README](../README.md).
 
 ## Guides
 

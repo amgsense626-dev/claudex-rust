@@ -9,7 +9,7 @@
 //!
 //! This module is the Rust arm of that contract. It runs before clap and only
 //! when the process was invoked as one of the three wrapper names, so normal
-//! `claudex` argv is untouched. There are no embedded binaries to run, so the
+//! `codeness` argv is untouched. There are no embedded binaries to run, so the
 //! dispatch resolves the closest available host tool instead:
 //!
 //! * `rg` -> the configured ripgrep command (vendored by default);
@@ -54,7 +54,7 @@ impl EmbeddedTool {
 
 /// The wrapper name a process was invoked as: its real `argv[0]` first, then
 /// the `ARGV0` environment variable the MSYS arm sets. `None` for a normal
-/// `claudex` invocation, which is what keeps the dispatcher out of the CLI.
+/// `codeness` invocation, which is what keeps the dispatcher out of the CLI.
 pub(crate) fn requested_tool(program: &OsStr, argv0_env: Option<&OsStr>) -> Option<EmbeddedTool> {
     let program_name = Path::new(program)
         .file_name()
@@ -76,7 +76,7 @@ fn tool_from_name(name: &str) -> Option<EmbeddedTool> {
 }
 
 /// Run the dispatched tool and return its exit code; `None` means this is a
-/// normal claudex invocation. Called from `main` before the panic hook and
+/// normal codeness invocation. Called from `main` before the panic hook and
 /// clap, mirroring Bun's pre-application dispatch.
 pub(crate) fn run_as_embedded_tool() -> Option<i32> {
     let mut arguments = std::env::args_os();
@@ -97,7 +97,7 @@ fn run(tool: EmbeddedTool, args: &[OsString]) -> i32 {
     };
     let Some(target) = resolve_target(tool, args, &environment) else {
         eprintln!(
-            "claudex: embedded {} tool is unavailable on this host",
+            "codeness: embedded {} tool is unavailable on this host",
             tool.name()
         );
         return 127;
@@ -106,7 +106,7 @@ fn run(tool: EmbeddedTool, args: &[OsString]) -> i32 {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
             eprintln!(
-                "claudex: could not start embedded {} tool {}: {error}",
+                "codeness: could not start embedded {} tool {}: {error}",
                 tool.name(),
                 target.program.display()
             );
@@ -178,18 +178,18 @@ mod tests {
             Some(EmbeddedTool::Ugrep)
         );
         assert_eq!(
-            requested_tool(OsStr::new("claudex"), Some(OsStr::new("bfs"))),
+            requested_tool(OsStr::new("codeness"), Some(OsStr::new("bfs"))),
             Some(EmbeddedTool::Bfs)
         );
-        // The program name wins when both are present: `exec -a bfs claudex`
+        // The program name wins when both are present: `exec -a bfs codeness`
         // carries the name in argv[0], not in a stale ARGV0.
         assert_eq!(
             requested_tool(OsStr::new("rg"), Some(OsStr::new("ugrep"))),
             Some(EmbeddedTool::Rg)
         );
-        assert_eq!(requested_tool(OsStr::new("claudex.exe"), None), None);
+        assert_eq!(requested_tool(OsStr::new("codeness.exe"), None), None);
         assert_eq!(
-            requested_tool(OsStr::new("claudex"), Some(OsStr::new("claudex"))),
+            requested_tool(OsStr::new("codeness"), Some(OsStr::new("codeness"))),
             None
         );
     }

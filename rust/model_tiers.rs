@@ -80,7 +80,7 @@ impl ModelAliasTarget {
 /// this module. Nothing in normal selection, display, or Agent parsing calls
 /// the legacy table while it is off.
 pub(crate) fn legacy_model_migration_enabled() -> bool {
-    std::env::var("CLAUDEX_LEGACY_MODEL_MIGRATION")
+    std::env::var("CODENESS_LEGACY_MODEL_MIGRATION")
         .ok()
         .is_some_and(|value| {
             matches!(
@@ -527,7 +527,7 @@ mod tests {
 
     #[test]
     fn retired_family_names_are_not_capabilities_without_migration() {
-        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
         assert_eq!(legacy_capability("haiku"), None);
         assert_eq!(legacy_capability("claude-sonnet-4-5-20250929"), None);
         assert_eq!(legacy_capability("us.anthropic.claude-opus-4-6-v1"), None);
@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn explicit_migration_maps_retired_names_and_ids_to_capabilities() {
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         assert_eq!(legacy_capability("haiku"), Some(ModelTier::Fast));
         assert_eq!(
             legacy_capability("claude-sonnet-4-5-20250929"),
@@ -574,7 +574,7 @@ mod tests {
 
     #[test]
     fn capability_parsing_stays_canonical_and_roles_are_explicit() {
-        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
         assert_eq!(ModelTier::parse("BALANCE"), Some(ModelTier::Balance));
         assert_eq!(ModelTier::parse(" quality \t"), Some(ModelTier::Quality));
         assert_eq!(ModelTier::parse("sonnet"), None);

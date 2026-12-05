@@ -823,14 +823,14 @@ pub fn tip_content(id: &str, e: &ContentEnv) -> Option<String> {
             s("Double-tap esc to rewind the code and/or conversation to a previous point in time")
         }
         // :376-382
-        "continue" => s("Run claudex --continue or claudex --resume to resume a conversation"),
+        "continue" => s("Run codeness --continue or codeness --resume to resume a conversation"),
         // :383-390
         "rename-conversation" => {
             s("Name your conversations with /rename to find them easily in /resume later")
         }
         // :391-400 — this build's own homes, not the legacy fork's `.doge`
         "custom-commands" => s(
-            "Create skills by adding .md files to .claudex/skills/ in your project or ~/.claudex/skills/ for skills that work in any project",
+            "Create skills by adding .md files to .codeness/skills/ in your project or ~/.codeness/skills/ for skills that work in any project",
         ),
         // :401-409
         "shift-tab" => {

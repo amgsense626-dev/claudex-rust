@@ -431,7 +431,7 @@ impl LocalToolsHost {
     /// instead of the ambient one. The root stays the child's own workspace root.
     ///
     /// Tests need this: this machine has a real `~/.claude/CLAUDE.md` and
-    /// `~/.claudex`/`~/.doge` homes, so a fixture that let a child read the
+    /// `~/.codeness`/`~/.doge` homes, so a fixture that let a child read the
     /// ambient settings would be asserting on the operator's box rather than on
     /// the code.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -1701,10 +1701,19 @@ impl SubagentRunnerImpl {
 
         let mut messages: Vec<RichMessage> = Vec::new();
         if !request.system_prompt.trim().is_empty() {
+            let base = request.system_prompt_for_provider(client.provider());
+            let mut environment = crate::prompt_environment::PromptEnvironmentInput::capture(
+                &request.cwd,
+                &client.model(),
+                &[],
+                false,
+            )
+            .context("could not capture the subagent environment")?;
+            environment.model.compatible_provider = !client.provider().is_anthropic_messages();
             messages.push(RichMessage {
                 role: "system".into(),
                 content: vec![ContentBlock::Text(
-                    request.system_prompt_for_provider(client.provider()),
+                    crate::system_prompt::enhance_subagent_system_prompt(&base, &environment),
                 )],
                 is_meta: None,
             });
@@ -1898,28 +1907,6 @@ impl SubagentRunnerImpl {
             }) {
                 last_input_tokens = Some(tokens);
             }
-            match final_answer.observe(&turn, &options, continuation.awaiting_fragment()) {
-                Ok(false) => {}
-                disposition => {
-                    usage.add_assign(&turn_usage);
-                    if let Some(parent) = &parent_tool_use_id {
-                        crate::tty::note_agent_tokens(parent, usage.total_tokens());
-                    }
-                    monitor.complete_turn(
-                        turn_usage.input_tokens,
-                        turn_usage.output_tokens,
-                        turn_duration,
-                        false,
-                    )?;
-                    disposition?;
-                    // A reasoning-only reply did not finish the requested
-                    // model turn. The final-answer recovery request is part
-                    // of that same turn, just like output-limit and
-                    // prompt-too-long recovery below.
-                    turns = turns.saturating_sub(1);
-                    continue;
-                }
-            }
             // Same withheld-output-limit recovery as the parent's turn loop: a
             // subagent runs legacy's `query()` too, so an output cut is resumed
             // rather than reported as a failure. See `api::is_output_limit_stop`
@@ -1954,6 +1941,27 @@ impl SubagentRunnerImpl {
                     continue;
                 }
                 turn.status = TurnStatus::Completed;
+            }
+            match final_answer.observe(&turn, &options, continuation.awaiting_fragment()) {
+                Ok(false) => {}
+                disposition => {
+                    usage.add_assign(&turn_usage);
+                    if let Some(parent) = &parent_tool_use_id {
+                        crate::tty::note_agent_tokens(parent, usage.total_tokens());
+                    }
+                    monitor.complete_turn(
+                        turn_usage.input_tokens,
+                        turn_usage.output_tokens,
+                        turn_duration,
+                        false,
+                    )?;
+                    disposition?;
+                    // A reasoning-only completed reply did not finish the
+                    // requested model turn. The continuation request is part of
+                    // that same turn, just like the output-limit recovery above.
+                    turns = turns.saturating_sub(1);
+                    continue;
+                }
             }
             match &turn.status {
                 TurnStatus::Completed => {
@@ -2932,7 +2940,7 @@ impl SubagentRunnerImpl {
         let notify_output_file = output_file.clone();
         let thread_worktree = worktree.clone();
         let join = std::thread::Builder::new()
-            .name(format!("claudex-subagent-{agent_id}"))
+            .name(format!("codeness-subagent-{agent_id}"))
             .spawn(move || {
                 // Keep unwinds in the execution phase from skipping task
                 // settlement and worktree cleanup. Never put the panic payload
@@ -4797,10 +4805,10 @@ mod tests {
     }
 
     /// Pin every settings home at `pin` so the run cannot touch the operator's
-    /// real `~/.claude/CLAUDE.md`, `~/.claudex` or `~/.doge`.
+    /// real `~/.claude/CLAUDE.md`, `~/.codeness` or `~/.doge`.
     fn pinned_paths(pin: &Path) -> crate::config::SettingsPaths {
         crate::config::SettingsPaths::from_parts(
-            pin.join("claudex"),
+            pin.join("codeness"),
             pin.join("legacy"),
             pin.join("cwd"),
             pin.join("managed"),
@@ -5321,7 +5329,7 @@ mod tests {
     #[test]
     fn child_skill_prompts_and_grants_reach_the_loop_without_leaking_to_the_next_run() {
         let dir = tempfile::tempdir().unwrap();
-        let skills = dir.path().join(".claudex/skills/run-grant");
+        let skills = dir.path().join(".codeness/skills/run-grant");
         std::fs::create_dir_all(&skills).unwrap();
         std::fs::write(
             skills.join("SKILL.md"),
@@ -5386,7 +5394,7 @@ mod tests {
     fn child_skill_grants_cannot_override_denials_or_expand_the_resolved_tool_pool() {
         for denied in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let skills = dir.path().join(".claudex/skills/overbroad");
+            let skills = dir.path().join(".codeness/skills/overbroad");
             std::fs::create_dir_all(&skills).unwrap();
             std::fs::write(
                 skills.join("SKILL.md"),
@@ -5940,7 +5948,7 @@ mod tests {
 
     #[test]
     fn subagent_loop_executes_a_tool_and_returns_the_final_report() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir();
         let data_dir = dir.path().to_path_buf();
         let (base_url, server) = scripted_server(vec![
             assistant_turn(),
@@ -5986,6 +5994,14 @@ mod tests {
 
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 2, "exactly one model call per turn");
+        assert!(
+            requests[0].contains("Agent threads always have their cwd reset"),
+            "the child must receive the cross-agent path discipline notes"
+        );
+        assert!(
+            requests[0].contains("Working directory:"),
+            "the child must receive its captured environment"
+        );
         assert!(
             requests[0].contains("\"Read\""),
             "first request advertises the resolved tool list"
@@ -6520,6 +6536,48 @@ mod tests {
         assert!(requests[2].contains("cut part and the rest"));
         assert!(requests[2].contains("child-read"));
         assert!(!requests[2].contains("Output token limit hit"));
+    }
+
+    #[test]
+    fn a_reasoning_only_output_cut_continues_with_tools_instead_of_forcing_an_answer() {
+        let dir = crate::test_support::tempdir();
+        let (base_url, server) = scripted_server(vec![
+            json!({
+                "content": [{"type": "thinking", "thinking": "still working", "signature": ""}],
+                "stop_reason": "max_tokens",
+                "usage": {"input_tokens": 7, "output_tokens": 64}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "finished"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 9, "output_tokens": 2}
+            }),
+        ]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            Arc::new(RecordingHost::new("unused")),
+            dir.path().to_path_buf(),
+        );
+        let outcome = runner.run(&request("finish the task")).unwrap();
+        assert_eq!(outcome.content[0].text, "finished");
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "the cut turn is resumed once");
+        assert!(
+            requests[1].contains("Output token limit hit. Resume directly"),
+            "the continuation instruction must be the output-limit one:\n{}",
+            requests[1]
+        );
+        assert!(
+            !requests[1].contains("Please give the user your final answer now"),
+            "a cut is not a reasoning-only final-answer recovery:\n{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("\"Read\""),
+            "the continuation must keep the task's tools:\n{}",
+            requests[1]
+        );
     }
 
     #[test]
@@ -8027,7 +8085,7 @@ while True:
     /// copy — is shared.
     #[test]
     fn a_child_advertises_lsp_and_answers_through_the_parent_pool() {
-        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         let sandbox = tempfile::tempdir().unwrap();
         let project = sandbox.path().join("project");
         let config_home = sandbox.path().join("config");
@@ -8241,7 +8299,7 @@ mod resume_tests {
 
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "claudex-resume-{tag}-{}-{}",
+            "codeness-resume-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

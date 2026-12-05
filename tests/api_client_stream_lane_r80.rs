@@ -20,7 +20,7 @@
 //!    (`done_is_skipped_by_gemini_and_responses_but_load_bearing_for_chat`,
 //!    `empty_and_whitespace_frames_are_skipped_on_compat_but_not_on_anthropic`).
 //!    Those are the tests that can assert on `state.complete` / `state.text`.
-//! 2. **This file** spawns the real `claudex` binary against a loopback fixture
+//! 2. **This file** spawns the real `codeness` binary against a loopback fixture
 //!    and asserts on the resulting transcript and exit status, which is the
 //!    only honest end-to-end seam for a bin-only crate. It covers the case that
 //!    motivated the fix — a compat stream whose terminator arrives after a
@@ -33,7 +33,7 @@
 //! said `ApiClient::stream` / `try_stream` "IS reachable from production". That
 //! is **not true of the tree as it stands**, and the evidence is decisive:
 //!
-//! * `cargo check --bin claudex` emits
+//! * `cargo check --bin codeness` emits
 //!   `warning: struct 'StreamState' is never constructed` (rust/api.rs:4764) and
 //!   `associated items 'new', 'emitted_any_content', and 'accept' are never used`.
 //!   The only mentions of `stream`/`try_stream` in that dead-code group are the
@@ -60,7 +60,7 @@
 //! ## Why a `tests/` file cannot drive `StreamState` directly
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so a `tests/` target cannot
-//! `use claudex::api::...`. Mounting `rust/api.rs` with `#[path]` does not work
+//! `use codeness::api::...`. Mounting `rust/api.rs` with `#[path]` does not work
 //! either: it resolves `crate::config`, `crate::compact`, `crate::auth`,
 //! `crate::session`, `crate::tools`, `crate::instruction_context`,
 //! `crate::tool_pairing`, `crate::diagnostics`, `crate::lifecycle` and
@@ -81,10 +81,10 @@
 //! ## Containment (hard rule 7)
 //!
 //! Every fixture binds an ephemeral loopback port and every spawned process gets
-//! `CLAUDEX_BASE_URL`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` **and**
+//! `CODENESS_BASE_URL`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` **and**
 //! `GEMINI_BASE_URL` pointed at that port. Both names matter:
 //! `applyPersistedCustomApiEndpointEnv` DELETES `ANTHROPIC_BASE_URL` before
-//! provider resolution while `CLAUDEX_BASE_URL` survives
+//! provider resolution while `CODENESS_BASE_URL` survives
 //! (`rust/config.rs:1989-1998`), and the compat kinds read their own variable
 //! (`rust/config.rs:415-422`). Unsetting a base URL would NOT disable a
 //! provider, so nothing here relies on an unset variable.
@@ -227,24 +227,24 @@ fn run_streaming(
     provider: &Provider,
     base_url: &str,
 ) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work)
-        .env("CLAUDEX_CONFIG_DIR", config)
+        .env("CODENESS_CONFIG_DIR", config)
         // The provider's own credential name, plus the Rust-native one.
         .env(provider.key_var, "lane-apistream-r80-key")
-        .env("CLAUDEX_API_KEY", "lane-apistream-r80-key")
+        .env("CODENESS_API_KEY", "lane-apistream-r80-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         // Containment: EVERY base-URL name any provider in this file reads is
-        // pinned, and `CLAUDEX_BASE_URL` (which survives the delete trio) too.
-        .env("CLAUDEX_BASE_URL", base_url)
+        // pinned, and `CODENESS_BASE_URL` (which survives the delete trio) too.
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .env("OPENAI_BASE_URL", base_url)
         .env("GEMINI_BASE_URL", base_url)
         // One attempt: every assertion is about what a single stream does, so a
         // retry would only blur which attempt produced the transcript.
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
         .args([
             "--api-format",
@@ -260,7 +260,7 @@ fn run_streaming(
         command.args(["--provider", provider_name]);
     }
     command.args(["-p", "ping"]);
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 /// The assistant text the run actually reported, reassembled from the

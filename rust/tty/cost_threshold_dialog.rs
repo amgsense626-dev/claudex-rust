@@ -200,7 +200,7 @@ pub fn post_turn_cost_check(
 
 /// [`post_turn_cost_check`] with the persisted acknowledgement read from the
 /// config home, so the host needs no config plumbing of its own: pass the
-/// claudex home it already resolves (`config::SettingsPaths::resolve()`).
+/// codeness home it already resolves (`config::SettingsPaths::resolve()`).
 pub fn post_turn_cost_check_at_home(
     gate: &mut CostThresholdGate,
     total_cost_usd: f64,
@@ -247,9 +247,9 @@ pub fn load_acknowledged_from_home(home: &Path) -> bool {
 /// `onDone` block at `REPL.tsx:4807-4814`.
 ///
 /// The backup destination is passed explicitly: `save_global_config` derives
-/// it from `claudex_home()` (`config.rs:7347`), which would drop a caller's
+/// it from `codeness_home()` (`config.rs:7347`), which would drop a caller's
 /// pre-write backup outside the home it was given — the exact hazard
-/// `config.rs:7351-7357` names. Production's `home` IS the claudex home, so
+/// `config.rs:7351-7357` names. Production's `home` IS the codeness home, so
 /// the file and its backups land in the same place either way.
 pub fn persist_acknowledged(home: &Path, global: &serde_json::Value) -> anyhow::Result<()> {
     let mut updated = global.clone();
@@ -609,7 +609,7 @@ mod tests {
 
     /// A throwaway config home. Every persistence test below writes here and
     /// nowhere else: the acknowledgement path takes the home as a parameter,
-    /// so no test reads or writes the process's own claudex home.
+    /// so no test reads or writes the process's own codeness home.
     fn config_home() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }

@@ -30,7 +30,7 @@
 //!   the one arm that looks like a bug and is legacy behaviour);
 //! * `USE_BUILTIN_RIPGREP=1|true|''` → `builtin`.
 //!
-//! ## Rust-only extension: `CLAUDEX_RIPGREP_PATH`
+//! ## Rust-only extension: `CODENESS_RIPGREP_PATH`
 //!
 //! Legacy has no path override. This build adds one because a Rust binary can be
 //! copied out of its install tree, and because the migration brief requires an
@@ -44,8 +44,8 @@
 //! No new mechanism. The repository already ships the tree and already has a
 //! layout both `cargo build` and an npm install produce:
 //!
-//! * `package.json`'s `files` list ships `"src/"` and `"target/release/claudex[.exe]"`;
-//! * `bin/claudex.cjs:10-22` launches `<package root>/target/release/<binary>`.
+//! * `package.json`'s `files` list ships `"src/"` and `"target/release/codeness[.exe]"`;
+//! * `bin/codeness.cjs:10-22` launches `<package root>/target/release/<binary>`.
 //!
 //! So in both shapes the executable sits two levels below a root that also
 //! contains `src/utils/vendor/ripgrep/<arch>-<platform>/rg[.exe]` — `cargo
@@ -111,7 +111,7 @@ pub enum Mode {
 pub struct Config {
     pub mode: Mode,
     /// Legacy's `command`: the bare name for `system`, an absolute path for
-    /// `builtin` (or the override path for `CLAUDEX_RIPGREP_PATH`).
+    /// `builtin` (or the override path for `CODENESS_RIPGREP_PATH`).
     pub command: String,
     /// Legacy's `rgArgs`, prepended to every search argv.
     pub args: Vec<String>,
@@ -121,7 +121,7 @@ pub struct Config {
 /// mutating the process environment.
 #[derive(Debug, Default)]
 pub struct Environment<'a> {
-    /// `CLAUDEX_RIPGREP_PATH` — Rust-only extension; `None` on the legacy chain.
+    /// `CODENESS_RIPGREP_PATH` — Rust-only extension; `None` on the legacy chain.
     pub path_override: Option<&'a str>,
     /// `USE_BUILTIN_RIPGREP` as legacy reads it.
     pub use_builtin: Option<&'a str>,
@@ -306,7 +306,7 @@ pub fn config() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
         let exe = std::env::current_exe().ok();
-        let path_override = std::env::var("CLAUDEX_RIPGREP_PATH").ok();
+        let path_override = std::env::var("CODENESS_RIPGREP_PATH").ok();
         let use_builtin = std::env::var("USE_BUILTIN_RIPGREP").ok();
         let path_var = std::env::var_os("PATH");
         let pathext = std::env::var("PATHEXT").ok();
@@ -393,7 +393,7 @@ mod tests {
         }
     }
 
-    /// A tree shaped like the repository: `root/target/debug/claudex[.exe]` and
+    /// A tree shaped like the repository: `root/target/debug/codeness[.exe]` and
     /// `root/src/utils/vendor/ripgrep/<tag>/rg[.exe]`.
     fn repo_like_tree(root: &Path) -> PathBuf {
         let tag = platform_tag().expect("this test host has a vendored directory");
@@ -409,15 +409,15 @@ mod tests {
         let bin_dir = root.join("target").join("debug");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let exe = bin_dir.join(if cfg!(windows) {
-            "claudex.exe"
+            "codeness.exe"
         } else {
-            "claudex"
+            "codeness"
         });
         std::fs::write(&exe, b"stub").unwrap();
         binary
     }
 
-    /// `CLAUDEX_RIPGREP_PATH` wins over every other arm, including a falsy
+    /// `CODENESS_RIPGREP_PATH` wins over every other arm, including a falsy
     /// `USE_BUILTIN_RIPGREP` and an existing vendored tree.
     #[test]
     fn explicit_override_wins_over_every_other_arm() {
@@ -428,9 +428,9 @@ mod tests {
             .join("target")
             .join("debug")
             .join(if cfg!(windows) {
-                "claudex.exe"
+                "codeness.exe"
             } else {
-                "claudex"
+                "codeness"
             });
         let path_var = std::env::var_os("PATH");
         let config = resolve(&env_with(
@@ -460,9 +460,9 @@ mod tests {
             .join("target")
             .join("debug")
             .join(if cfg!(windows) {
-                "claudex.exe"
+                "codeness.exe"
             } else {
-                "claudex"
+                "codeness"
             });
         for use_builtin in [None, Some("1"), Some("true"), Some("")] {
             let config = resolve(&env_with(Some(&exe), None, use_builtin, None));
@@ -484,9 +484,9 @@ mod tests {
             .join("target")
             .join("debug")
             .join(if cfg!(windows) {
-                "claudex.exe"
+                "codeness.exe"
             } else {
-                "claudex"
+                "codeness"
             });
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -516,9 +516,9 @@ mod tests {
             .join("target")
             .join("debug")
             .join(if cfg!(windows) {
-                "claudex.exe"
+                "codeness.exe"
             } else {
-                "claudex"
+                "codeness"
             });
         let empty = root.path().join("empty-bin");
         std::fs::create_dir_all(&empty).unwrap();
@@ -540,9 +540,9 @@ mod tests {
         let binary = beside.join(vendored_file_name());
         std::fs::write(&binary, b"stub").unwrap();
         let exe = root.path().join(if cfg!(windows) {
-            "claudex.exe"
+            "codeness.exe"
         } else {
-            "claudex"
+            "codeness"
         });
         std::fs::write(&exe, b"stub").unwrap();
         let config = resolve(&env_with(Some(&exe), None, None, None));
@@ -560,9 +560,9 @@ mod tests {
         // arm under test to `Builtin`.
         let root = crate::test_support::tempdir();
         let exe = root.path().join("bin").join(if cfg!(windows) {
-            "claudex.exe"
+            "codeness.exe"
         } else {
-            "claudex"
+            "codeness"
         });
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"stub").unwrap();
@@ -583,9 +583,9 @@ mod tests {
         let package = crate::test_support::unique_dir("package");
         let vendored = repo_like_tree(&package);
         let exe = root.path().join("bin").join(if cfg!(windows) {
-            "claudex.exe"
+            "codeness.exe"
         } else {
-            "claudex"
+            "codeness"
         });
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"stub").unwrap();

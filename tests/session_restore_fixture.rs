@@ -10,7 +10,7 @@
 //! 1. builds a real Rust-native session file under a temp config root (the
 //!    exact `data/sessions/<id>.json` shape `SessionStore` reads) or a real
 //!    legacy `~/.doge/projects/<key>/<uuid>.jsonl` transcript,
-//! 2. launches `CARGO_BIN_EXE_claudex` with `--resume`/`--continue`,
+//! 2. launches `CARGO_BIN_EXE_codeness` with `--resume`/`--continue`,
 //! 3. captures the actual request body from a loopback mock and asserts the
 //!    restored conversation — or, for the r141 load-time transforms, reads the
 //!    native session file the resumed run writes back.
@@ -181,20 +181,20 @@ fn ok_message() -> Value {
 }
 
 fn run_resume(fixture: &Fixture, base_url: &str, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(fixture.work())
-        .env("CLAUDEX_CONFIG_DIR", fixture.config())
+        .env("CODENESS_CONFIG_DIR", fixture.config())
         .env("CLAUDE_CONFIG_DIR", fixture.legacy_home())
-        .env("CLAUDEX_API_KEY", "restore-fixture-key")
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_API_KEY", "restore-fixture-key")
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         // Streaming is the default for the Anthropic wire; this fixture serves
         // one JSON reply, which is the non-streaming shape.
         .env("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .args([
             "--api-format",
             "anthropic",
@@ -207,7 +207,7 @@ fn run_resume(fixture: &Fixture, base_url: &str, args: &[&str]) -> Output {
         ])
         .args(args)
         .args(["-p", "next"]);
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 fn write_native_session(fixture: &Fixture, id: &str, messages: Value, rich: Value) {

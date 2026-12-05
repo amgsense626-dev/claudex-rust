@@ -138,14 +138,14 @@ fn a_relative_or_junction_root_cannot_create_files_in_a_repository() {
                 "support::tests::fixture_root_is_writable_outside_the_checkout_and_any_repository",
             ])
             .current_dir(cwd)
-            .env("CLAUDEX_TEST_ROOT", &proposed)
+            .env("CODENESS_TEST_ROOT", &proposed)
             .env("TEMP", &fallback)
             .env("TMP", &fallback)
             .output()
             .unwrap();
         assert!(output.status.success(), "{name}: {output:?}");
         assert!(
-            fallback.join("claudex-tests").is_dir(),
+            fallback.join("codeness-tests").is_dir(),
             "{name}: fallback was not used"
         );
         assert!(

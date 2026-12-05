@@ -71,10 +71,10 @@ fn cli_env(
     stdin: Option<&str>,
     envs: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .envs(envs.iter().copied())
         .args([
@@ -814,8 +814,8 @@ fn background_start_ps_and_logs_complete_with_local_provider() {
     let id = launched["id"].as_str().unwrap();
     let mut final_record = Value::Null;
     for _ in 0..60 {
-        let ps = Command::new(env!("CARGO_BIN_EXE_claudex"))
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        let ps = Command::new(env!("CARGO_BIN_EXE_codeness"))
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
             .arg("ps")
             .output()
             .unwrap();
@@ -836,8 +836,8 @@ fn background_start_ps_and_logs_complete_with_local_provider() {
     let _ = received(rx, handle);
     assert_eq!(final_record["state"], "exited", "{final_record}");
     assert_eq!(final_record["exit_code"], 0);
-    let logs = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let logs = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["logs", id])
         .output()
         .unwrap();
@@ -862,8 +862,8 @@ fn worktree_flag_creates_isolated_session_project_before_provider_call() {
         );
     };
     run_git(&["init"]);
-    run_git(&["config", "user.email", "claudex@example.invalid"]);
-    run_git(&["config", "user.name", "Claudex"]);
+    run_git(&["config", "user.email", "codeness@example.invalid"]);
+    run_git(&["config", "user.name", "CodeNess"]);
     std::fs::write(dir.path().join("README"), "fixture").unwrap();
     run_git(&["add", "README"]);
     run_git(&["commit", "-m", "initial"]);
@@ -918,18 +918,18 @@ fn unavailable_services_fail_and_background_argument_boundary_is_explicit() {
     let dir = tempfile::tempdir().unwrap();
     for (args, prefix) in [
         // `--chrome` now reaches the startup hook; with no credential in this
-        // fixture it fails at the provider gate with the CLI's `claudex:`
+        // fixture it fails at the provider gate with the CLI's `codeness:`
         // prefix, the same as the other unavailable paths. (It used to fail
         // earlier, at validation, with legacy's `Error: ` prefix.)
-        (vec!["--chrome"], "claudex:"),
-        (vec!["--remote"], "claudex:"),
-        (vec!["--worktree"], "claudex:"),
-        (vec!["attach", "x"], "claudex:"),
-        (vec!["--bg"], "claudex:"),
+        (vec!["--chrome"], "codeness:"),
+        (vec!["--remote"], "codeness:"),
+        (vec!["--worktree"], "codeness:"),
+        (vec!["attach", "x"], "codeness:"),
+        (vec!["--bg"], "codeness:"),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_claudex"))
+        let out = Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
             .args(args)
             .output()
             .unwrap();
@@ -943,9 +943,9 @@ fn unavailable_services_fail_and_background_argument_boundary_is_explicit() {
 
     // Bare `daemon` is no longer an unavailable service: it runs the
     // foreground supervisor over the registered probe worker and exits 0.
-    let out = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let out = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["daemon"])
         .output()
         .unwrap();

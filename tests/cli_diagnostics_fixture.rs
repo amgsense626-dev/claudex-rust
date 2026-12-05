@@ -15,9 +15,9 @@ use std::process::{Command, Output};
 
 fn rust(args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-absent"))
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
         .env_remove("NODE_ENV")
@@ -26,7 +26,7 @@ fn rust(args: &[&str]) -> Output {
         .env_remove("ANTHROPIC_API_KEY")
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 fn stderr(output: &Output) -> String {

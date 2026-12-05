@@ -233,7 +233,7 @@ mod tests {
         let lines = rows(&data, 100, 4, &theme);
         let body: Vec<_> = lines.iter().map(plain).collect();
         assert_eq!(body.len(), 4);
-        assert_eq!(body[0], "Claudex v2.7.1 · Welcome back!");
+        assert_eq!(body[0], "CodeNess v2.7.1 · Welcome back!");
         let column = body[1].find("Project").unwrap();
         assert!(body[1].starts_with("Model "));
         assert!(body[2].starts_with("Sonnet 4.6 · Claude Max"));
@@ -262,7 +262,7 @@ mod tests {
         let theme = Theme::from_name("dark");
         let compact = rows(&data, 60, 4, &theme);
         assert_eq!(compact.len(), 4);
-        assert!(plain(&compact[0]).contains("Claudex v2.7.1"));
+        assert!(plain(&compact[0]).contains("CodeNess v2.7.1"));
         assert!(plain(&compact[1]).contains("Model   Sonnet 4.6"));
         assert!(plain(&compact[2]).contains(r"Project @writer · E:\work"));
         assert!(plain(&compact[3]).contains(INIT_TIP));

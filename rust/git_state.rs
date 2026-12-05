@@ -98,7 +98,7 @@
 //! # Why the module is self-contained
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so `tests/` cannot import
-//! `claudex::git_state`. `tests/git_state_fixture.rs` mounts this file with
+//! `codeness::git_state`. `tests/git_state_fixture.rs` mounts this file with
 //! `#[path = "../rust/git_state.rs"]`, the convention of
 //! `tests/trusted_device_lane_r85.rs` and `tests/api_stream_lane_r80.rs`. The
 //! only out-of-module reference is the canonical remote-URL normalizer, which

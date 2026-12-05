@@ -2,9 +2,9 @@
 //!
 //! ## What this pins, and what it cannot
 //!
-//! `rust/memory_file_detection.rs` is a module of the `claudex` BINARY, and
+//! `rust/memory_file_detection.rs` is a module of the `codeness` BINARY, and
 //! `Cargo.toml` declares a `[[bin]]` with no `[lib]`. An integration test
-//! therefore cannot `use claudex::…` to call the Rust predicate — the same
+//! therefore cannot `use codeness::…` to call the Rust predicate — the same
 //! structural fact `tests/api_protocol_verification.rs:9` records for its own
 //! subject. So this file does NOT re-run the Rust side; the 27 in-module tests
 //! already do that against the corpus, and restating those expectations here
@@ -51,13 +51,13 @@ use std::process::{Command, Stdio};
 /// `E:/agent/doge-lanes/<lane>` and mainline at `E:/agent/doge-code-main`, so no
 /// ancestor of the former contains the latter — the first version of this
 /// function walked parents for exactly that pair and skipped everything.
-/// `CLAUDEX_LEGACY_ROOT` overrides.
+/// `CODENESS_LEGACY_ROOT` overrides.
 fn legacy_root() -> PathBuf {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_ROOT") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_ROOT") {
         let candidate = PathBuf::from(&from_env);
         assert!(
             is_legacy_tree(&candidate),
-            "CLAUDEX_LEGACY_ROOT={} is not a legacy tree (needs \
+            "CODENESS_LEGACY_ROOT={} is not a legacy tree (needs \
              src/utils/sessionFileAccessHooks.ts and node_modules/zod)",
             candidate.display()
         );
@@ -89,7 +89,7 @@ fn legacy_root() -> PathBuf {
     assert!(
         is_legacy_tree(&root),
         "{} is not a legacy tree (needs src/utils/sessionFileAccessHooks.ts and \
-         node_modules/zod). Set CLAUDEX_LEGACY_ROOT to the checkout that has them \
+         node_modules/zod). Set CODENESS_LEGACY_ROOT to the checkout that has them \
          — a lane worktree tracks src/ but never had bun install run in it.",
         root.display()
     );
@@ -125,13 +125,13 @@ fn is_legacy_tree(root: &Path) -> bool {
 /// with a `.cmd` beside it, and neither is spawnable by `CreateProcess` — so
 /// `Command::new("bun")` fails. The real binary is one `node_modules` hop below
 /// the shim's own directory, which is where the shim's last line execs it from.
-/// `CLAUDEX_LEGACY_BUN` overrides; a `bun.exe` directly on PATH wins otherwise.
+/// `CODENESS_LEGACY_BUN` overrides; a `bun.exe` directly on PATH wins otherwise.
 fn bun_program() -> PathBuf {
-    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_BUN") {
+    if let Some(from_env) = std::env::var_os("CODENESS_LEGACY_BUN") {
         let candidate = PathBuf::from(&from_env);
         assert!(
             candidate.is_file(),
-            "CLAUDEX_LEGACY_BUN={candidate:?} is not a file"
+            "CODENESS_LEGACY_BUN={candidate:?} is not a file"
         );
         return candidate;
     }
@@ -158,7 +158,7 @@ fn bun_program() -> PathBuf {
     }
     panic!(
         "no spawnable bun found on PATH (a POSIX sh shim is not one). Set \
-         CLAUDEX_LEGACY_BUN to bun.exe — the live-legacy half of this fixture is \
+         CODENESS_LEGACY_BUN to bun.exe — the live-legacy half of this fixture is \
          not optional, because a differential test that declines to \
          differentiate reports a false green."
     )

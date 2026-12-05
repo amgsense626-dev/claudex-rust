@@ -1,8 +1,8 @@
-//! Claudex library target.
+//! CodeNess library target.
 //!
 //! # What is exposed here
 //!
-//! This crate has a single binary (`claudex`) whose entry point is
+//! This crate has a single binary (`codeness`) whose entry point is
 //! `rust/main.rs`.  This `lib.rs` establishes a companion library target
 //! so that external crates (integration tests, tooling, future workspace
 //! members) can link against stable, well-bounded modules without
@@ -42,7 +42,7 @@
 //! 3. Run `cargo check` — both targets must stay green.
 
 #[cfg(not(target_os = "windows"))]
-compile_error!("Claudex is Windows-only; macOS/Linux builds are unsupported.");
+compile_error!("CodeNess is Windows-only; macOS/Linux builds are unsupported.");
 
 // ── Leaf modules (no intra-crate `crate::` references) ───────────────────────
 

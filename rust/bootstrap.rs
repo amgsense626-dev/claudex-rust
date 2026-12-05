@@ -71,14 +71,14 @@ impl DispatchTarget {
 }
 
 /// The `--version` line printed by legacy's zero-import fast path
-/// (`entrypoints/cli.tsx:40`): `${MACRO.VERSION} (Claudex Legacy)`.
+/// (`entrypoints/cli.tsx:40`): `${MACRO.VERSION} (CodeNess Legacy)`.
 ///
 /// Legacy only takes that path when `--version` is the SOLE argument. With any
 /// other token the request reaches commander's own `.version()` declaration
 /// (`src/main.tsx:3814`), whose label is `${MACRO.VERSION} (Claude Code)`.
 /// Both strings are measured; the split is the point.
 pub fn version_line() -> String {
-    format!("{} (Claudex Legacy)", legacy_version())
+    format!("{} (CodeNess Legacy)", legacy_version())
 }
 
 /// The version line commander prints when the scan reaches the flag with other
@@ -144,8 +144,8 @@ pub struct LifecyclePaths {
 
 impl LifecyclePaths {
     pub fn resolve() -> Result<Self> {
-        let config_dir = crate::config::claudex_home()
-            .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?;
+        let config_dir = crate::config::codeness_home()
+            .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?;
         Self::from_config_dir(config_dir)
     }
 
@@ -210,7 +210,7 @@ pub fn child_command(target: DispatchTarget, args: &[String]) -> Result<Command>
     let name = target
         .command_name()
         .context("dispatch target does not have a child command")?;
-    let executable = env::current_exe().context("could not locate the claudex executable")?;
+    let executable = env::current_exe().context("could not locate the codeness executable")?;
     let mut command = Command::new(executable);
     if target == DispatchTarget::DaemonWorker {
         command.arg("--daemon-worker");
@@ -352,7 +352,7 @@ pub fn classify(argv: &[String]) -> DispatchTarget {
     // refusal -- unless a valued spelling is also present, because commander
     // refuses that token during parsing, before any action body runs. Both
     // reads stop at the `--` separator: commander and clap stop parsing
-    // options there, so `claudex -p -- --tmux` never sets `options.tmux`
+    // options there, so `codeness -p -- --tmux` never sets `options.tmux`
     // (`src/main.tsx:1169-1178` reads the parsed value only) and a
     // `--tmux=<value>` operand behind the separator is never the token the
     // parser refuses. The fast-path arm above is deliberately NOT truncated:
@@ -373,7 +373,7 @@ pub fn classify(argv: &[String]) -> DispatchTarget {
     // `--remote-control`/`--rc` are likewise options, not verbs, and the
     // restored legacy build does not even declare them: its
     // `feature('BRIDGE_MODE')` gate (`src/main.tsx:3873-3876`) is false, so
-    // `claudex-legacy --remote-control -p hi` answers
+    // `codeness-legacy --remote-control -p hi` answers
     // `error: unknown option '--remote-control'` rc 1. Leaving them to the
     // parser preserves that; only the bare subcommand spellings below are
     // remote-control verbs.
@@ -391,7 +391,7 @@ fn has_flag(argv: &[String], flag: &str) -> bool {
 
 /// The tokens a parser can still read as options: everything before the first
 /// `--`. Commander and clap stop option parsing at the separator, so a literal
-/// behind it is an operand -- `claudex -p -- --tmux` passes the prompt
+/// behind it is an operand -- `codeness -p -- --tmux` passes the prompt
 /// `--tmux`, it does not set the option.
 ///
 /// Only the action arm uses this view. `cli.tsx:249-250` is an `args.includes`
@@ -815,29 +815,32 @@ mod tests {
     #[test]
     fn version_is_checked_before_all_other_paths() {
         assert_eq!(
-            classify(&args(&["claudex", "--version"])),
+            classify(&args(&["codeness", "--version"])),
             DispatchTarget::Version
         );
-        assert_eq!(classify(&args(&["claudex", "-v"])), DispatchTarget::Version);
+        assert_eq!(
+            classify(&args(&["codeness", "-v"])),
+            DispatchTarget::Version
+        );
         // Commander's scan exits the moment it REACHES the flag, so an operand
         // or an unrelated flag before it does not take it away
         // (measured: `--tmux --version` and `--version prompt` print the
         // version, rc 0). A token consumed as an option's VALUE does not count
         // (`--model --version` starts a session).
         assert_eq!(
-            classify(&args(&["claudex", "--version", "prompt"])),
+            classify(&args(&["codeness", "--version", "prompt"])),
             DispatchTarget::Version
         );
         assert_eq!(
-            classify(&args(&["claudex", "--tmux", "--version"])),
+            classify(&args(&["codeness", "--tmux", "--version"])),
             DispatchTarget::Version
         );
         assert_ne!(
-            classify(&args(&["claudex", "--model", "--version"])),
+            classify(&args(&["codeness", "--model", "--version"])),
             DispatchTarget::Version
         );
         assert_ne!(
-            classify(&args(&["claudex", "--", "--version"])),
+            classify(&args(&["codeness", "--", "--version"])),
             DispatchTarget::Version
         );
     }
@@ -845,11 +848,11 @@ mod tests {
     #[test]
     fn lifecycle_targets_are_detected_without_starting_them() {
         assert_eq!(
-            classify(&args(&["claudex", "--daemon-worker=assistant"])),
+            classify(&args(&["codeness", "--daemon-worker=assistant"])),
             DispatchTarget::DaemonWorker
         );
         assert_eq!(
-            classify(&args(&["claudex", "daemon"])),
+            classify(&args(&["codeness", "daemon"])),
             DispatchTarget::Daemon
         );
         assert!(DispatchTarget::Daemon.is_long_running());
@@ -869,9 +872,9 @@ mod tests {
     #[test]
     fn worker_spec_requires_a_safe_kind() {
         let spec =
-            DaemonWorkerSpec::parse(&args(&["claudex", "--daemon-worker=assistant"])).unwrap();
+            DaemonWorkerSpec::parse(&args(&["codeness", "--daemon-worker=assistant"])).unwrap();
         assert_eq!(spec.kind, "assistant");
-        assert!(DaemonWorkerSpec::parse(&args(&["claudex", "--daemon-worker=../bad"])).is_err());
+        assert!(DaemonWorkerSpec::parse(&args(&["codeness", "--daemon-worker=../bad"])).is_err());
     }
 
     #[test]
@@ -879,11 +882,11 @@ mod tests {
         // `child_command` emits `--daemon-worker <kind>`, so the space form must
         // resolve to the kind and not to the flag itself.
         let spec =
-            DaemonWorkerSpec::parse(&args(&["claudex", "--daemon-worker", "lifecycle-probe"]))
+            DaemonWorkerSpec::parse(&args(&["codeness", "--daemon-worker", "lifecycle-probe"]))
                 .unwrap();
         assert_eq!(spec.kind, "lifecycle-probe");
         assert!(
-            DaemonWorkerSpec::parse(&args(&["claudex", "--daemon-worker"])).is_err(),
+            DaemonWorkerSpec::parse(&args(&["codeness", "--daemon-worker"])).is_err(),
             "a missing kind must not resolve to the flag"
         );
     }
@@ -907,48 +910,48 @@ mod tests {
         // different entrypoints (one binds a socket server, one does not), so
         // each is now pinned separately.
         assert_eq!(
-            classify(&args(&["claudex", "--claude-in-chrome-mcp", "--bg"])),
+            classify(&args(&["codeness", "--claude-in-chrome-mcp", "--bg"])),
             DispatchTarget::ChromeMcp
         );
         assert_eq!(
-            classify(&args(&["claudex", "--chrome-native-host", "--bg"])),
+            classify(&args(&["codeness", "--chrome-native-host", "--bg"])),
             DispatchTarget::ChromeNativeHost
         );
         assert_eq!(
-            classify(&args(&["claudex", "--daemon-worker", "--remote"])),
+            classify(&args(&["codeness", "--daemon-worker", "--remote"])),
             DispatchTarget::DaemonWorker
         );
         assert_eq!(
-            classify(&args(&["claudex", "--bg"])),
+            classify(&args(&["codeness", "--bg"])),
             DispatchTarget::Background
         );
         // `--remote [description]` is an option, not a verb
         // (`src/main.tsx:3871`): it parses with the rest of the argv.
         assert_eq!(
-            classify(&args(&["claudex", "--remote", "hello"])),
+            classify(&args(&["codeness", "--remote", "hello"])),
             DispatchTarget::Main
         );
         assert_eq!(
-            classify(&args(&["claudex", "--worktree"])),
+            classify(&args(&["codeness", "--worktree"])),
             DispatchTarget::Main
         );
         assert_eq!(
-            classify(&args(&["claudex", "--tmux"])),
+            classify(&args(&["codeness", "--tmux"])),
             DispatchTarget::Worktree
         );
         assert_eq!(
-            classify(&args(&["claudex", "-p", "hello", "--background"])),
+            classify(&args(&["codeness", "-p", "hello", "--background"])),
             DispatchTarget::Background
         );
         // cli-071: the exact shape that used to be claimed by the remote-control
         // fast path. Legacy parses it as the option and runs print mode.
         assert_eq!(
-            classify(&args(&["claudex", "--remote=task", "-p", "hello"])),
+            classify(&args(&["codeness", "--remote=task", "-p", "hello"])),
             DispatchTarget::Main
         );
         assert_eq!(
             classify(&args(&[
-                "claudex",
+                "codeness",
                 "remote-control",
                 "connect",
                 "wss://example.test"
@@ -956,11 +959,11 @@ mod tests {
             DispatchTarget::Main
         );
         assert_eq!(
-            classify(&args(&["claudex", "--bg", "--worktree", "--tmux"])),
+            classify(&args(&["codeness", "--bg", "--worktree", "--tmux"])),
             DispatchTarget::Background
         );
         assert_eq!(
-            classify(&args(&["claudex", "--tmux", "--worktree"])),
+            classify(&args(&["codeness", "--tmux", "--worktree"])),
             DispatchTarget::Worktree
         );
     }
@@ -976,11 +979,11 @@ mod tests {
     #[test]
     fn remote_dash_flags_are_options_not_service_verbs() {
         for argv in [
-            &["claudex", "--remote", "hello", "-p", "hi"][..],
-            &["claudex", "--remote=task", "-p", "hello"][..],
-            &["claudex", "--remote", "-p", "hi"][..],
-            &["claudex", "--remote-control", "-p", "hi"][..],
-            &["claudex", "--rc", "-p", "hi"][..],
+            &["codeness", "--remote", "hello", "-p", "hi"][..],
+            &["codeness", "--remote=task", "-p", "hello"][..],
+            &["codeness", "--remote", "-p", "hi"][..],
+            &["codeness", "--remote-control", "-p", "hi"][..],
+            &["codeness", "--rc", "-p", "hi"][..],
         ] {
             assert_eq!(
                 classify(&args(argv)),
@@ -992,13 +995,13 @@ mod tests {
         // `remote-control connect <url>` arm, which rides the main path.
         for verb in ["remote-control", "rc", "remote", "sync", "bridge"] {
             assert_eq!(
-                classify(&args(&["claudex", verb])),
+                classify(&args(&["codeness", verb])),
                 DispatchTarget::RemoteControl,
                 "verb {verb} must stay a remote-control entry point"
             );
         }
         assert_eq!(
-            classify(&args(&["claudex", "remote-control", "connect", "wss://x"])),
+            classify(&args(&["codeness", "remote-control", "connect", "wss://x"])),
             DispatchTarget::Main
         );
     }
@@ -1009,22 +1012,22 @@ mod tests {
         // help text mentions `--tmux=classic`, which commander only accepts for
         // required/optional options, so the bare form is an unknown option.
         assert_eq!(
-            classify(&args(&["claudex", "--tmux=classic"])),
+            classify(&args(&["codeness", "--tmux=classic"])),
             DispatchTarget::Main
         );
         assert_eq!(
-            classify(&args(&["claudex", "--tmux=other"])),
+            classify(&args(&["codeness", "--tmux=other"])),
             DispatchTarget::Main
         );
         assert_eq!(
-            classify(&args(&["claudex", "--tmux=other", "--worktree"])),
+            classify(&args(&["codeness", "--tmux=other", "--worktree"])),
             DispatchTarget::Main
         );
         // `cli.tsx:249-250`: `--tmux=classic` plus any of the three literal
         // worktree spellings is the fast path.
         for worktree in ["--worktree", "--worktree=topic", "-w"] {
             assert_eq!(
-                classify(&args(&["claudex", "--tmux=classic", worktree])),
+                classify(&args(&["codeness", "--tmux=classic", worktree])),
                 DispatchTarget::Worktree,
                 "{worktree} must open the tmux worktree path"
             );
@@ -1032,20 +1035,20 @@ mod tests {
         // `-wtopic` is not `args.includes('-w')`, so legacy's fast path does not
         // fire and `--tmux=classic` stays commander's unknown option.
         assert_eq!(
-            classify(&args(&["claudex", "-wtopic", "--tmux=classic"])),
+            classify(&args(&["codeness", "-wtopic", "--tmux=classic"])),
             DispatchTarget::Main
         );
         // A valued spelling outranks the boolean flag's action-body refusal:
         // commander refuses the token while parsing, before the action runs.
         assert_eq!(
-            classify(&args(&["claudex", "--tmux", "--tmux=classic"])),
+            classify(&args(&["codeness", "--tmux", "--tmux=classic"])),
             DispatchTarget::Main
         );
         // With a worktree flag the fast path fires on the boolean `--tmux`
         // regardless of the valued token beside it.
         assert_eq!(
             classify(&args(&[
-                "claudex",
+                "codeness",
                 "--tmux",
                 "--tmux=classic",
                 "--worktree"
@@ -1064,10 +1067,10 @@ mod tests {
         // the first `--` would classify these as `Main` and let worktree setup
         // run instead of refusing, so the position-blind scan is pinned.
         for argv in [
-            ["claudex", "--tmux", "--", "--worktree"],
-            ["claudex", "--tmux", "--", "--worktree=topic"],
-            ["claudex", "--worktree", "--", "--tmux"],
-            ["claudex", "--tmux=classic", "--", "--worktree"],
+            ["codeness", "--tmux", "--", "--worktree"],
+            ["codeness", "--tmux", "--", "--worktree=topic"],
+            ["codeness", "--worktree", "--", "--tmux"],
+            ["codeness", "--tmux=classic", "--", "--worktree"],
         ] {
             assert_eq!(
                 classify(&args(&argv)),
@@ -1086,7 +1089,7 @@ mod tests {
         // looks like the short option. That is the remaining `--` gap for this
         // shape, and it is not settlable here.
         assert_eq!(
-            classify(&args(&["claudex", "--tmux", "--", "-wfoo"])),
+            classify(&args(&["codeness", "--tmux", "--", "-wfoo"])),
             DispatchTarget::Worktree
         );
 
@@ -1096,11 +1099,11 @@ mod tests {
         // never the unknown-option token, so the bare flag before the
         // separator keeps reaching the `requires --worktree` arm.
         assert_eq!(
-            classify(&args(&["claudex", "-p", "--", "--tmux"])),
+            classify(&args(&["codeness", "-p", "--", "--tmux"])),
             DispatchTarget::Main
         );
         assert_eq!(
-            classify(&args(&["claudex", "--tmux", "--", "--tmux=classic"])),
+            classify(&args(&["codeness", "--tmux", "--", "--tmux=classic"])),
             DispatchTarget::Worktree
         );
     }
@@ -1108,7 +1111,7 @@ mod tests {
     #[test]
     fn background_worker_envelope_enforces_separator_and_no_recursion() {
         let valid = args(&[
-            "claudex",
+            "codeness",
             "--lifecycle-background-worker",
             "registry",
             "job-1",
@@ -1122,7 +1125,7 @@ mod tests {
         assert_eq!(request, args(&["-p", "hello"]));
         assert!(
             background_worker_args(&args(&[
-                "claudex",
+                "codeness",
                 "--lifecycle-background-worker",
                 "registry",
                 "../bad",
@@ -1132,7 +1135,7 @@ mod tests {
         );
         assert!(
             background_worker_args(&args(&[
-                "claudex",
+                "codeness",
                 "--lifecycle-background-worker",
                 "registry",
                 "job-1",
@@ -1143,7 +1146,7 @@ mod tests {
         );
         assert!(
             background_worker_args(&args(&[
-                "claudex",
+                "codeness",
                 "--lifecycle-background-worker",
                 "registry",
                 "job-1"
@@ -1151,7 +1154,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            background_worker_args(&args(&["claudex", "-p", "hello"]))
+            background_worker_args(&args(&["codeness", "-p", "hello"]))
                 .unwrap()
                 .is_none()
         );
@@ -1159,12 +1162,12 @@ mod tests {
 
     #[test]
     fn update_flags_are_rewritten_only_when_standalone() {
-        let mut argv = args(&["claudex", "--upgrade"]);
+        let mut argv = args(&["codeness", "--upgrade"]);
         apply_rewrites(&mut argv);
-        assert_eq!(argv, args(&["claudex", "update"]));
-        let mut combined = args(&["claudex", "--upgrade", "hello"]);
+        assert_eq!(argv, args(&["codeness", "update"]));
+        let mut combined = args(&["codeness", "--upgrade", "hello"]);
         apply_rewrites(&mut combined);
-        assert_eq!(combined, args(&["claudex", "--upgrade", "hello"]));
+        assert_eq!(combined, args(&["codeness", "--upgrade", "hello"]));
     }
 
     #[test]
@@ -1174,41 +1177,41 @@ mod tests {
         // `cli_args::tests::d2e_is_not_a_spelling_clap_can_read_unaided`), so
         // every position is asserted, not just the bare form: legacy maps the
         // whole argv, so a stray occurrence anywhere is rewritten.
-        let mut argv = args(&["claudex", "-d2e"]);
+        let mut argv = args(&["codeness", "-d2e"]);
         apply_rewrites(&mut argv);
-        assert_eq!(argv, args(&["claudex", "--debug-to-stderr"]));
+        assert_eq!(argv, args(&["codeness", "--debug-to-stderr"]));
 
-        let mut among_others = args(&["claudex", "-d2e", "-p", "hello"]);
+        let mut among_others = args(&["codeness", "-d2e", "-p", "hello"]);
         apply_rewrites(&mut among_others);
         assert_eq!(
             among_others,
-            args(&["claudex", "--debug-to-stderr", "-p", "hello"])
+            args(&["codeness", "--debug-to-stderr", "-p", "hello"])
         );
 
         // A near-miss is not the alias and must survive untouched.
-        let mut other = args(&["claudex", "-d2", "-p", "hello"]);
+        let mut other = args(&["codeness", "-d2", "-p", "hello"]);
         apply_rewrites(&mut other);
-        assert_eq!(other, args(&["claudex", "-d2", "-p", "hello"]));
+        assert_eq!(other, args(&["codeness", "-d2", "-p", "hello"]));
     }
 
     #[test]
     fn dump_system_prompt_is_classified_before_every_service_path() {
         assert!(dump_system_prompt_requested(&args(&[
-            "claudex",
+            "codeness",
             "--dump-system-prompt"
         ])));
         assert!(!dump_system_prompt_requested(&args(&[
-            "claudex",
+            "codeness",
             "-p",
             "--dump-system-prompt"
         ])));
         assert_eq!(
-            classify(&args(&["claudex", "--dump-system-prompt"])),
+            classify(&args(&["codeness", "--dump-system-prompt"])),
             DispatchTarget::DumpSystemPrompt
         );
         // Version still wins: it is the zero-import fast path.
         assert_eq!(
-            classify(&args(&["claudex", "--version"])),
+            classify(&args(&["codeness", "--version"])),
             DispatchTarget::Version
         );
         // The prompt dump is not a service and must never be treated as one.
@@ -1220,14 +1223,14 @@ mod tests {
     fn templates_cover_the_legacy_new_list_reply_set() {
         for subcommand in ["new", "list", "reply", "template"] {
             assert_eq!(
-                classify(&args(&["claudex", subcommand])),
+                classify(&args(&["codeness", subcommand])),
                 DispatchTarget::Template,
                 "{subcommand} must be a template fast path"
             );
         }
         // A prompt that merely starts with a template word is not a subcommand.
         assert_eq!(
-            classify(&args(&["claudex", "-p", "list"])),
+            classify(&args(&["codeness", "-p", "list"])),
             DispatchTarget::Main
         );
     }
@@ -1235,20 +1238,20 @@ mod tests {
     #[test]
     fn background_flag_precedes_runner_and_tmux_paths_like_the_legacy_entrypoint() {
         assert_eq!(
-            classify(&args(&["claudex", "environment-runner", "--bg"])),
+            classify(&args(&["codeness", "environment-runner", "--bg"])),
             DispatchTarget::Background
         );
         assert_eq!(
-            classify(&args(&["claudex", "--self-hosted-runner", "--background"])),
+            classify(&args(&["codeness", "--self-hosted-runner", "--background"])),
             DispatchTarget::Background
         );
         assert_eq!(
-            classify(&args(&["claudex", "--bg", "--tmux"])),
+            classify(&args(&["codeness", "--bg", "--tmux"])),
             DispatchTarget::Background
         );
         // Without the background flag the runner flags are still honoured.
         assert_eq!(
-            classify(&args(&["claudex", "--environment-runner"])),
+            classify(&args(&["codeness", "--environment-runner"])),
             DispatchTarget::EnvironmentRunner
         );
     }
@@ -1256,7 +1259,7 @@ mod tests {
     #[test]
     fn version_line_matches_the_legacy_shape() {
         let version = legacy_version();
-        assert_eq!(version_line(), format!("{version} (Claudex Legacy)"));
+        assert_eq!(version_line(), format!("{version} (CodeNess Legacy)"));
         assert_eq!(commander_version_line(), format!("{version} (Claude Code)"));
     }
 
@@ -1305,11 +1308,11 @@ mod tests {
     #[test]
     fn env_overrides_only_flip_simple_for_bare() {
         assert_eq!(
-            env_overrides(&args(&["claudex", "--bare"])),
+            env_overrides(&args(&["codeness", "--bare"])),
             [("CLAUDE_CODE_SIMPLE", "1")]
         );
-        assert!(env_overrides(&args(&["claudex", "-p", "hello"])).is_empty());
+        assert!(env_overrides(&args(&["codeness", "-p", "hello"])).is_empty());
         // The value form must not be mistaken for the flag itself.
-        assert!(env_overrides(&args(&["claudex", "--bare=true"])).is_empty());
+        assert!(env_overrides(&args(&["codeness", "--bare=true"])).is_empty());
     }
 }

@@ -10,7 +10,7 @@ use std::{
 use serde_json::{Value, json};
 
 fn cli(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(name) {
@@ -19,7 +19,7 @@ fn cli(root: &Path) -> Command {
     }
     command
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", root.join("rust"))
+        .env("CODENESS_CONFIG_DIR", root.join("rust"))
         .env("CLAUDE_CONFIG_DIR", root.join("doge"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))

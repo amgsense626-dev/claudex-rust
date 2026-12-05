@@ -3,7 +3,7 @@
 //! ## Why a spawned binary and a mock provider
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so `tests/` cannot
-//! `use claudex::tools::…` to call the renderer; and an in-crate unit test on the
+//! `use codeness::tools::…` to call the renderer; and an in-crate unit test on the
 //! constant proves the constant, not the request. Legacy's advertised text is
 //! `await tool.prompt({ agents, tools, … })` (`src/utils/api.ts:171-176`), and what
 //! Rust sends is `ToolDefinition::description` forwarded by `providers.rs`. The only
@@ -193,8 +193,8 @@ fn drop_line_containing(text: &str, marker: &str) -> String {
 ///
 /// `env_clear()` is load-bearing: the advertised SET and the Agent prompt are both
 /// env-driven, and the config dir is pointed at a temp path so the roster is the built-in
-/// set rather than whatever the developer has in `~/.claudex/agents`. Nothing here touches
-/// `~/.doge` or `~/.claudex`.
+/// set rather than whatever the developer has in `~/.codeness/agents`. Nothing here touches
+/// `~/.doge` or `~/.codeness`.
 ///
 /// Containment: `--base-url` is the loopback listener below, and BOTH base-URL names are
 /// exported to a dead port on the parent process, so no code path can reach a real
@@ -234,7 +234,7 @@ fn advertised_agent_description(extra_env: &[(&str, &str)]) -> String {
         tx.send(request).expect("send");
     });
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(name) {
@@ -243,13 +243,13 @@ fn advertised_agent_description(extra_env: &[(&str, &str)]) -> String {
     }
     command
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-unused"))
         .env("HOME", dir.path().join("home"))
         .env("USERPROFILE", dir.path().join("home"))
         .env("LOCALAPPDATA", dir.path().join("home"))
         .env("APPDATA", dir.path().join("home"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_API_KEY", "fixture")
         .env("API_TIMEOUT_MS", "20000")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
@@ -272,9 +272,9 @@ fn advertised_agent_description(extra_env: &[(&str, &str)]) -> String {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn claudex")
+        .expect("spawn codeness")
         .wait_with_output()
-        .expect("wait claudex");
+        .expect("wait codeness");
     done.store(true, Ordering::SeqCst);
     assert!(
         output.status.success(),

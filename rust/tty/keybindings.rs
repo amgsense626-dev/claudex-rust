@@ -1325,7 +1325,7 @@ pub fn mode_cycle_key_for_vt_mode(supports_vt_mode: bool) -> &'static str {
     }
 }
 
-/// `CLAUDEX_MODE_CYCLE_KEY` escape hatch for terminals that never deliver
+/// `CODENESS_MODE_CYCLE_KEY` escape hatch for terminals that never deliver
 /// `shift+tab`; a blank value means "derive it from the terminal".
 pub fn mode_cycle_key_override(value: Option<&str>) -> Option<String> {
     value
@@ -1334,7 +1334,7 @@ pub fn mode_cycle_key_override(value: Option<&str>) -> Option<String> {
 }
 
 pub fn platform_mode_cycle_key() -> String {
-    mode_cycle_key_override(std::env::var("CLAUDEX_MODE_CYCLE_KEY").ok().as_deref())
+    mode_cycle_key_override(std::env::var("CODENESS_MODE_CYCLE_KEY").ok().as_deref())
         .unwrap_or_else(|| mode_cycle_key_for_vt_mode(true).to_owned())
 }
 
@@ -1596,9 +1596,9 @@ pub fn keybindings_path() -> Option<std::path::PathBuf> {
 /// Whether user keybinding customization is enabled. Legacy gates this on
 /// the `tengu_keybinding_customization_release` GrowthBook gate, which is
 /// off for external users; the Rust CLI keeps the same default and reads
-/// `CLAUDEX_KEYBINDING_CUSTOMIZATION` as the local override.
+/// `CODENESS_KEYBINDING_CUSTOMIZATION` as the local override.
 pub fn customization_enabled() -> bool {
-    std::env::var("CLAUDEX_KEYBINDING_CUSTOMIZATION")
+    std::env::var("CODENESS_KEYBINDING_CUSTOMIZATION")
         .map(|value| !value.is_empty() && value != "0" && value != "false")
         .unwrap_or(false)
 }

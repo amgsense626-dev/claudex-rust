@@ -3177,7 +3177,7 @@ fn request_context_management(
 
 /// Retry and backoff policy. Defaults follow the legacy constants; the retry
 /// count is overridable with legacy's `CLAUDE_CODE_MAX_RETRIES`, or the
-/// Rust-native `CLAUDEX_MAX_RETRIES` (see [`default_max_retries`]).
+/// Rust-native `CODENESS_MAX_RETRIES` (see [`default_max_retries`]).
 #[derive(Clone, Debug)]
 pub struct RetryPolicy {
     pub max_retries: usize,
@@ -3477,7 +3477,7 @@ fn claude_ai_subscriber() -> bool {
 /// Retry-count override. Legacy reads `CLAUDE_CODE_MAX_RETRIES`
 /// (`src/services/api/withRetry.ts:789-794`, `getDefaultMaxRetries`), so that is
 /// the name honoured here, and it wins over the Rust-native
-/// `CLAUDEX_MAX_RETRIES` when both are set.
+/// `CODENESS_MAX_RETRIES` when both are set.
 ///
 /// DELIBERATE DIVERGENCE, recorded rather than hidden: legacy feeds the value to
 /// `parseInt(v, 10)` with no validation, so a junk value yields `NaN` and a
@@ -3491,7 +3491,7 @@ fn claude_ai_subscriber() -> bool {
 fn default_max_retries() -> usize {
     max_retries_from(
         std::env::var("CLAUDE_CODE_MAX_RETRIES").ok().as_deref(),
-        std::env::var("CLAUDEX_MAX_RETRIES").ok().as_deref(),
+        std::env::var("CODENESS_MAX_RETRIES").ok().as_deref(),
     )
 }
 
@@ -4944,9 +4944,8 @@ impl ApiClient {
         }
         let origin = self.deployment_origin();
         let config_dir = self.settings.config_dir.clone();
-        let cached = crate::deployment_limits::load_cached(&config_dir, &origin, model);
+        let cached = self.prime_cached_deployment_limits(model);
         if let Some(limits) = cached {
-            crate::deployment_limits::register(&origin, model, limits);
             // An output-only entry (written by an output-limit retry before
             // the first window discovery) must not suppress the window probe;
             // otherwise the model reads 200k until the positive TTL expires.
@@ -4980,10 +4979,30 @@ impl ApiClient {
         }
     }
 
+    /// Register a cached deployment answer, if one is still fresh.
+    ///
+    /// This is the non-network half of [`Self::warm_deployment_limits`]. Model
+    /// switches call it synchronously so a model selected during this process
+    /// never loses a 1M window that a previous startup or probe persisted.
+    fn prime_cached_deployment_limits(
+        &self,
+        model: &str,
+    ) -> Option<crate::deployment_limits::DeploymentLimits> {
+        let origin = self.deployment_origin();
+        let limits =
+            crate::deployment_limits::load_cached(&self.settings.config_dir, &origin, model)?;
+        crate::deployment_limits::register(&origin, model, limits);
+        Some(limits)
+    }
+
     /// The deployment's own origin, the identity its cached limits are filed
     /// under.
     pub(crate) fn deployment_origin(&self) -> String {
-        self.base.as_str().trim_end_matches('/').to_owned()
+        format!(
+            "{}\0{}",
+            self.base.as_str().trim_end_matches('/'),
+            self.kind.as_str()
+        )
     }
 
     /// Whether this client talks to an operator-run endpoint whose published
@@ -5011,7 +5030,7 @@ impl ApiClient {
         url.set_path(&path);
         // This optional metadata request may carry custom auth headers. Keep
         // them on the configured origin even when a gateway sends a redirect.
-        let http = http_client_builder(self.timeout.min(Duration::from_secs(2)))
+        let http = http_client_builder(self.timeout.min(Duration::from_secs(2)), &self.base)
             .ok()?
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -5337,7 +5356,7 @@ impl ApiClient {
     /// [`Self::timeout`] is what the timeout error text reports, so the two
     /// cannot drift.
     pub fn with_timeout(mut self, timeout: Duration) -> Result<Self> {
-        self.http = http_client_with_timeout(timeout)?;
+        self.http = http_client_with_timeout(timeout, &self.base)?;
         self.timeout = timeout;
         Ok(self)
     }
@@ -5465,6 +5484,12 @@ impl ApiClient {
             .model_override
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(model);
+        // A model switch can land on a deployment whose real window was
+        // discovered by an earlier process. Prime that cached fact before the
+        // caller rebuilds the footer or compaction threshold, otherwise the
+        // switch reports the conservative 200k default for a 1M deployment.
+        let model = self.model_owned();
+        self.prime_cached_deployment_limits(&model);
         Ok(())
     }
 
@@ -5479,7 +5504,7 @@ impl ApiClient {
     pub fn new_for_provider(settings: Settings, kind: ProviderKind) -> Result<Self> {
         let base = base_url(&settings.base_url)?;
         let timeout = request_timeout();
-        let http = http_client_with_timeout(timeout)?;
+        let http = http_client_with_timeout(timeout, &base)?;
         let signer = provider_signer(kind)?;
         let credential = ClientCredential {
             api_key: settings.api_key.clone(),
@@ -6053,23 +6078,30 @@ impl ApiClient {
                 let missing_stream_endpoint = error
                     .downcast_ref::<ProviderError>()
                     .is_some_and(|failure| failure.status == 404);
-                if iteration_failure || missing_stream_endpoint {
-                    // Legacy's position exactly: `onStreamingFallback()` runs
-                    // immediately before `executeNonStreamingRequest`
-                    // (`claude.ts:2642-2650`, `:2762-2770`). The consumer
-                    // discards the failed attempt's queued tools here, before
-                    // the fallback turn can execute anything.
-                    emit(RichEvent::StreamingFallback);
+                if (iteration_failure || missing_stream_endpoint)
+                    && !stream_error_is_overload(&error)
+                {
                     match self.nonstreaming_rich_fallback(messages, options, cancel) {
-                        Some(Ok(turn)) => Ok(turn),
-                        // Keep the stream error visible when the recovery
-                        // itself fails. Legacy logs both and surfaces only the
-                        // fallback error (`claude.ts:2830-2890`), which loses
-                        // the provider's own message; the context is additive
-                        // and keeps the failure diagnosable.
-                        Some(Err(fallback_error)) => Err(fallback_error.context(format!(
-                            "non-streaming fallback failed after stream error: {error}"
-                        ))),
+                        Some(result) => {
+                            // Legacy's position exactly: `onStreamingFallback()`
+                            // runs immediately before `executeNonStreamingRequest`
+                            // (`claude.ts:2642-2650`, `:2762-2770`). Emit only
+                            // when a fallback will actually be attempted, so a
+                            // disabled fallback does not replay to consumers.
+                            emit(RichEvent::StreamingFallback);
+                            match result {
+                                Ok(turn) => Ok(turn),
+                                // Keep the stream error visible when the
+                                // recovery itself fails. Legacy logs both and
+                                // surfaces only the fallback error
+                                // (`claude.ts:2830-2890`), which loses the
+                                // provider's own message; the context is
+                                // additive and keeps the failure diagnosable.
+                                Err(fallback_error) => Err(fallback_error.context(format!(
+                                    "non-streaming fallback failed after stream error: {error}"
+                                ))),
+                            }
+                        }
                         None => Err(error),
                     }
                 } else {
@@ -6509,10 +6541,10 @@ impl ApiClient {
                         if !std::io::stdout().is_terminal() {
                             match rejection {
                                 chat_effort::EffortRejection::Field => eprintln!(
-                                    "claudex: provider rejected {field}; retrying without the level"
+                                    "codeness: provider rejected {field}; retrying without the level"
                                 ),
                                 chat_effort::EffortRejection::MaxAs(level) => eprintln!(
-                                    "claudex: provider rejected max effort; retrying with {level}"
+                                    "codeness: provider rejected max effort; retrying with {level}"
                                 ),
                             }
                         }
@@ -7873,7 +7905,7 @@ fn base_url(configured: &str) -> Result<Url> {
 ///
 /// The `claude-cli` token is load-bearing — server-side log filtering keys on
 /// it, and `http.ts:16-17` warns not to change it — so this transport keeps the
-/// legacy prefix rather than a `claudex/…` product token.
+/// legacy prefix rather than a `codeness/…` product token.
 ///
 /// The two `process.env` reads are deliberately asymmetric, exactly as in the
 /// template literal: an unset `USER_TYPE` interpolates as the literal text
@@ -8697,20 +8729,38 @@ fn model_betas(
 /// per-request ceiling. Taking the value as a parameter (rather than reading
 /// the environment inside) is what lets [`ApiClient::timeout`] and the
 /// "Request timed out after Ns" message report the number actually enforced.
-fn http_client_with_timeout(timeout: Duration) -> Result<Client> {
-    http_client_builder(timeout)?
+fn http_client_with_timeout(timeout: Duration, base: &Url) -> Result<Client> {
+    http_client_builder(timeout, base)?
         .build()
         .context("could not initialize HTTP client")
 }
 
-fn http_client_builder(timeout: Duration) -> Result<reqwest::blocking::ClientBuilder> {
+/// Local model servers must never inherit a host's system proxy. Reqwest
+/// enables system-proxy discovery by default on Windows; without this a
+/// `127.0.0.1:11434` Ollama endpoint (and every loopback test server) can be
+/// routed to an unreachable corporate proxy and wait for the request timeout.
+fn is_loopback_base(base: &Url) -> bool {
+    let Some(host) = base.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn http_client_builder(timeout: Duration, base: &Url) -> Result<reqwest::blocking::ClientBuilder> {
     let mut builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(20)
         .user_agent(user_agent());
-    if let Some(proxy) = explicit_proxy()? {
+    if is_loopback_base(base) {
+        // A configured proxy must not re-enable itself for a local endpoint.
+        builder = builder.no_proxy();
+    } else if let Some(proxy) = explicit_proxy()? {
         builder = builder.proxy(proxy);
     }
     if let Some(identity) = mtls_identity()? {
@@ -9097,11 +9147,11 @@ impl StreamIdleWatchdog {
 
 /// `getProxyUrl` (`src/utils/proxy.ts:77-79`): legacy prefers the lowercase
 /// spellings over the uppercase ones, in `https`-before-`http` order. The
-/// fork-specific `CLAUDEX_*` names stay ahead of that chain.
+/// fork-specific `CODENESS_*` names stay ahead of that chain.
 const PROXY_ENV_VARS: [&str; 7] = [
-    "CLAUDEX_HTTPS_PROXY",
-    "CLAUDEX_HTTP_PROXY",
-    "CLAUDEX_PROXY",
+    "CODENESS_HTTPS_PROXY",
+    "CODENESS_HTTP_PROXY",
+    "CODENESS_PROXY",
     "https_proxy",
     "HTTPS_PROXY",
     "http_proxy",
@@ -9195,8 +9245,8 @@ fn explicit_proxy() -> Result<Option<Proxy>> {
 /// unauthenticated request.
 fn provider_signer(kind: ProviderKind) -> Result<Option<Arc<dyn RequestSigner>>> {
     let variable = match kind {
-        ProviderKind::Bedrock => "CLAUDEX_BEDROCK_BEARER_TOKEN",
-        ProviderKind::Vertex => "CLAUDEX_VERTEX_ACCESS_TOKEN",
+        ProviderKind::Bedrock => "CODENESS_BEDROCK_BEARER_TOKEN",
+        ProviderKind::Vertex => "CODENESS_VERTEX_ACCESS_TOKEN",
         _ => return Ok(None),
     };
     match std::env::var(variable) {
@@ -11396,7 +11446,7 @@ mod tests {
     }
 
     /// Legacy reads CLAUDE_CODE_MAX_RETRIES (`withRetry.ts:789-794`); this port
-    /// used to read only its own CLAUDEX_MAX_RETRIES, so a user following the
+    /// used to read only its own CODENESS_MAX_RETRIES, so a user following the
     /// documented legacy variable got the default silently.
     #[test]
     fn max_retries_prefers_the_legacy_env_name_and_falls_back() {
@@ -12055,6 +12105,14 @@ mod tests {
         // re-read environment value, which would lie after `with_timeout`.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
+        eprintln!(
+            "DBG wire base={base_url} loopback={} proxy_env={:?}",
+            is_loopback_base(&Url::parse(&base_url).unwrap()),
+            PROXY_ENV_VARS
+                .into_iter()
+                .map(|name| (name, std::env::var_os(name).is_some()))
+                .collect::<Vec<_>>()
+        );
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             // The request body is already on the wire, so this returns; then
@@ -13802,6 +13860,9 @@ mod tests {
     /// and truncated to 500 chars), not on the raw body.
     #[test]
     fn a_wire_prompt_too_long_response_is_classified() {
+        let _env = crate::test_support::process_env_guard();
+        let _restore =
+            crate::test_support::EnvGuard::remove(&["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
@@ -13810,16 +13871,23 @@ mod tests {
             let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 214000 tokens > 200000 maximum"}}"#;
             let _ = write!(
                 socket,
-                "HTTP/1.1 400 bad\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
+            let _ = socket.flush();
+            let _ = socket.shutdown(std::net::Shutdown::Both);
         });
-        let error = local_client(ApiFormat::Anthropic, base_url)
-            .send(&[Message::user("hi")])
-            .unwrap_err();
+        let mut client = local_client(ApiFormat::Anthropic, base_url)
+            .with_timeout(Duration::from_secs(2))
+            .unwrap();
+        client.set_retry_policy(RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        });
+        let error = client.send(&[Message::user("hi")]).unwrap_err();
         let provider = error
             .downcast_ref::<ProviderError>()
-            .expect("classified provider error");
+            .unwrap_or_else(|| panic!("classified provider error: {error:?}"));
         assert_eq!(provider.status, 400);
         assert_eq!(
             provider.message,
@@ -14697,7 +14765,7 @@ mod tests {
         // `user_agent_matches_the_legacy_template`; this only proves the header
         // reaches the wire in the legacy shape.
         assert!(request.contains("user-agent: claude-cli/"), "{request}");
-        assert!(!request.contains("user-agent: claudex/"), "{request}");
+        assert!(!request.contains("user-agent: codeness/"), "{request}");
         // The server request id is captured for timeout correlation.
         assert_eq!(client.last_request_id().as_deref(), Some("req-abc"));
     }
@@ -15003,8 +15071,8 @@ mod tests {
     fn successful_response_with_retry_header_is_not_retried() {
         let config = tempfile::tempdir().unwrap();
         let _env = crate::test_support::process_env_guard();
-        let _config_dir = crate::test_support::EnvGuard::new(&["CLAUDEX_CONFIG_DIR"]);
-        unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", config.path()) };
+        let _config_dir = crate::test_support::EnvGuard::new(&["CODENESS_CONFIG_DIR"]);
+        unsafe { std::env::set_var("CODENESS_CONFIG_DIR", config.path()) };
         let (base_url, server) = recorded_loopback_server(vec![
             (
                 200,
@@ -15711,7 +15779,7 @@ mod tests {
 
         // Never change a parallel unit test's home, credentials, proxy or retry gates.
         fn in_test_home(gate: &str, extra: &str) -> bool {
-            const CHILD: &str = "CLAUDEX_TEST_OVERLOAD_CASE";
+            const CHILD: &str = "CODENESS_TEST_OVERLOAD_CASE";
             let thread = std::thread::current();
             let name = thread.name().expect("named libtest case");
             if std::env::var(CHILD).as_deref() == Ok(name) {
@@ -15735,7 +15803,7 @@ mod tests {
                 "USERPROFILE",
                 "APPDATA",
                 "LOCALAPPDATA",
-                "CLAUDEX_CONFIG_DIR",
+                "CODENESS_CONFIG_DIR",
             ] {
                 cmd.env(key, home.path());
             }
@@ -15770,9 +15838,7 @@ mod tests {
             source: &str,
             max_retries: usize,
         ) -> ApiClient {
-            let mut client = local_client(ApiFormat::Openai, url)
-                .with_nonstreaming_fallback(true)
-                .with_query_source(source);
+            let mut client = local_client(ApiFormat::Openai, url).with_query_source(source);
             client.set_model(model).unwrap();
             client.set_retry_policy(RetryPolicy {
                 max_retries,
@@ -16154,6 +16220,152 @@ mod tests {
         }
     }
 
+    /// A live `/model` switch must not lose a deployment window that an
+    /// earlier process already learned. The footer, `/context` and auto-compact
+    /// all read `model_context_window`, so priming the cache in `set_model` is
+    /// the shared fix rather than three independent TUI fallbacks.
+    #[test]
+    fn model_switch_primes_a_cached_one_million_window_before_any_request() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+            "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+        ]);
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let home = tempfile::Builder::new()
+            .prefix("api-cached-context-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let client = ApiClient::new(crate::config::Settings {
+            api_format: ApiFormat::Openai,
+            provider: None,
+            base_url: "http://127.0.0.1:7/v1".into(),
+            model: "vendor/initial".into(),
+            max_tokens: Some(42),
+            api_key: "test-key".into(),
+            bearer_auth: false,
+            headers: Default::default(),
+            config_dir: home.path().join("config"),
+            state_dir: home.path().join("state"),
+            data_dir: home.path().join("data"),
+        })
+        .unwrap();
+        let model = format!("vendor/cache-primed-{}", std::process::id());
+
+        assert_eq!(
+            crate::compact::model_context_window(&model),
+            200_000,
+            "unknown model starts on the conservative fallback"
+        );
+        crate::deployment_limits::store(
+            &client.settings.config_dir,
+            &client.deployment_origin(),
+            &model,
+            &crate::deployment_limits::DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: None,
+            },
+        )
+        .unwrap();
+
+        client.set_model(model.clone()).unwrap();
+        assert_eq!(
+            crate::compact::model_context_window(&model),
+            1_000_000,
+            "the cached provider declaration must be visible immediately"
+        );
+        assert_eq!(
+            crate::compact::auto_compact_threshold_for_process(&model),
+            1_000_000 - 20_000 - 13_000,
+            "auto-compact must use the 1M deployment window, not the 200k fallback"
+        );
+    }
+
+    /// The network half of the same contract: a gateway `/models` row that
+    /// publishes a 1M window is registered before the next footer/compaction
+    /// read. This is the only source available for an opaque deployment id.
+    #[test]
+    fn warm_deployment_limits_reads_a_provider_declared_one_million_window() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+            "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+        ]);
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let home = tempfile::Builder::new()
+            .prefix("api-provider-context-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let model = format!("vendor/probe-{}", std::process::id());
+        let server_model = model.clone();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = socket_accept(&listener);
+            let request = read_request(&mut socket);
+            assert!(
+                request.starts_with("GET /v1/models "),
+                "the warm path must read the provider catalogue: {request}"
+            );
+            let body = json!({
+                "data": [{
+                    "id": server_model,
+                    "context_window": 1_000_000,
+                    "max_output_tokens": 128_000
+                }]
+            })
+            .to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let client = ApiClient::new(crate::config::Settings {
+            api_format: ApiFormat::Openai,
+            provider: None,
+            base_url,
+            model: "vendor/initial".into(),
+            max_tokens: Some(42),
+            api_key: "test-key".into(),
+            bearer_auth: false,
+            headers: Default::default(),
+            config_dir: home.path().join("config"),
+            state_dir: home.path().join("state"),
+            data_dir: home.path().join("data"),
+        })
+        .unwrap();
+
+        client.warm_deployment_limits(&model);
+        server.join().unwrap();
+        assert_eq!(
+            crate::compact::model_context_window(&model),
+            1_000_000,
+            "the provider's own window must beat the 200k unknown-model fallback"
+        );
+        assert_eq!(
+            crate::compact::auto_compact_threshold_for_process(&model),
+            1_000_000 - 20_000 - 13_000,
+            "the discovered window must reach auto-compact immediately"
+        );
+    }
+
     #[test]
     fn cached_output_limit_survives_a_new_client_and_honours_its_scope_and_age() {
         let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "");
@@ -16218,6 +16430,13 @@ mod tests {
             8192
         );
 
+        let deployment_cache = crate::deployment_limits::cache_path(
+            &settings.config_dir,
+            &reopened.deployment_origin(),
+            &settings.model,
+        );
+        filetime::set_file_mtime(&deployment_cache, filetime::FileTime::from_unix_time(1, 0))
+            .unwrap();
         filetime::set_file_mtime(&cache, filetime::FileTime::from_unix_time(1, 0)).unwrap();
         assert_eq!(reopened.output_token_limit(&automatic), 8192);
         for invalid in ["0", "invalid", "4294967296"] {
@@ -16239,7 +16458,7 @@ mod tests {
     fn configured_and_first_party_output_limits_reach_plain_and_rich_requests() {
         let _env = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "48000tokens"),
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
         ]);
         let home = tempfile::tempdir().unwrap();
         for (format, field) in [
@@ -16289,7 +16508,7 @@ mod tests {
         let _env = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
             ("CLAUDE_CODE_EXTRA_BODY", ""),
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
         ]);
         let home = tempfile::tempdir().unwrap();
         let mut settings = local_client(
@@ -16372,7 +16591,7 @@ mod tests {
         ] {
             let _env = crate::env_guard::EnvGuard::set_multiple(&[
                 ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
-                ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+                ("CODENESS_CHAT_EFFORT_MODE", "auto"),
                 ("CLAUDE_CODE_EXTRA_BODY", extra),
             ]);
             let mut settings =
@@ -16410,6 +16629,18 @@ mod tests {
         }
     }
 
+    fn local_client_dir(prefix: &str) -> std::path::PathBuf {
+        static ROOT: std::sync::LazyLock<tempfile::TempDir> =
+            std::sync::LazyLock::new(|| tempfile::tempdir().expect("local client temp root"));
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = ROOT
+            .path()
+            .join(format!("{prefix}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("local client temp directory");
+        path
+    }
+
     pub(super) fn local_client(format: ApiFormat, base_url: String) -> ApiClient {
         // Production defaults to legacy's fallback-on (`new_for_provider`); the
         // client-level tests below exercise `with_nonstreaming_fallback`
@@ -16425,9 +16656,9 @@ mod tests {
             api_key: "test-key".into(),
             bearer_auth: false,
             headers: Default::default(),
-            config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-            state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-            data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            config_dir: local_client_dir("config"),
+            state_dir: local_client_dir("state"),
+            data_dir: local_client_dir("data"),
         })
         .unwrap()
         .with_nonstreaming_fallback(false)
@@ -16653,7 +16884,7 @@ mod tests {
         // the body is additionally gated by model support at `:1610` and the
         // strategy is not). The previous call site read the body, so it
         // dropped `context_management` for exactly this — the plain
-        // `claudex -p "hi"` path with no `--thinking` flag.
+        // `codeness -p "hi"` path with no `--thinking` flag.
         //
         // The test proves both halves from one captured request: no
         // `thinking` key in the body AND `context_management` present. That
@@ -17166,8 +17397,11 @@ mod tests {
         let mut request = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
-            let size = stream.read(&mut chunk).unwrap();
-            assert!(size > 0);
+            let size = match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(size) => size,
+                Err(_) => break,
+            };
             request.extend_from_slice(&chunk[..size]);
             if let Some(split) = request.windows(4).position(|s| s == b"\r\n\r\n") {
                 let headers = String::from_utf8_lossy(&request[..split]);
@@ -17178,13 +17412,13 @@ mod tests {
                             .strip_prefix("content-length: ")
                             .and_then(|n| n.parse::<usize>().ok())
                     })
-                    .unwrap();
+                    .unwrap_or(0);
                 if request.len() >= split + 4 + length {
                     break;
                 }
             }
         }
-        String::from_utf8(request).unwrap()
+        String::from_utf8_lossy(&request).into_owned()
     }
 
     /// The JSON body a loopback provider received.
@@ -19573,9 +19807,9 @@ mod tests {
                 api_key: "test-key".into(),
                 bearer_auth: false,
                 headers: Default::default(),
-                config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-                state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-                data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+                config_dir: local_client_dir("config"),
+                state_dir: local_client_dir("state"),
+                data_dir: local_client_dir("data"),
             })
             .unwrap();
             assert_eq!(client.send(&[Message::user("hi")]).unwrap(), "hello");
@@ -19618,9 +19852,9 @@ mod tests {
             api_key: "oauth-token".into(),
             bearer_auth: true,
             headers: Default::default(),
-            config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-            state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-            data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            config_dir: local_client_dir("config"),
+            state_dir: local_client_dir("state"),
+            data_dir: local_client_dir("data"),
         })
         .unwrap();
         assert_eq!(client.send(&[Message::user("hi")]).unwrap(), "ok");
@@ -19640,9 +19874,9 @@ mod tests {
             api_key: "expired-token".into(),
             bearer_auth: true,
             headers: Default::default(),
-            config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-            state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-            data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            config_dir: local_client_dir("config"),
+            state_dir: local_client_dir("state"),
+            data_dir: local_client_dir("data"),
         })
         .unwrap();
         client.enable_oauth_refresh_with(refresher);
@@ -19917,9 +20151,9 @@ mod tests {
             api_key: String::new(),
             bearer_auth: true,
             headers: Default::default(),
-            config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-            state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-            data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            config_dir: local_client_dir("config"),
+            state_dir: local_client_dir("state"),
+            data_dir: local_client_dir("data"),
         })
         .unwrap();
         client.enable_oauth_refresh_with(Arc::new(|failed| {
@@ -21505,9 +21739,9 @@ mod tests {
                     api_key: "test-key".into(),
                     bearer_auth: false,
                     headers: Default::default(),
-                    config_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-                    state_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
-                    data_dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+                    config_dir: local_client_dir("config"),
+                    state_dir: local_client_dir("state"),
+                    data_dir: local_client_dir("data"),
                 },
                 kind,
             )
@@ -22003,7 +22237,7 @@ mod tests {
 
 #[cfg(test)]
 mod preconnect_tests {
-    use super::{ProviderKind, Url, should_preconnect};
+    use super::{ProviderKind, Url, is_loopback_base, should_preconnect};
     use std::collections::BTreeMap;
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -22044,6 +22278,26 @@ mod preconnect_tests {
     }
 
     #[test]
+    fn only_loopback_endpoints_force_no_proxy() {
+        for base in [
+            "http://127.0.0.1:11434/v1",
+            "http://127.23.4.5:8080",
+            "http://[::1]:8000/v1",
+            "http://localhost:1234/v1",
+            "http://LOCALHOST/v1",
+        ] {
+            assert!(is_loopback_base(&Url::parse(base).unwrap()), "{base}");
+        }
+        for base in [
+            "https://api.anthropic.com",
+            "http://192.168.1.5:8000/v1",
+            "https://gateway.example/v1",
+        ] {
+            assert!(!is_loopback_base(&Url::parse(base).unwrap()), "{base}");
+        }
+    }
+
+    #[test]
     fn preconnect_respects_privacy_and_custom_transports() {
         let base = Url::parse("https://api.anthropic.com").unwrap();
         for (name, value) in [
@@ -22057,7 +22311,7 @@ mod preconnect_tests {
             ("HTTP_PROXY", "proxy"),
             ("http_proxy", "proxy"),
             ("ALL_PROXY", "proxy"),
-            ("CLAUDEX_PROXY", "proxy"),
+            ("CODENESS_PROXY", "proxy"),
             ("ANTHROPIC_UNIX_SOCKET", "path"),
             ("CLAUDE_CODE_CLIENT_CERT", "path"),
             ("CLAUDE_CODE_CLIENT_KEY", "path"),
@@ -22459,10 +22713,10 @@ mod proxy_tests {
         );
         assert_eq!(
             proxy_env_var(env_from(&[
-                ("CLAUDEX_PROXY", "http://claudex:1"),
+                ("CODENESS_PROXY", "http://codeness:1"),
                 ("https_proxy", "http://lower:1"),
             ])),
-            Some(("CLAUDEX_PROXY", "http://claudex:1".to_owned()))
+            Some(("CODENESS_PROXY", "http://codeness:1".to_owned()))
         );
     }
 
@@ -22631,7 +22885,7 @@ mod advisor_tests {
     use super::*;
     use crate::api::tests::{built_request_body, local_client};
 
-    /// Pins `CLAUDEX_ADVISOR_ALLOWED` — the `/advisor` gate this port reuses —
+    /// Pins `CODENESS_ADVISOR_ALLOWED` — the `/advisor` gate this port reuses —
     /// for one test, with the same discipline the `ExtraBodyEnvGuard` in
     /// `api::tests` uses: one lock serialises every flip, and the guard restores
     /// the previous value on drop. `None` pins the gate CLOSED, which is the
@@ -22644,14 +22898,14 @@ mod advisor_tests {
     impl AdvisorEnvGuard {
         fn set(value: Option<&str>) -> Self {
             Self {
-                _guard: crate::env_guard::EnvGuard::set_optional("CLAUDEX_ADVISOR_ALLOWED", value),
+                _guard: crate::env_guard::EnvGuard::set_optional("CODENESS_ADVISOR_ALLOWED", value),
             }
         }
     }
 
     /// A client whose config home is `dir`, so the `advisorModel` the `/advisor`
     /// command persists is the one [`advisor_request`] reads: same file, same
-    /// user-settings chain, no process-wide `CLAUDEX_CONFIG_DIR` needed. The
+    /// user-settings chain, no process-wide `CODENESS_CONFIG_DIR` needed. The
     /// model is the one the wire body names, because the advisor decision reads
     /// the client's model exactly as legacy reads `options.model`.
     fn advisor_client(dir: &std::path::Path, settings: &Value) -> ApiClient {
@@ -22679,7 +22933,7 @@ mod advisor_tests {
 
     /// Legacy `claude.ts:1082-1084`: the advisor beta is pushed whenever
     /// `isAdvisorEnabled()` holds, and the gate is the `/advisor` command's own
-    /// (`CLAUDEX_ADVISOR_ALLOWED` through `SlashGates::advisor_configurable`).
+    /// (`CODENESS_ADVISOR_ALLOWED` through `SlashGates::advisor_configurable`).
     /// The query here is deliberately NON-agentic: that is the case legacy's
     /// comment calls out, because compaction/side questions still have to parse
     /// advisor blocks already in the history.

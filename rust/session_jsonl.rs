@@ -347,7 +347,7 @@ impl TranscriptEntry {
     }
 
     fn mirror_format(&self) -> Option<crate::config::ApiFormat> {
-        serde_json::from_value(self.raw.get("claudexApiFormat")?.clone()).ok()
+        serde_json::from_value(self.raw.get("codenessApiFormat")?.clone()).ok()
     }
 
     /// Legacy `hasVisibleUserContent`: text or media, not a bare tool_result,
@@ -3948,7 +3948,7 @@ fn quote_json(name: &str) -> String {
 
 /// Append one entry to a Rust-owned JSONL transcript.
 ///
-/// * The destination must be inside `native_root` (the Rust `~/.claudex` data
+/// * The destination must be inside `native_root` (the Rust `~/.codeness` data
 ///   directory). A legacy `~/.doge` path is rejected, so the write path can
 ///   never mutate the read-only legacy store.
 /// * The parent directory is created on demand (legacy `appendToFile` does the
@@ -5120,6 +5120,20 @@ impl QueueAuditLock {
                         }
                     }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // Windows reports `Access is denied` while a previous
+                    // holder's delete is still pending. Treat it as transient
+                    // contention and retry until the budget expires.
+                    if let Some(legacy) = crate::session::legacy_directory_lock_error(&lock_path) {
+                        return Err(legacy);
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(remaining.min(QUEUE_AUDIT_LOCK_POLL));
+                }
                 Err(error) => {
                     if let Some(legacy) = crate::session::legacy_directory_lock_error(&lock_path) {
                         return Err(legacy);
@@ -5411,7 +5425,7 @@ impl QueueAuditFileSink {
         let counters = Arc::new(QueueAuditCounters::default());
         let worker_counters = Arc::clone(&counters);
         let worker = std::thread::Builder::new()
-            .name("claudex-queue-audit".to_owned())
+            .name("codeness-queue-audit".to_owned())
             .spawn(move || run_queue_audit_worker(rx, path, session_id, worker_counters))
             .ok();
         Self {
@@ -5429,7 +5443,7 @@ impl QueueAuditFileSink {
             .fetch_add(dropped as u64, Ordering::Relaxed);
         if !self.warned_overflow.swap(true, Ordering::Relaxed) {
             eprintln!(
-                "claudex: queue audit writer is full; dropping audit events ({dropped} in this batch)"
+                "codeness: queue audit writer is full; dropping audit events ({dropped} in this batch)"
             );
         }
     }
@@ -5450,7 +5464,7 @@ impl QueueAuditSink for QueueAuditFileSink {
                     .fetch_add(count as u64, Ordering::Relaxed);
                 if !self.warned_failure.swap(true, Ordering::Relaxed) {
                     eprintln!(
-                        "claudex: queue audit writer stopped; dropping audit events ({count} in this batch)"
+                        "codeness: queue audit writer stopped; dropping audit events ({count} in this batch)"
                     );
                 }
             }
@@ -5470,7 +5484,7 @@ impl QueueAuditSink for QueueAuditFileSink {
                         self.counters.failed.fetch_add(1, Ordering::Relaxed);
                         if !self.warned_failure.swap(true, Ordering::Relaxed) {
                             eprintln!(
-                                "claudex: queue audit flush timed out; continuing without blocking"
+                                "codeness: queue audit flush timed out; continuing without blocking"
                             );
                         }
                         return self.counters.metrics();
@@ -5480,7 +5494,7 @@ impl QueueAuditSink for QueueAuditFileSink {
                 Err(mpsc::TrySendError::Disconnected(_)) => {
                     self.counters.failed.fetch_add(1, Ordering::Relaxed);
                     if !self.warned_failure.swap(true, Ordering::Relaxed) {
-                        eprintln!("claudex: queue audit writer stopped; flush skipped");
+                        eprintln!("codeness: queue audit writer stopped; flush skipped");
                     }
                     return self.counters.metrics();
                 }
@@ -5491,13 +5505,13 @@ impl QueueAuditSink for QueueAuditFileSink {
             Ok(Err(error)) => {
                 self.counters.failed.fetch_add(1, Ordering::Relaxed);
                 if !self.warned_failure.swap(true, Ordering::Relaxed) {
-                    eprintln!("claudex: could not persist queue audit events: {error}");
+                    eprintln!("codeness: could not persist queue audit events: {error}");
                 }
             }
             Err(_) => {
                 self.counters.failed.fetch_add(1, Ordering::Relaxed);
                 if !self.warned_failure.swap(true, Ordering::Relaxed) {
-                    eprintln!("claudex: queue audit flush timed out; continuing without blocking");
+                    eprintln!("codeness: queue audit flush timed out; continuing without blocking");
                 }
             }
         }
@@ -5549,7 +5563,7 @@ fn run_queue_audit_worker(
                         counters.failed.fetch_add(count as u64, Ordering::Relaxed);
                         last_error = Some(format!("{error:#}"));
                         eprintln!(
-                            "claudex: could not persist queue audit events to {}: {error:#}",
+                            "codeness: could not persist queue audit events to {}: {error:#}",
                             path.display()
                         );
                     }
@@ -5727,7 +5741,7 @@ fn legacy_turn_lines(
         if let Some(format) = session.metadata.rich_provider {
             entry
                 .fields
-                .push(("claudexApiFormat".to_owned(), json!(format)));
+                .push(("codenessApiFormat".to_owned(), json!(format)));
         }
         if let Some(branch) = git_branch {
             entry.fields.push(("gitBranch".to_owned(), json!(branch)));
@@ -5915,7 +5929,7 @@ pub fn write_legacy_transcript_with_outcome(
         ) {
             Ok(outcome) => return Ok(outcome),
             Err(error) => eprintln!(
-                "claudex: could not append to the legacy session transcript {} ({error:#}); rewriting it fully",
+                "codeness: could not append to the legacy session transcript {} ({error:#}); rewriting it fully",
                 path.display()
             ),
         }
@@ -6410,7 +6424,7 @@ mod tests {
                 .collect();
             rows.iter_mut()
                 .find(|row| row["type"] == "assistant")
-                .unwrap()["claudexApiFormat"] = replacement;
+                .unwrap()["codenessApiFormat"] = replacement;
             let other = dir.path().join("mixed.jsonl");
             fs::write(
                 &other,
@@ -8119,7 +8133,7 @@ mod tests {
     #[test]
     fn appended_entries_round_trip_through_the_file_reader() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("claudex-data");
+        let root = dir.path().join("codeness-data");
         let path = root
             .join("projects")
             .join("-work-app")
@@ -8989,7 +9003,7 @@ mod tests {
     #[test]
     fn appending_writes_one_line_and_creates_the_parent_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("claudex");
+        let root = dir.path().join("codeness");
         let path = root.join("projects").join("-work").join("s1.jsonl");
         let first = TranscriptWrite::new(EntryKind::User, "u1", "2026-01-01T00:00:00.000Z")
             .field("sessionId", json!("s1"))
@@ -9016,7 +9030,7 @@ mod tests {
     #[test]
     fn a_torn_final_line_is_repaired_rather_than_concatenated() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("claudex");
+        let root = dir.path().join("codeness");
         fs::create_dir_all(&root).unwrap();
         let path = root.join("s2.jsonl");
         fs::write(
@@ -9043,7 +9057,7 @@ mod tests {
     #[test]
     fn the_write_path_refuses_every_path_outside_the_rust_native_root() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("claudex");
+        let root = dir.path().join("codeness");
         fs::create_dir_all(&root).unwrap();
         let entry = TranscriptWrite::new(EntryKind::User, "u1", "t");
         // A sibling of the native root is refused before any byte is written.
@@ -9057,7 +9071,7 @@ mod tests {
         );
         assert!(!outside.exists());
         // A directory that merely shares a prefix with the root is not inside it.
-        let lookalike = dir.path().join("claudex-impostor").join("s.jsonl");
+        let lookalike = dir.path().join("codeness-impostor").join("s.jsonl");
         assert!(
             append_entry(&root, &lookalike, &entry)
                 .unwrap_err()
@@ -9084,7 +9098,7 @@ mod tests {
         const RECORDS_PER_WRITER: usize = 40;
 
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("claudex");
+        let root = dir.path().join("codeness");
         fs::create_dir_all(&root).unwrap();
         let path = root.join("concurrent.jsonl");
         let mut threads = Vec::new();
@@ -9124,7 +9138,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("claudex");
+        let root = dir.path().join("codeness");
         let outside = dir.path().join("outside");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&outside).unwrap();
@@ -9870,10 +9884,10 @@ mod queue_audit_sink_tests {
         }
     }
 
-    const QUEUE_AUDIT_CHILD_PATH: &str = "CLAUDEX_TEST_QUEUE_AUDIT_PATH";
-    const QUEUE_AUDIT_CHILD_WRITER: &str = "CLAUDEX_TEST_QUEUE_AUDIT_WRITER";
-    const QUEUE_AUDIT_CHILD_COUNT: &str = "CLAUDEX_TEST_QUEUE_AUDIT_COUNT";
-    const QUEUE_AUDIT_CHILD_MAX_BYTES: &str = "CLAUDEX_TEST_QUEUE_AUDIT_MAX_BYTES";
+    const QUEUE_AUDIT_CHILD_PATH: &str = "CODENESS_TEST_QUEUE_AUDIT_PATH";
+    const QUEUE_AUDIT_CHILD_WRITER: &str = "CODENESS_TEST_QUEUE_AUDIT_WRITER";
+    const QUEUE_AUDIT_CHILD_COUNT: &str = "CODENESS_TEST_QUEUE_AUDIT_COUNT";
+    const QUEUE_AUDIT_CHILD_MAX_BYTES: &str = "CODENESS_TEST_QUEUE_AUDIT_MAX_BYTES";
 
     #[test]
     #[ignore = "child process body for cross-process queue-audit contention"]

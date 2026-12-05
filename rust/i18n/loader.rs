@@ -19,7 +19,7 @@ const MAX_LOCALE_VALUE_BYTES: usize = 16 * 1024;
 ///
 /// Invalid, oversized, or unknown files are ignored so the embedded English
 /// catalog remains a safe fallback.
-pub const LOCALES_DIR_ENV: &str = "CLAUDEX_LOCALES_DIR";
+pub const LOCALES_DIR_ENV: &str = "CODENESS_LOCALES_DIR";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocaleLoadIssue {

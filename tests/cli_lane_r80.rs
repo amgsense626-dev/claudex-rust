@@ -34,7 +34,7 @@
 //!    (`src/utils/model/model.ts:195-217`) resolves through subscription state
 //!    (Opus for Max/Team-Premium, Sonnet otherwise), and the never-configured
 //!    case terminates in a config read, not a CLI constant. Rust's
-//!    `set --model, CLAUDEX_MODEL, or model in the Claudex settings file`
+//!    `set --model, CODENESS_MODEL, or model in the CodeNess settings file`
 //!    (`rust/config.rs:479`) is therefore a *message* difference, not a missing
 //!    default; see `the_model_requirement_is_not_a_missing_legacy_default`.
 
@@ -42,19 +42,19 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// A `claudex` child with the ambient model/provider environment cleared, so a
-/// developer's exported `CLAUDEX_MODEL` cannot mask a parse-layer difference.
+/// A `codeness` child with the ambient model/provider environment cleared, so a
+/// developer's exported `CODENESS_MODEL` cannot mask a parse-layer difference.
 /// The parsed-value tests below never reach provider resolution, but several
 /// also spawn the real binary, and those runs must not depend on the host env.
 fn binary() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     for name in [
-        "CLAUDEX_MODEL",
+        "CODENESS_MODEL",
         "ANTHROPIC_MODEL",
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_API_KEY",
         "DOGE_API_KEY",
-        "CLAUDEX_CONFIG_DIR",
+        "CODENESS_CONFIG_DIR",
     ] {
         command.env_remove(name);
     }
@@ -90,7 +90,7 @@ fn run(argv: &[&str]) -> (Option<i32>, String, String) {
         .args(argv)
         .current_dir(&scratch)
         .output()
-        .expect("spawn claudex");
+        .expect("spawn codeness");
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -104,12 +104,12 @@ fn run(argv: &[&str]) -> (Option<i32>, String, String) {
 
 /// Every flag in this table was measured as ACCEPTED by the real legacy binary
 /// (`probe-surface-print.txt`) and as
-/// `claudex: error: unexpected argument '<flag>' found` by the shipped Rust
+/// `codeness: error: unexpected argument '<flag>' found` by the shipped Rust
 /// binary (`probe-rust-baseline.txt`, captured before the change). The assertion
 /// is the observable one: the process gets PAST argument parsing. That is
 /// exactly the difference the fix buys, and it is deliberately not asserted as
 /// rc 0, because a run that parses correctly then stops for a legitimate
-/// runtime reason (`set CLAUDEX_API_KEY …`, a hooks trigger, an absent
+/// runtime reason (`set CODENESS_API_KEY …`, a hooks trigger, an absent
 /// credential) is still proof the flag parsed.
 ///
 /// The four legacy flags that are NOT here (`--no-chrome`,
@@ -160,7 +160,7 @@ fn legacy_accepted_flags_no_longer_die_at_the_clap_boundary() {
         // The same run must not have silently swallowed the flag as part of the
         // prompt and then complained about the prompt instead.
         assert!(
-            !stderr.contains("Usage: claudex"),
+            !stderr.contains("Usage: codeness"),
             "`{argv:?}` produced a usage error, so the flag did not parse: {stderr}\n{stdout}"
         );
     }
@@ -181,7 +181,7 @@ fn a_formerly_unknown_legacy_flag_parses_in_both_option_positions() {
             "`{argv:?}` still hits the clap boundary: {stderr}"
         );
         assert!(
-            !stderr.contains("Usage: claudex"),
+            !stderr.contains("Usage: codeness"),
             "`{argv:?}` must not be a usage error: {stderr}\n{stdout}"
         );
     }
@@ -441,7 +441,7 @@ fn an_unquoted_multi_word_prompt_is_rejected_by_legacy_and_by_this_cli_alike() {
 /// binary with a cleared environment: the unconfigured run gets PAST argument
 /// parsing (so the flag surface was never the problem), exits 1, and names the
 /// missing input. The measured sentence is
-/// `claudex: set CLAUDEX_API_KEY, a provider API key, or an Anthropic OAuth
+/// `codeness: set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth
 /// bearer token` — the CREDENTIAL check fires before the model check, so an
 /// assertion demanding the word `model` would have been a claim about the wrong
 /// stage. The test therefore accepts either remedy and requires the rc-1
@@ -457,8 +457,8 @@ fn the_model_requirement_is_not_a_missing_legacy_default() {
     );
     assert_eq!(code, Some(1), "an unconfigured run exits 1: {stderr}");
     assert!(
-        stderr.contains("CLAUDEX_API_KEY")
-            || stderr.contains("CLAUDEX_MODEL")
+        stderr.contains("CODENESS_API_KEY")
+            || stderr.contains("CODENESS_MODEL")
             || stderr.contains("--model"),
         "the run must name the input the user has to supply: {stderr}"
     );

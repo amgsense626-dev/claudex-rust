@@ -357,7 +357,7 @@ impl VoiceSession {
         let (command_tx, command_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let worker = thread::Builder::new()
-            .name("claudex-voice".to_owned())
+            .name("codeness-voice".to_owned())
             .spawn(move || run_worker(&config, &capture, &command_rx, &update_tx))
             .map_err(|error| format!("could not start the voice worker: {error}"))?;
         Ok(Self {
@@ -887,15 +887,15 @@ mod tests {
     fn env_truthy_matches_is_env_truthy() {
         for value in ["1", "true", "yes", "on", " anything "] {
             // SAFETY: single-threaded voice tests; removed immediately after.
-            unsafe { std::env::set_var("CLAUDEX_VOICE_TRUTHY_PROBE", value) };
-            assert!(env_truthy("CLAUDEX_VOICE_TRUTHY_PROBE"), "{value}");
+            unsafe { std::env::set_var("CODENESS_VOICE_TRUTHY_PROBE", value) };
+            assert!(env_truthy("CODENESS_VOICE_TRUTHY_PROBE"), "{value}");
         }
         for value in ["", "0", "false", "no", "off"] {
-            unsafe { std::env::set_var("CLAUDEX_VOICE_TRUTHY_PROBE", value) };
-            assert!(!env_truthy("CLAUDEX_VOICE_TRUTHY_PROBE"), "{value}");
+            unsafe { std::env::set_var("CODENESS_VOICE_TRUTHY_PROBE", value) };
+            assert!(!env_truthy("CODENESS_VOICE_TRUTHY_PROBE"), "{value}");
         }
-        unsafe { std::env::remove_var("CLAUDEX_VOICE_TRUTHY_PROBE") };
-        assert!(!env_truthy("CLAUDEX_VOICE_TRUTHY_PROBE"));
+        unsafe { std::env::remove_var("CODENESS_VOICE_TRUTHY_PROBE") };
+        assert!(!env_truthy("CODENESS_VOICE_TRUTHY_PROBE"));
     }
 
     #[test]

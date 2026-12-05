@@ -62,9 +62,9 @@ log('start', {
   cwd: process.cwd(),
   env: {
     ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL ?? null,
-    CLAUDEX_BASE_URL: process.env.CLAUDEX_BASE_URL ?? null,
+    CODENESS_BASE_URL: process.env.CODENESS_BASE_URL ?? null,
     ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ? '<set>' : null,
-    CLAUDEX_API_KEY: process.env.CLAUDEX_API_KEY ? '<set>' : null,
+    CODENESS_API_KEY: process.env.CODENESS_API_KEY ? '<set>' : null,
     DOGE_API_KEY: process.env.DOGE_API_KEY ? '<set>' : null,
     DOGE_CONFIG_DIR: process.env.DOGE_CONFIG_DIR ?? null,
     CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR ?? null,
@@ -234,7 +234,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       : null,
     env: {
       ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL ?? null,
-      CLAUDEX_BASE_URL: process.env.CLAUDEX_BASE_URL ?? null,
+      CODENESS_BASE_URL: process.env.CODENESS_BASE_URL ?? null,
       OPENAI_BASE_URL: process.env.OPENAI_BASE_URL ?? null,
     },
   })

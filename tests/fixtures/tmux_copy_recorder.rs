@@ -9,7 +9,7 @@ fn main() -> io::Result<ExitCode> {
     if args != ["load-buffer", "-w", "-"] {
         return Ok(ExitCode::from(2));
     }
-    let path = PathBuf::from(env::var_os("CLAUDEX_TEST_COPY_RECEIPT").expect("test receipt path"));
+    let path = PathBuf::from(env::var_os("CODENESS_TEST_COPY_RECEIPT").expect("test receipt path"));
     fs::write(path.with_extension("started"), b"load-buffer")?;
     let mut bytes = Vec::new();
     io::stdin().read_to_end(&mut bytes)?;

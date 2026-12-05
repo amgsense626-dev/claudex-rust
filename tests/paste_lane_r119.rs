@@ -29,7 +29,7 @@
 //! ## Why this file mounts `config.rs` instead of driving the binary
 //!
 //! The crate declares a `[[bin]]` and no `[lib]`, so a `tests/` target cannot
-//! `use claudex::...`, and mounting `rust/config.rs` with `#[path]` cannot
+//! `use codeness::...`, and mounting `rust/config.rs` with `#[path]` cannot
 //! work either (it resolves `crate::api::ProviderKind` and
 //! `crate::cli_args::Options`). So the cutoff/guard/sweep *discriminators*
 //! live next to the module — the `#[cfg(test)]` cases in `config.rs` already

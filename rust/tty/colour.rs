@@ -43,9 +43,9 @@
 //! ## Test-count reconciliation
 //!
 //! 389 tests existed under `tty::` on base `deced44` (counted from
-//! `.lane/preflight.log`, the `cargo test --bin claudex -- --list` captured BEFORE my
+//! `.lane/preflight.log`, the `cargo test --bin codeness -- --list` captured BEFORE my
 //! first edit). This file adds 32 (`level_for`/`encode` rows in `mod tests`, plus the
-//! reachability rows in `mod wiring_tests`). `cargo test --bin claudex -- tty::` now
+//! reachability rows in `mod wiring_tests`). `cargo test --bin codeness -- tty::` now
 //! reports 421, and 389 + 32 = 421 exactly — so no pre-existing tty test was removed,
 //! renamed out of the filter, or weakened. The process-level `tests/colour_support_-
 //! Fixture.rs` adds 4 more in its own target.

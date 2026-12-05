@@ -1,6 +1,6 @@
 # Performance Benchmarking System
 
-Comprehensive performance benchmarking and monitoring for Claudex.
+Comprehensive performance benchmarking and monitoring for CodeNess.
 
 ## Overview
 
@@ -123,9 +123,9 @@ Results include:
 Measured with **hyperfine**:
 
 ```bash
-hyperfine --warmup 3 --runs 50 'claudex --help'
-hyperfine --warmup 3 --runs 50 'claudex --version'
-hyperfine --warmup 3 --runs 50 'claudex session list'
+hyperfine --warmup 3 --runs 50 'codeness --help'
+hyperfine --warmup 3 --runs 50 'codeness --version'
+hyperfine --warmup 3 --runs 50 'codeness session list'
 ```
 
 ### 4. Memory Usage
@@ -137,7 +137,7 @@ Track memory consumption:
 ./scripts/profile-memory.sh
 
 # Check binary size
-ls -lh target/release/claudex.exe
+ls -lh target/release/codeness.exe
 # With CARGO_TARGET_DIR or --target-dir, use that target root instead.
 
 # Windows: Task Manager / Resource Monitor
@@ -224,7 +224,7 @@ Target metrics:
 ```bash
 # Linux perf
 cargo build --release
-perf record -g target/release/claudex
+perf record -g target/release/codeness
 perf report
 
 # Flame graph
@@ -236,11 +236,11 @@ cargo flamegraph --bench api_calls
 ```bash
 # heaptrack (Linux)
 cargo build --release
-heaptrack target/release/claudex
-heaptrack_gui heaptrack.claudex.*
+heaptrack target/release/codeness
+heaptrack_gui heaptrack.codeness.*
 
 # valgrind (Linux)
-valgrind --tool=massif target/release/claudex
+valgrind --tool=massif target/release/codeness
 ms_print massif.out.*
 ```
 

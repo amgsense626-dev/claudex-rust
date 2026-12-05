@@ -106,7 +106,7 @@ fn restore_terminal_on_panic() {
     let _ = out.flush();
     let _ = writeln!(
         std::io::stderr(),
-        "claudex: Unexpected TUI error. Restart claudex and use /resume to reopen a saved conversation. Unsaved input may be lost."
+        "codeness: Unexpected TUI error. Restart codeness and use /resume to reopen a saved conversation. Unsaved input may be lost."
     );
 }
 

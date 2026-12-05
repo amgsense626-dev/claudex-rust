@@ -6,7 +6,7 @@
 
 ## Startup Memory
 # Measured via: Windows Task Manager / Process Explorer
-# Or: hyperfine --show-output 'claudex --version'
+# Or: hyperfine --show-output 'codeness --version'
 
 Initial allocation: [TO BE MEASURED] MB
 After initialization: [TO BE MEASURED] MB
@@ -35,7 +35,7 @@ Release binary (stripped): [TO BE MEASURED] MB
 Debug binary: [TO BE MEASURED] MB
 
 ## Memory Profiling
-# Using: cargo build --release && heaptrack ./target/release/claudex
+# Using: cargo build --release && heaptrack ./target/release/codeness
 # Or Windows: PerfView / dotMemory
 
 Heap allocations: [TO BE MEASURED]

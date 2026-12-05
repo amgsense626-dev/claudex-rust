@@ -1,4 +1,4 @@
-//! Comprehensive logging management system for claudex terminal.
+//! Comprehensive logging management system for codeness terminal.
 //!
 //! Features:
 //! - Multi-level logging (TRACE/DEBUG/INFO/WARN/ERROR)
@@ -261,7 +261,7 @@ impl LoggingSystem {
             now.minute(),
             now.second()
         );
-        let log_file_path = log_dir.join(format!("claudex_{}.jsonl", timestamp));
+        let log_file_path = log_dir.join(format!("codeness_{}.jsonl", timestamp));
 
         // Open log file in append mode
         let log_file = OpenOptions::new()
@@ -502,7 +502,7 @@ impl LoggingSystem {
         let file_stem = log_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("claudex");
+            .unwrap_or("codeness");
 
         // Archive current log file
         let now = OffsetDateTime::now_utc();

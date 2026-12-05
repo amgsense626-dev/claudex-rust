@@ -60,7 +60,7 @@
     "cooldownSessions": 10
   },
   "continue": {
-    "content": "Run claude --continue or claude --resume to resume a conversation",
+    "content": "Run codeness --continue or codeness --resume to resume a conversation",
     "cooldownSessions": 10
   },
   "shift-tab": {

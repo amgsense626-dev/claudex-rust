@@ -1020,7 +1020,7 @@ pub fn increment_prompt_count(
 /// DEFINED below, and `calculateCommitAttribution`/`isGeneratedFile` were ported
 /// in this file's `## The aggregator` section. What each entry does still record
 /// is whether it has a production CALLER, which is the question that actually
-/// matters; the accurate oracle for that is `cargo check --bin claudex` without
+/// matters; the accurate oracle for that is `cargo check --bin codeness` without
 /// `--tests`, whose never-used warnings are deliberately left in place.
 ///
 /// - `getAttributionRepoRoot()` (`:83-86`) — needs `getCwd()`
@@ -3150,7 +3150,7 @@ mod aggregate_tests {
         assert!(is_generated_file("a/build/b.js", SEP_WIN));
         assert!(!is_generated_file("a/BUILD/b.js", SEP_WIN));
         assert!(!is_generated_file("a/Target/Release/x", SEP_WIN));
-        assert!(is_generated_file("target/release/claudex", SEP_WIN));
+        assert!(is_generated_file("target/release/codeness", SEP_WIN));
         // `src/outside/target/release/fake.rs` — substring, so the pattern's own
         // delimiters must both appear. Measured: true.
         assert!(is_generated_file(

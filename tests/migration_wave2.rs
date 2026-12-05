@@ -2,7 +2,7 @@
 //! entry points: provider selection, the lifecycle fast paths, HTTP MCP
 //! transport, and the transport layer's retry/header contract.
 //!
-//! Every test drives the real `claudex` binary against loopback fixtures. No
+//! Every test drives the real `codeness` binary against loopback fixtures. No
 //! network access, no credentials, and no writes outside the temp directory.
 
 use serde_json::{Value, json};
@@ -177,10 +177,10 @@ fn request_texts(request: &str) -> Vec<String> {
 
 /// Run the real binary with the fixture provider already configured.
 fn cli(dir: &Path, url: &str, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture")
         .env_remove("CLAUDE_CONFIG_DIR")
         .args([
             "--api-format",
@@ -197,11 +197,11 @@ fn cli(dir: &Path, url: &str, args: &[&str]) -> std::process::Output {
 
 /// Run the real binary with full control over arguments and environment.
 fn cli_raw(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture")
         .env_remove("CLAUDE_CONFIG_DIR")
         .args(args);
     for (name, value) in env {
@@ -277,7 +277,7 @@ fn chat_eof_cli(dir: &Path, url: &str, mcp: &McpHttpFixture, format: &str) -> st
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
-            ("CLAUDEX_MAX_RETRIES", "0"),
+            ("CODENESS_MAX_RETRIES", "0"),
         ],
     )
 }
@@ -712,9 +712,9 @@ fn version_line_matches_the_legacy_shape() {
     let line = line.trim();
     // The expected string is READ from package.json, not restated here: the
     // crate has no lib target to link, so yesterday's `env!("CARGO_PKG_VERSION")`
-    // here silently pinned the pre-parity shape (`0.1.0 (Claudex Legacy)`) the
+    // here silently pinned the pre-parity shape (`0.1.0 (CodeNess Legacy)`) the
     // moment bootstrap.rs moved to `legacyVersion` (`0.1.0-legacy
-    // (Claudex Legacy)`, src/entrypoints/cli.tsx:37-40 + bootstrapMacro.ts:14).
+    // (CodeNess Legacy)`, src/entrypoints/cli.tsx:37-40 + bootstrapMacro.ts:14).
     // A third hardcoded copy would re-drift the same way; parsing the same file
     // the binary embeds keeps one bump point. If `legacyVersion` is dropped from
     // package.json, legacy's `?? pkg.version` falls back (bootstrapMacro.ts:14)
@@ -725,7 +725,7 @@ fn version_line_matches_the_legacy_shape() {
         .get("legacyVersion")
         .and_then(Value::as_str)
         .unwrap_or_else(|| pkg["version"].as_str().unwrap());
-    assert_eq!(line, format!("{number} (Claudex Legacy)"));
+    assert_eq!(line, format!("{number} (CodeNess Legacy)"));
 }
 
 #[test]
@@ -1582,11 +1582,11 @@ fn cli_output_limit(
     url: &str,
     max_output_tokens: Option<&str>,
 ) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
         .args([
@@ -1642,7 +1642,7 @@ fn max_effort_recovers_a_reasoning_only_chat_response_without_saving_an_empty_re
             "hi",
         ],
         &[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
             ("CLAUDE_CODE_EFFORT_LEVEL", "max"),
             ("CLAUDE_CODE_DISABLE_THINKING", "0"),
             ("CLAUDE_CODE_EXTRA_BODY", "{}"),
@@ -1822,7 +1822,7 @@ fn verify_cut_answer_through_write(format: &str) {
         &[
             ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-            ("CLAUDEX_MAX_RETRIES", "0"),
+            ("CODENESS_MAX_RETRIES", "0"),
         ],
     );
     assert!(out.status.success(), "{}", stderr(&out));
@@ -2006,7 +2006,7 @@ fn reasoning_only_recovery_can_make_the_first_write_and_protects_a_completed_wri
             &[
                 ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
                 ("CLAUDE_CODE_EFFORT_LEVEL", effort),
-                ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+                ("CODENESS_CHAT_EFFORT_MODE", "auto"),
                 ("CLAUDE_CODE_DISABLE_THINKING", "0"),
                 ("CLAUDE_CODE_EXTRA_BODY", "{}"),
             ],
@@ -2081,7 +2081,7 @@ fn a_completed_write_survives_a_failed_followup_and_resume() {
     ]);
     let legacy = dir.path().join("legacy");
     let env = [
-        ("CLAUDEX_MAX_RETRIES", "0"),
+        ("CODENESS_MAX_RETRIES", "0"),
         ("CLAUDE_CODE_MAX_RETRIES", "0"),
         ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
         ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
@@ -2230,7 +2230,7 @@ fn chat_cutoff_reissues_whole_tool_batches_without_replaying_side_effects() {
             &args,
             &[
                 ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
-                ("CLAUDEX_MAX_RETRIES", "0"),
+                ("CODENESS_MAX_RETRIES", "0"),
                 ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
                 ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
             ],
@@ -2315,7 +2315,7 @@ fn chat_cutoff_is_bounded_without_committing_or_consuming_max_turns() {
             &args,
             &[
                 ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
-                ("CLAUDEX_MAX_RETRIES", "0"),
+                ("CODENESS_MAX_RETRIES", "0"),
                 ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "15000"),
                 ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ],

@@ -14,7 +14,7 @@
 //! a fact about the resolver — so this file's job is to keep the disclosure true,
 //! and to say plainly what it would take to close the gap:
 //!
-//!   * `claudex permissions --help` (`rust/commands.rs`) says the key "is not
+//!   * `codeness permissions --help` (`rust/commands.rs`) says the key "is not
 //!     applied by the resolver at all";
 //!   * `tests/permissions_report_fixture.rs::
 //!     settings_default_mode_is_not_reported_because_the_resolver_does_not_apply_it`
@@ -118,24 +118,24 @@ const SCHEMA_MODES: [&str; 5] = [
 
 /// Run the binary with both config scopes pointed at fresh empty directories.
 ///
-/// `SettingsPaths::resolve` reads `CLAUDEX_CONFIG_DIR` for the user scope and
+/// `SettingsPaths::resolve` reads `CODENESS_CONFIG_DIR` for the user scope and
 /// `CLAUDE_CONFIG_DIR` for the legacy scope, so an inherited value from the
 /// developer's shell would silently add rules to the CONTROL arm and make every
 /// comparison below vacuous. `NODE_ENV` is removed for the same reason.
 ///
 /// `env` entries are appended last so a caller can add `CLAUDE_CODE_REMOTE`.
-fn claudex(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+fn codeness(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("claudex-home"))
+        .env("CODENESS_CONFIG_DIR", dir.join("codeness-home"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-home"))
         .env_remove("NODE_ENV")
         .args(args);
     for (key, value) in env {
         command.env(key, value);
     }
-    let out = command.output().expect("the claudex binary runs");
+    let out = command.output().expect("the codeness binary runs");
     assert!(
         out.status.success(),
         "argv {args:?} env {env:?} exited {}: {}",
@@ -173,8 +173,8 @@ fn field(report: &str, name: &str) -> String {
 #[test]
 fn the_report_is_mode_sensitive_so_the_controls_below_are_not_vacuous() {
     let dir = with_project_settings("{}");
-    let plain = claudex(dir.path(), &["permissions"], &[]);
-    let bypass = claudex(
+    let plain = codeness(dir.path(), &["permissions"], &[]);
+    let bypass = codeness(
         dir.path(),
         &["--dangerously-skip-permissions", "permissions"],
         &[],
@@ -206,13 +206,13 @@ fn the_report_is_mode_sensitive_so_the_controls_below_are_not_vacuous() {
 #[test]
 fn a_schema_default_mode_leaves_the_report_exactly_where_no_default_mode_left_it() {
     let dir = with_project_settings("{}");
-    let control = claudex(dir.path(), &["permissions"], &[]);
+    let control = codeness(dir.path(), &["permissions"], &[]);
     assert_eq!(field(&control, "plan mode"), "plan mode: false");
     assert_eq!(field(&control, "dont ask"), "dont ask: false");
 
     for mode in SCHEMA_MODES {
         let settings = format!(r#"{{"permissions":{{"defaultMode":"{mode}"}}}}"#);
-        let report = claudex(dir.path(), &["--settings", &settings, "permissions"], &[]);
+        let report = codeness(dir.path(), &["--settings", &settings, "permissions"], &[]);
         assert_eq!(
             report, control,
             "defaultMode {mode:?} moved the report, so the gap is partly closed and \
@@ -230,14 +230,14 @@ fn a_schema_default_mode_leaves_the_report_exactly_where_no_default_mode_left_it
 #[test]
 fn the_project_scope_default_mode_is_ignored_like_the_inline_one() {
     let control_dir = with_project_settings(r#"{"permissions":{"deny":["Read"]}}"#);
-    let control = claudex(control_dir.path(), &["permissions"], &[]);
+    let control = codeness(control_dir.path(), &["permissions"], &[]);
     assert_eq!(field(&control, "denied rules"), "denied rules: 1");
     assert_eq!(field(&control, "Read"), "Read: deny");
 
     for mode in SCHEMA_MODES {
         let json = format!(r#"{{"permissions":{{"deny":["Read"],"defaultMode":"{mode}"}}}}"#);
         let dir = with_project_settings(&json);
-        let report = claudex(dir.path(), &["permissions"], &[]);
+        let report = codeness(dir.path(), &["permissions"], &[]);
         assert_eq!(
             report,
             control,
@@ -271,11 +271,11 @@ fn the_project_scope_default_mode_is_ignored_like_the_inline_one() {
 #[test]
 fn claude_code_remote_cannot_be_told_apart_from_local_on_this_key() {
     let dir = with_project_settings("{}");
-    let local_control = claudex(dir.path(), &["permissions"], &[]);
+    let local_control = codeness(dir.path(), &["permissions"], &[]);
 
     for mode in ["bypassPermissions", "dontAsk"] {
         let settings = format!(r#"{{"permissions":{{"defaultMode":"{mode}"}}}}"#);
-        let remote = claudex(
+        let remote = codeness(
             dir.path(),
             &["--settings", &settings, "permissions"],
             &[("CLAUDE_CODE_REMOTE", "1")],
@@ -290,12 +290,12 @@ fn claude_code_remote_cannot_be_told_apart_from_local_on_this_key() {
 
     for mode in ["acceptEdits", "plan", "default"] {
         let settings = format!(r#"{{"permissions":{{"defaultMode":"{mode}"}}}}"#);
-        let remote = claudex(
+        let remote = codeness(
             dir.path(),
             &["--settings", &settings, "permissions"],
             &[("CLAUDE_CODE_REMOTE", "1")],
         );
-        let local = claudex(dir.path(), &["--settings", &settings, "permissions"], &[]);
+        let local = codeness(dir.path(), &["--settings", &settings, "permissions"], &[]);
         assert_eq!(
             remote, local,
             "defaultMode {mode:?} IS supported by CLAUDE_CODE_REMOTE, so remote and \
@@ -309,7 +309,7 @@ fn claude_code_remote_cannot_be_told_apart_from_local_on_this_key() {
     // half has no consumer. Assert the variable itself is accepted (trim +
     // lowercase in {1,true,yes,on}) by checking a second truthy spelling behaves
     // the same as `1`.
-    let second = claudex(
+    let second = codeness(
         dir.path(),
         &[
             "--settings",
@@ -348,7 +348,7 @@ fn claude_code_remote_cannot_be_told_apart_from_local_on_this_key() {
 fn an_invalid_default_mode_silently_disables_its_own_sibling_deny_rule() {
     let dir = with_project_settings("{}");
 
-    let valid = claudex(
+    let valid = codeness(
         dir.path(),
         &[
             "--settings",
@@ -361,7 +361,7 @@ fn an_invalid_default_mode_silently_disables_its_own_sibling_deny_rule() {
     assert_eq!(field(&valid, "Read"), "Read: deny");
 
     // Same document, plus a mode the schema rejects.
-    let poisoned = claudex(
+    let poisoned = codeness(
         dir.path(),
         &[
             "--settings",
@@ -390,9 +390,9 @@ fn an_invalid_default_mode_silently_disables_its_own_sibling_deny_rule() {
 #[test]
 fn the_settings_overlay_itself_is_honoured() {
     let dir = with_project_settings("{}");
-    let control = claudex(dir.path(), &["permissions"], &[]);
+    let control = codeness(dir.path(), &["permissions"], &[]);
 
-    let with_deny = claudex(
+    let with_deny = codeness(
         dir.path(),
         &[
             "--settings",
@@ -407,7 +407,7 @@ fn the_settings_overlay_itself_is_honoured() {
 
     // And the documented bypass disabler in the SAME block reaches the resolver:
     // it is the one key of `permissions` that `resolve_permission_mode` reads.
-    let disabled = claudex(
+    let disabled = codeness(
         dir.path(),
         &[
             "--settings",

@@ -1,10 +1,10 @@
 //! Integration test verifying external crates can link against the newly
-//! exposed leaf modules in the claudex library target.
+//! exposed leaf modules in the codeness library target.
 
 #[test]
 fn qr_module_accessible() {
     // Verify the qr module is exposed and its render_utf8 function works.
-    use claudex::qr::render_utf8;
+    use codeness::qr::render_utf8;
 
     // render_utf8 expects QR code matrix data as input.
     // Pass a minimal valid input to verify the function is callable.
@@ -18,7 +18,7 @@ fn qr_module_accessible() {
 #[test]
 fn runtime_module_accessible() {
     // Verify the runtime module is exposed and its block_on function works.
-    use claudex::runtime::block_on;
+    use codeness::runtime::block_on;
 
     // block_on executes an async block synchronously.
     let result = block_on(async { 42 });
@@ -30,7 +30,7 @@ fn runtime_module_accessible() {
 #[test]
 fn words_module_accessible() {
     // Verify the words module is exposed and can generate word slugs.
-    use claudex::words::{SystemRng, generate_word_slug};
+    use codeness::words::{SystemRng, generate_word_slug};
 
     let mut rng = SystemRng;
 

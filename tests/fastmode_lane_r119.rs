@@ -103,10 +103,10 @@ fn stream_response(text: &str) -> String {
 fn fast_mode_state_exposed_as_off_without_setting() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _rx, _handle) = server(vec![stream_response("ok")]);
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_API_KEY", "fixture")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .env_remove("CLAUDE_CODE_DISABLE_FAST_MODE")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")

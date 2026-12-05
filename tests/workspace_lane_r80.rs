@@ -11,7 +11,7 @@
 //!    be *read* — and therefore never edited end to end, because the Read gate
 //!    refused before the (already UTF-16-aware) edit path ran.
 //!
-//! Every case below is driven through the real `claudex` binary against a
+//! Every case below is driven through the real `codeness` binary against a
 //! loopback provider, i.e. mock provider -> permission gate ->
 //! `file_tools::execute_capturing_blocks` -> `Workspace` -> bytes on disk, plus
 //! the `tool_result` text the model actually sees. That is deliberate: the bugs
@@ -212,7 +212,7 @@ fn provider(
 /// inherited `HOME`/`CLAUDE_CONFIG_DIR` would leak the operator's settings into a
 /// fixture that asserts on tool behaviour.
 fn cli(root: &Path, url: &str, prompt: &str) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in [
         "PATH",
@@ -229,13 +229,13 @@ fn cli(root: &Path, url: &str, prompt: &str) -> Output {
     }
     command
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
         .env("LOCALAPPDATA", root.join("home"))
         .env("APPDATA", root.join("home"))
-        .env("CLAUDEX_API_KEY", "workspace-lane-r80-fixture-key")
+        .env("CODENESS_API_KEY", "workspace-lane-r80-fixture-key")
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
         .env("ENABLE_TOOL_SEARCH", "false")
         .env("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "false")
@@ -260,7 +260,7 @@ fn cli(root: &Path, url: &str, prompt: &str) -> Output {
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 fn success(output: &Output) {

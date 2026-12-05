@@ -107,7 +107,7 @@ struct StartupConfig {
 
 impl StartupConfig {
     fn load(project: Option<&str>) -> Self {
-        crate::config::claudex_home()
+        crate::config::codeness_home()
             .and_then(|home| std::fs::read(home.join("config.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .map(|config| Self::from_value(&config, project))
@@ -172,7 +172,7 @@ pub(super) fn provider_name_from_config(config: &Value) -> Option<String> {
 }
 
 fn env_model() -> Option<String> {
-    first_env(&["ANTHROPIC_MODEL", "CLAUDEX_MODEL"])
+    first_env(&["ANTHROPIC_MODEL", "CODENESS_MODEL"])
 }
 
 fn first_env(keys: &[&str]) -> Option<String> {
@@ -251,7 +251,7 @@ impl Identity {
             billing,
             subscription,
             account,
-            agent: first_env(&["CLAUDE_CODE_AGENT", "CLAUDEX_AGENT"]).or(config.agent),
+            agent: first_env(&["CLAUDE_CODE_AGENT", "CODENESS_AGENT"]).or(config.agent),
             credential_status: match status {
                 Some(status) if status.logged_in => CredentialStatus::Available,
                 Some(_) => CredentialStatus::NotConfigured,
@@ -469,7 +469,7 @@ fn stored_account_identity_at(dir: &Path) -> Option<String> {
         &dir.join("oauth.json"),
         256 * 1024,
         "OAuth credentials",
-        "run `claudex auth login` to replace the file",
+        "run `codeness auth login` to replace the file",
     )
     .ok()?;
     let value: Value = serde_json::from_slice(&contents).ok()?;

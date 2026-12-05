@@ -16,7 +16,7 @@
 //! prompt asks for, which is what makes the rendered cards evidence for the
 //! whole chain and not for the renderer alone.
 //!
-//! Every process is pinned to a temp tree (`CLAUDEX_CONFIG_DIR`,
+//! Every process is pinned to a temp tree (`CODENESS_CONFIG_DIR`,
 //! `CLAUDE_CONFIG_DIR`, `HOME`, `USERPROFILE`) and talks only to
 //! `127.0.0.1`; no real provider or credential is reachable from here.
 
@@ -206,7 +206,7 @@ fn entry(kind: &str, uuid: &str, timestamp: &str, message: Value) -> String {
 /// (`insights.ts:2919-2925`).
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::Builder::new()
-        .prefix("claudex insights narrative ")
+        .prefix("codeness insights narrative ")
         .tempdir()
         .unwrap();
     let projects = root.path().join("legacy").join("projects").join("demo");
@@ -241,14 +241,14 @@ fn fixture() -> tempfile::TempDir {
 
 fn run(root: &Path, url: &str, extra: &[&str]) -> Output {
     fs::create_dir_all(root.join("home")).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")

@@ -25,7 +25,7 @@
 //!
 //! ## Oracle / containment
 //!
-//! Every run pins an isolated `CLAUDEX_CONFIG_DIR`, empties credentials, and
+//! Every run pins an isolated `CODENESS_CONFIG_DIR`, empties credentials, and
 //! points the provider at the DEAD loopback port `http://127.0.0.1:9` so no
 //! request leaves the host.
 
@@ -46,15 +46,15 @@ fn rust_with_stdin(args: &[&str], stdin: Option<&[u8]>) -> Run {
     use std::process::Stdio;
 
     let dir = tempfile::tempdir().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     // The two host env vars that change output shape (recorded distortion).
     command
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-absent"))
-        .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+        .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
         .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-        .env_remove("CLAUDEX_API_KEY")
+        .env_remove("CODENESS_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
@@ -69,14 +69,14 @@ fn rust_with_stdin(args: &[&str], stdin: Option<&[u8]>) -> Run {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .expect("claudex spawns");
+                .expect("codeness spawns");
             child
                 .stdin
                 .take()
                 .unwrap()
                 .write_all(bytes)
                 .expect("write stdin");
-            let output = child.wait_with_output().expect("claudex runs");
+            let output = child.wait_with_output().expect("codeness runs");
             Run {
                 code: output.status.code(),
                 out: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -85,7 +85,7 @@ fn rust_with_stdin(args: &[&str], stdin: Option<&[u8]>) -> Run {
         }
         None => {
             command.stdin(Stdio::null());
-            let output = command.output().expect("claudex runs");
+            let output = command.output().expect("codeness runs");
             Run {
                 code: output.status.code(),
                 out: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -111,7 +111,7 @@ fn prompt_argument_never_sees_the_missing_input_sentence() {
     // It reaches the credential hint instead — the path the hunk must NOT
     // pre-empt when input is present.
     assert!(
-        run.err.contains("CLAUDEX_API_KEY"),
+        run.err.contains("CODENESS_API_KEY"),
         "expected the credential hint, got {:?}",
         run.err
     );

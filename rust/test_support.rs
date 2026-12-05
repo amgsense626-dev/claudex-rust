@@ -29,8 +29,8 @@
 //
 // Candidate order (first that is both writable and outside a repo wins):
 //
-// 1. `$CLAUDEX_TEST_ROOT` — explicit override for CI or another host.
-// 2. `$TEMP/claudex-tests` — the ordinary temp root. No checkout-local
+// 1. `$CODENESS_TEST_ROOT` — explicit override for CI or another host.
+// 2. `$TEMP/codeness-tests` — the ordinary temp root. No checkout-local
 //    `target` or top-level sibling directory is created.
 //
 // Both lexical and resolved ancestors must be outside repositories before the
@@ -87,12 +87,12 @@ fn writable(dir: &Path) -> Result<(), String> {
 /// Candidate roots in priority order. See the module docs for the rationale.
 fn candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(explicit) = std::env::var_os("CLAUDEX_TEST_ROOT") {
+    if let Some(explicit) = std::env::var_os("CODENESS_TEST_ROOT") {
         out.push(PathBuf::from(explicit));
     }
     // The gate provides an external, isolated temp root. Do not fall back to
     // the checkout or create a top-level sibling work directory.
-    out.push(std::env::temp_dir().join("claudex-tests"));
+    out.push(std::env::temp_dir().join("codeness-tests"));
     out
 }
 
@@ -104,7 +104,7 @@ fn checked_root(candidate: &Path) -> Result<PathBuf, String> {
     // impossible to satisfy, so an explicit opt-in lets the harness use a
     // checkout-local scratch root. The default keeps the CI guarantee: a root
     // inside a repository is still rejected unless the operator asks for it.
-    let allow_inside_repo = std::env::var_os("CLAUDEX_TEST_ROOT_ALLOW_INSIDE_REPO")
+    let allow_inside_repo = std::env::var_os("CODENESS_TEST_ROOT_ALLOW_INSIDE_REPO")
         .is_some_and(|value| value == "1" || value == "true");
     if !allow_inside_repo && inside_git_repository(&absolute).map_err(|error| error.to_string())? {
         return Err("inside a git repository".to_owned());
@@ -127,7 +127,7 @@ pub fn root() -> PathBuf {
             }
         }
         panic!(
-            "no writable, non-repository test root on this host; set CLAUDEX_TEST_ROOT to one. \
+            "no writable, non-repository test root on this host; set CODENESS_TEST_ROOT to one. \
              Candidates rejected:\n  {}",
             rejected.join("\n  ")
         );
@@ -228,7 +228,7 @@ pub fn symlink_file(target: impl AsRef<std::path::Path>, link: impl AsRef<std::p
     );
 }
 
-/// The process-wide guard for tests that mutate `CLAUDEX_CONFIG_DIR` /
+/// The process-wide guard for tests that mutate `CODENESS_CONFIG_DIR` /
 /// `CLAUDE_CONFIG_DIR` / any other variable the settings resolver reads.
 ///
 /// Several modules used to declare their **own** `Mutex` for this
@@ -236,10 +236,10 @@ pub fn symlink_file(target: impl AsRef<std::path::Path>, link: impl AsRef<std::p
 /// `hooks`, `legacy_config`, `mcp`), which serialises each module against itself
 /// and nothing against the others. Two different mutexes around the same
 /// environment variable are not a lock: a test in one module can still see
-/// another module's temporary `CLAUDEX_CONFIG_DIR`, which is what made
+/// another module's temporary `CODENESS_CONFIG_DIR`, which is what made
 /// `config::tests::model_resolves_from_every_settings_document_at_the_measured_precedence`
 /// and `save_global_config_backs_up_the_pre_write_bytes` fail under
-/// `cargo test --bin claudex` while passing alone.
+/// `cargo test --bin codeness` while passing alone.
 ///
 /// One static for the whole binary is the only shape that can work, because the
 /// resource is the process environment, not a value owned by any module.

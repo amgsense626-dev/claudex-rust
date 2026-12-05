@@ -96,10 +96,10 @@ fn server(replies: Vec<String>) -> (String, mpsc::Receiver<Vec<Value>>, thread::
 }
 
 fn cli(dir: &std::path::Path, url: &str, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .args([
             "--api-format",

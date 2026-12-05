@@ -880,7 +880,7 @@ mod tests {
             source,
             plugin_name: plugin_name.map(str::to_owned),
             status_message: status_message.map(str::to_owned),
-            path: PathBuf::from("E:/project/.claudex/hooks.json"),
+            path: PathBuf::from("E:/project/.codeness/hooks.json"),
         }
     }
 

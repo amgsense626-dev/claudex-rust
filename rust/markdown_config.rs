@@ -5,7 +5,7 @@
 //!
 //! The module is deliberately dependency-free (std only). `Cargo.toml` declares
 //! a binary and no library, so `tests/markdown_walk_fixture.rs` cannot
-//! `use claudex::…`; mounting this file with `#[path]` is how the fixture drives
+//! `use codeness::…`; mounting this file with `#[path]` is how the fixture drives
 //! the walked tree without copying its rules. That constraint is also why the
 //! tokenizer in [`parse_tool_list_from_cli`] exists as its own copy of
 //! `permissions::parse_tool_list_from_cli` (`rust/permissions.rs:1419`,
@@ -31,7 +31,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 /// `CLAUDE_CONFIG_DIRECTORIES` (`markdownConfigLoader.ts:29-36`): the
-/// subdirectories a `.claude` (or `.claudex`) directory may carry. Legacy
+/// subdirectories a `.claude` (or `.codeness`) directory may carry. Legacy
 /// appends `templates` behind `feature('TEMPLATES')`; this reconstructed build
 /// has no bundler feature flags and no ported loader reads a `templates`
 /// directory, so the unconditional five are the whole list.
@@ -413,7 +413,7 @@ pub fn get_project_dirs_up_to_home_in(
 }
 
 /// The ancestor walk grouped by directory, so an owner that gives one
-/// generation precedence over another (this port's `.claudex` before `.claude`)
+/// generation precedence over another (this port's `.codeness` before `.claude`)
 /// can keep the generations together and reverse whole ancestors if its dedupe
 /// rule needs shallowest-first.
 pub fn project_subdir_groups(
@@ -481,7 +481,7 @@ pub fn project_subdir_groups(
 /// does not stat it — `loadMarkdownFiles` of a missing directory yields [] —
 /// so a nonexistent main copy is harmless.
 ///
-/// The check is per generation so this port's `.claudex` and legacy's `.claude`
+/// The check is per generation so this port's `.codeness` and legacy's `.claude`
 /// can each fall back independently (legacy has only `.claude`).
 fn append_worktree_fallback(
     generations: &[&str],
@@ -521,7 +521,7 @@ fn append_worktree_fallback(
 }
 
 /// [`get_project_dirs_up_to_home`] for the generations this port reads: the
-/// legacy `.claude` name and the Rust-native `.claudex`, in precedence order.
+/// legacy `.claude` name and the Rust-native `.codeness`, in precedence order.
 pub fn project_dirs_with_subdir(
     generations: &[&str],
     subdir: &str,
@@ -546,7 +546,7 @@ pub enum MarkdownSource {
     /// `getManagedFilePath()/.claude/<subdir>`, always loaded.
     Managed,
     /// `getClaudeConfigHomeDir()/<subdir>` plus this port's `.claude` /
-    /// `.claudex` compatibility roots, gated on `userSettings`.
+    /// `.codeness` compatibility roots, gated on `userSettings`.
     User,
     /// The ancestor walk, gated on `projectSettings`.
     Project,
@@ -591,7 +591,7 @@ impl MarkdownSourceGates {
 /// The names follow legacy: [`legacy_home`](Self::legacy_home) is
 /// `getClaudeConfigHomeDir()` (`$CLAUDE_CONFIG_DIR`, else `~/.doge`), and
 /// [`managed_base`](Self::managed_base) is `getManagedFilePath()`. The
-/// [`rust_home`](Self::rust_home) field is this port's `~/.claudex` extension,
+/// [`rust_home`](Self::rust_home) field is this port's `~/.codeness` extension,
 /// which legacy does not have.
 #[derive(Clone, Copy, Debug)]
 pub struct MarkdownRootInputs<'a> {
@@ -610,14 +610,14 @@ pub struct MarkdownRootInputs<'a> {
 /// combine order (`markdownConfigLoader.ts:337-378`):
 ///
 /// 1. managed — `<managed>/.claude/<subdir>`, first and always;
-/// 2. user — this port's `~/.claudex/<subdir>` first (the same precedence
-///    `.claudex` has at project level, and the order `skills::skill_roots_for`
-///    already uses), then `~/.claudex/.claude/<subdir>`, then legacy's single
-///    `getClaudeConfigHomeDir()/<subdir>`, then the `~/.claude` and `~/.claudex`
+/// 2. user — this port's `~/.codeness/<subdir>` first (the same precedence
+///    `.codeness` has at project level, and the order `skills::skill_roots_for`
+///    already uses), then `~/.codeness/.claude/<subdir>`, then legacy's single
+///    `getClaudeConfigHomeDir()/<subdir>`, then the `~/.claude` and `~/.codeness`
 ///    compatibility generations under the filesystem home.
 ///
-/// Duplicate paths are removed first-wins, so a default `CLAUDEX_CONFIG_DIR`
-/// that resolves to `~/.claudex` does not occupy two precedence slots.
+/// Duplicate paths are removed first-wins, so a default `CODENESS_CONFIG_DIR`
+/// that resolves to `~/.codeness` does not occupy two precedence slots.
 pub fn managed_and_user_roots(inputs: &MarkdownRootInputs<'_>) -> Vec<MarkdownRoot> {
     let mut roots = Vec::new();
     let mut seen: Vec<String> = Vec::new();

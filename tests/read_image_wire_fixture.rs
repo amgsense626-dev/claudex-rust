@@ -258,17 +258,17 @@ fn final_message(text: &str) -> Value {
 /// base contained under BOTH names because legacy's `managedEnv` deletes
 /// `ANTHROPIC_BASE_URL` alone.
 fn cli(work_dir: &Path, config_dir: &Path, base_url: &str, format: &str) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work_dir)
-        .env("CLAUDEX_CONFIG_DIR", config_dir)
+        .env("CODENESS_CONFIG_DIR", config_dir)
         .env("CLAUDE_CONFIG_DIR", config_dir.join("legacy"))
-        .env("CLAUDEX_API_KEY", "r57-imageblock-fixture-key")
+        .env("CODENESS_API_KEY", "r57-imageblock-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_MAX_RETRIES", "0")
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .env_remove("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS")
         .args([
@@ -287,7 +287,7 @@ fn cli(work_dir: &Path, config_dir: &Path, base_url: &str, format: &str) -> std:
             "--allowed-tools",
             "Read",
         ]);
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 /// The `tool_result` block for `id` in the follow-up request's messages.

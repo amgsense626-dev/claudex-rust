@@ -1129,6 +1129,7 @@ mod tests {
         // test can observe the other's stamp (the hash test's last assertion
         // compares the fallback against the current environment).
         let _serial = crate::test_support::process_env_guard();
+        let _github = crate::test_support::EnvGuard::remove(&["GITHUB_ACTIONS"]);
         let previous = session_preview_format();
         set_session_preview_format(PreviewFormat::for_session_cell(None, Some("sdk-cli")));
         let description = definition().description;
@@ -1176,6 +1177,7 @@ mod tests {
         let _restore = crate::test_support::EnvGuard::remove(&[
             "CLAUDE_CODE_QUESTION_PREVIEW_FORMAT",
             "CLAUDE_CODE_ASK_USER_QUESTION_PREVIEW_FORMAT",
+            "GITHUB_ACTIONS",
         ]);
         use sha2::Digest;
         fn hex(text: &str) -> String {

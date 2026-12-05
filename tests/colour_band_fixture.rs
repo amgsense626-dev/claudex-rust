@@ -4,7 +4,7 @@
 //! ## Why this file is structural, and where the bytes are
 //!
 //! `Cargo.toml` declares a `[[bin]]` with no `[lib]`, so an integration test cannot
-//! `use claudex::tty::…` to drive a band — the same structural fact
+//! `use codeness::tty::…` to drive a band — the same structural fact
 //! `tests/collapse_wiring_fixture.rs:6` records for its own subject. So the split:
 //!
 //! ```text

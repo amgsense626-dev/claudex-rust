@@ -54,7 +54,7 @@ pub enum SkillSource {
     /// `'userSettings'`.
     #[serde(rename = "userSettings")]
     UserSettings,
-    /// A `.claude/skills` (or `.claudex/skills`) directory at or above the
+    /// A `.claude/skills` (or `.codeness/skills`) directory at or above the
     /// session cwd. Legacy `'projectSettings'`.
     #[serde(rename = "projectSettings")]
     ProjectSettings,
@@ -1826,7 +1826,7 @@ pub struct SkillPanelGroup {
     /// (`getSkillsPath`, `loadSkillsDir.ts:78-94` — which hard-codes the legacy
     /// fork's literal `.doge/…`); this panel reports the directories actually
     /// scanned instead, because the Rust roots include generations legacy's
-    /// label function never names (`.claudex`, the config-home override) and a
+    /// label function never names (`.codeness`, the config-home override) and a
     /// `commands_DEPRECATED` row's group spans both directories.
     pub subtitle_roots: Vec<PathBuf>,
     pub skills: Vec<SkillPanelRow>,
@@ -1987,14 +1987,14 @@ pub(crate) fn collect_skill_panel_rows_with_roots(
         }
     }
     // Legacy `/commands/` entries — the `commands_DEPRECATED` arm. The command
-    // registry walks every project ancestor's `.claudex/commands` and
+    // registry walks every project ancestor's `.codeness/commands` and
     // `.claude/commands`, deepest first (`command_registry.rs:1396-1421`; its
     // `source` field is the `.md` file path), and legacy stamps them
     // project-scoped; user-scope command generations are not scanned by either
     // engine. A file from an ancestor keeps its own parent as the row's root
     // through the fallback below.
     let commands_roots = [
-        project.join(".claudex").join("commands"),
+        project.join(".codeness").join("commands"),
         project.join(".claude").join("commands"),
     ];
     for command in crate::command_registry::discover_commands(project) {
@@ -2075,11 +2075,11 @@ pub(crate) fn collect_skill_panel_rows_with_roots(
 }
 
 /// The plugin directory list for the panel — the same
-/// `.claudex/plugins`/`.claude/plugins` plus session dirs the command catalog
+/// `.codeness/plugins`/`.claude/plugins` plus session dirs the command catalog
 /// walks (`command_registry::plugin_directories`, which is private).
 fn plugin_panel_directories(project: &Path, plugin_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut directories = vec![
-        project.join(".claudex/plugins"),
+        project.join(".codeness/plugins"),
         project.join(".claude/plugins"),
     ];
     for directory in plugin_dirs {
@@ -2107,7 +2107,7 @@ pub fn render_skill_panel(groups: &[SkillPanelGroup]) -> String {
         if total == 1 { "skill" } else { "skills" }
     );
     if total == 0 {
-        out.push_str("Create skills in .claudex/skills/ or ~/.claudex/skills/\n");
+        out.push_str("Create skills in .codeness/skills/ or ~/.codeness/skills/\n");
         return out;
     }
     for group in groups {
@@ -2153,9 +2153,9 @@ pub fn skill_panel_for(project: &Path, plugin_dirs: &[PathBuf]) -> String {
 ///
 /// Legacy reads project skills from exactly one generation:
 /// `getProjectDirsUpToHome('skills', cwd)` joins `current, '.claude', subdir`
-/// (`src/utils/markdownConfigLoader.ts:253`). `.claudex` is this port's own
+/// (`src/utils/markdownConfigLoader.ts:253`). `.codeness` is this port's own
 /// generation and is listed first so the Rust-native directory wins, matching
-/// the precedence `command_registry.rs` has always documented ("`.claudex` wins
+/// the precedence `command_registry.rs` has always documented ("`.codeness` wins
 /// over `.claude`", `rust/command_registry.rs:750`).
 ///
 /// `.doge` is deliberately **not** here. `getSkillsPath('projectSettings')`
@@ -2165,7 +2165,7 @@ pub fn skill_panel_for(project: &Path, plugin_dirs: &[PathBuf]) -> String {
 /// (`src/utils/skills/skillChangeDetector.ts:198`); the loader itself never
 /// reads a project-level `.doge/`. A root that no legacy loader reads is not
 /// something three Rust surfaces should disagree about — see `skill_roots_for`.
-const PROJECT_CONFIG_DIRS: [&str; 2] = [".claudex", ".claude"];
+const PROJECT_CONFIG_DIRS: [&str; 2] = [".codeness", ".claude"];
 
 /// Directory names probed under the filesystem home, **in addition to** the
 /// resolved config home, in precedence order.
@@ -2194,8 +2194,8 @@ const HOME_COMPAT_DIRS: [&str; 1] = [".claude"];
 pub struct SkillRootContext<'a> {
     /// The session's working directory — the bottom of the project walk.
     pub project: Option<&'a Path>,
-    /// `CLAUDEX_CONFIG_DIR` or `~/.claudex`: this CLI's own writable home.
-    pub claudex_home: Option<&'a Path>,
+    /// `CODENESS_CONFIG_DIR` or `~/.codeness`: this CLI's own writable home.
+    pub codeness_home: Option<&'a Path>,
     /// `CLAUDE_CONFIG_DIR` or `~/.doge`: legacy's `getClaudeConfigHomeDir()`,
     /// which is where its **one and only** user skills root points.
     pub config_home: Option<&'a Path>,
@@ -2364,8 +2364,8 @@ pub(crate) fn skill_roots_tagged_for(ctx: &SkillRootContext<'_>) -> Vec<SkillRoo
         }
     }
     // 2. User roots, in this order:
-    //    a) the Rust CLI's own home, so `~/.claudex/skills` wins the same way
-    //       `.claudex` wins at project level;
+    //    a) the Rust CLI's own home, so `~/.codeness/skills` wins the same way
+    //       `.codeness` wins at project level;
     //    b) `config_home`, which is legacy's single authoritative user root
     //       (`loadSkillsDir.ts:640` + `envUtils.ts:10`), i.e. `~/.doge/skills`
     //       by default and `$CLAUDE_CONFIG_DIR/skills` when set;
@@ -2375,8 +2375,8 @@ pub(crate) fn skill_roots_tagged_for(ctx: &SkillRootContext<'_>) -> Vec<SkillRoo
         loaded_from: SkillLoadedFrom::Skills,
         source: SkillSource::UserSettings,
     };
-    if let Some(claudex_home) = ctx.claudex_home {
-        roots.push(claudex_home.join("skills"), user_provenance);
+    if let Some(codeness_home) = ctx.codeness_home {
+        roots.push(codeness_home.join("skills"), user_provenance);
     }
     if let Some(config_home) = ctx.config_home {
         roots.push(config_home.join("skills"), user_provenance);
@@ -2441,7 +2441,7 @@ pub(crate) fn skill_roots_tagged(project: &Path) -> Vec<SkillRoot> {
 }
 
 /// Build the [`SkillRootContext`] from the process environment and run `f`
-/// against it. One place resolves `CLAUDEX_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` /
+/// against it. One place resolves `CODENESS_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` /
 /// the managed dir / the git boundary so the tagged and untagged root lists
 /// cannot drift apart.
 fn with_root_context<T>(project: &Path, f: impl FnOnce(&SkillRootContext<'_>) -> T) -> T {
@@ -2451,8 +2451,8 @@ fn with_root_context<T>(project: &Path, f: impl FnOnce(&SkillRootContext<'_>) ->
             .map(PathBuf::from)
     };
     let home = crate::config::home_dir();
-    let claudex_home =
-        env_home("CLAUDEX_CONFIG_DIR").or_else(|| home.as_ref().map(|h| h.join(".claudex")));
+    let codeness_home =
+        env_home("CODENESS_CONFIG_DIR").or_else(|| home.as_ref().map(|h| h.join(".codeness")));
     let config_home =
         env_home("CLAUDE_CONFIG_DIR").or_else(|| home.as_ref().map(|h| h.join(".doge")));
     let managed_dir = crate::config::managed_settings_dir();
@@ -2464,7 +2464,7 @@ fn with_root_context<T>(project: &Path, f: impl FnOnce(&SkillRootContext<'_>) ->
     );
     let ctx = SkillRootContext {
         project: Some(project),
-        claudex_home: claudex_home.as_deref(),
+        codeness_home: codeness_home.as_deref(),
         config_home: config_home.as_deref(),
         home: home.as_deref(),
         managed_dir: Some(&managed_dir),
@@ -2946,10 +2946,10 @@ fn diff_skill_tree(
 /// `commands`, and `<add-dir>/.claude/skills`. The same five shapes are kept,
 /// with this tree's generation names added:
 ///
-/// * `claudex_home` (`~/.claudex`) is a real loader root here
+/// * `codeness_home` (`~/.codeness`) is a real loader root here
 ///   ([`skill_roots_tagged_for`] rule 2a), so a file added there must wake the
 ///   same reload.
-/// * Project roots are read from [`PROJECT_CONFIG_DIRS`] (`.claudex` then
+/// * Project roots are read from [`PROJECT_CONFIG_DIRS`] (`.codeness` then
 ///   `.claude`), the two generations [`skill_roots_for`] walks.
 /// * Project `.doge/skills` is deliberately **absent**: legacy's watcher
 ///   watches it, but no legacy loader reads a project `.doge/` (see the
@@ -2973,7 +2973,7 @@ pub fn skill_watch_paths_for(ctx: &SkillRootContext<'_>, additional: &[PathBuf])
             paths.push(path);
         }
     };
-    if let Some(home) = ctx.claudex_home {
+    if let Some(home) = ctx.codeness_home {
         push(home.join("skills"));
         push(home.join("commands"));
     }
@@ -3295,7 +3295,7 @@ pub fn get_bundled_skills_root() -> PathBuf {
             .map(|duration| duration.as_nanos())
             .unwrap_or_default();
         std::env::temp_dir().join(format!(
-            "claudex-bundled-skills-{}-{nonce}",
+            "codeness-bundled-skills-{}-{nonce}",
             std::process::id()
         ))
     })
@@ -3482,7 +3482,7 @@ pub fn skill_tool_commands(project: &Path) -> Vec<SkillListingEntry> {
 /// resolved directories in — [`crate::plugins::active_plugin_dirs`] at startup,
 /// `--plugin-dir` and the installed/enabled set included.
 ///
-/// The project-local `.claudex/plugins` and `.claude/plugins` roots are searched
+/// The project-local `.codeness/plugins` and `.claude/plugins` roots are searched
 /// either way ([`plugin_panel_directories`]), so an empty list is "no session or
 /// user plugins", not "no plugins". Plugin skills keep the panel's qualified
 /// identity (`<plugin>:<skill>`), are deduped against every earlier entry by that
@@ -4706,7 +4706,7 @@ pub fn bundled_definitions() -> Vec<BundledDefinition> {
         BundledDefinition {
             skill: BundledSkill {
                 name: "keybindings-help",
-                description: "Use when the user wants to customize keyboard shortcuts, rebind keys, add chord bindings, or modify ~/.claudex/keybindings.json. Examples: \"rebind ctrl+s\", \"add a chord shortcut\", \"change the submit key\", \"customize keybindings\".",
+                description: "Use when the user wants to customize keyboard shortcuts, rebind keys, add chord bindings, or modify ~/.codeness/keybindings.json. Examples: \"rebind ctrl+s\", \"add a chord shortcut\", \"change the submit key\", \"customize keybindings\".",
                 argument_hint: None,
                 allowed_tools: &["Read"],
                 user_invocable: false,
@@ -5255,7 +5255,7 @@ fn render_stuck(arguments: &str) -> String {
 /// debug-log facility, so the legacy no-log branch is used.
 fn render_debug(arguments: &str) -> String {
     const DEFAULT_DEBUG_LINES_READ: usize = 20;
-    let home = crate::hooks::claudex_config_home();
+    let home = crate::hooks::codeness_config_home();
     let debug_log_path = home
         .as_ref()
         .map(|home| {
@@ -5264,8 +5264,8 @@ fn render_debug(arguments: &str) -> String {
                 .display()
                 .to_string()
         })
-        .unwrap_or_else(|| "~/.claudex/debug/<session>.txt".to_owned());
-    let settings_root = home.unwrap_or_else(|| PathBuf::from("~/.claudex"));
+        .unwrap_or_else(|| "~/.codeness/debug/<session>.txt".to_owned());
+    let settings_root = home.unwrap_or_else(|| PathBuf::from("~/.codeness"));
     let cwd = std::env::current_dir().unwrap_or_default();
     let just_enabled_section = format!(
         "\n## Debug Logging Just Enabled\n\nDebug logging was OFF for this session until now. Nothing prior to this /debug invocation was captured.\n\nTell the user that debug logging is now active at `{debug_log_path}`, ask them to reproduce the issue, then re-read the log. If they can't reproduce, they can also restart with `claude --debug` to capture logs from startup.\n"
@@ -5278,8 +5278,8 @@ fn render_debug(arguments: &str) -> String {
     format!(
         "# Debug Skill\n\nHelp the user debug an issue they're encountering in this current Claude Code session.\n{just_enabled_section}\n## Session Debug Log\n\nThe debug log for the current session is at: `{debug_log_path}`\n\nNo debug log exists yet — logging was just enabled.\n\nFor additional context, grep for [ERROR] and [WARN] lines across the full file.\n\n## Issue Description\n\n{issue}\n\n## Settings\n\nRemember that settings are in:\n* user - {user}\n* project - {project}\n* local - {local}\n\n## Instructions\n\n1. Review the user's issue description\n2. The last {DEFAULT_DEBUG_LINES_READ} lines show the debug file format. Look for [ERROR] and [WARN] entries, stack traces, and failure patterns across the file\n3. Consider launching the claude-code-guide subagent to understand the relevant Claude Code features\n4. Explain what you found in plain language\n5. Suggest concrete fixes or next steps\n",
         user = settings_root.join("settings.json").display(),
-        project = cwd.join(".claudex/settings.json").display(),
-        local = cwd.join(".claudex/settings.local.json").display(),
+        project = cwd.join(".codeness/settings.json").display(),
+        local = cwd.join(".codeness/settings.local.json").display(),
     )
 }
 
@@ -5395,8 +5395,8 @@ You will use the AskUserQuestion to understand what the user wants to automate. 
 - If you think the skill will require arguments, suggest arguments based on what you observed. Make sure you understand what someone would need to provide.
 - If it's not clear, ask if this skill should run inline (in the current conversation) or forked (as a sub-agent with its own context). Forked is better for self-contained tasks that don't need mid-process user input; inline is better when the user wants to steer mid-process.
 - Ask where the skill should be saved. Suggest a default based on context (repo-specific workflows → repo, cross-repo personal workflows → user). Options:
-  - **This repo** (`.claudex/skills/<name>/SKILL.md`) — for workflows specific to this project
-  - **Personal** (`~/.claudex/skills/<name>/SKILL.md`) — follows you across all repos
+  - **This repo** (`.codeness/skills/<name>/SKILL.md`) — for workflows specific to this project
+  - **Personal** (`~/.codeness/skills/<name>/SKILL.md`) — follows you across all repos
 
 **Round 3: Breaking down each step**
 For each major step, if it's not glaringly obvious, ask:
@@ -5659,7 +5659,7 @@ fn render_claude_api(arguments: &str) -> String {
 /// `keybindings.ts:149-290`. GAP: the generated reserved-shortcut list and the
 /// contexts/actions tables come from `src/keybindings/*` source-of-truth arrays
 /// that are not ported; only the static sections are rendered.
-pub const KEYBINDINGS_INTRO: &str = "# Keybindings Skill\n\nCreate or modify `~/.claudex/keybindings.json` to customize keyboard shortcuts.\n\n## CRITICAL: Read Before Write\n\n**Always read `~/.claudex/keybindings.json` first** (it may not exist yet). Merge changes with existing bindings — never replace the entire file.\n\n- Use **Edit** tool for modifications to existing files\n- Use **Write** tool only if the file does not exist yet";
+pub const KEYBINDINGS_INTRO: &str = "# Keybindings Skill\n\nCreate or modify `~/.codeness/keybindings.json` to customize keyboard shortcuts.\n\n## CRITICAL: Read Before Write\n\n**Always read `~/.codeness/keybindings.json` first** (it may not exist yet). Merge changes with existing bindings — never replace the entire file.\n\n- Use **Edit** tool for modifications to existing files\n- Use **Write** tool only if the file does not exist yet";
 
 pub const KEYBINDINGS_KEYSTROKE_SYNTAX: &str = "## Keystroke Syntax\n\n**Modifiers** (combine with `+`):\n- `ctrl` (alias: `control`)\n- `alt` (aliases: `opt`, `option`) — note: `alt` and `meta` are identical in terminals\n- `shift`\n- `meta` (aliases: `cmd`, `command`)\n\n**Special keys**: `escape`/`esc`, `enter`/`return`, `tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`\n\n**Chords**: Space-separated keystrokes, e.g. `ctrl+k ctrl+s` (1-second timeout between keystrokes)\n\n**Examples**: `ctrl+shift+p`, `alt+enter`, `ctrl+k ctrl+n`";
 
@@ -5777,9 +5777,9 @@ Choose the appropriate file based on scope:
 
 | File | Scope | Git | Use For |
 |------|-------|-----|---------|
-| `~/.claudex/settings.json` | Global | N/A | Personal preferences for all projects |
-| `.claudex/settings.json` | Project | Commit | Team-wide hooks, permissions, plugins |
-| `.claudex/settings.local.json` | Project | Gitignore | Personal overrides for this project |
+| `~/.codeness/settings.json` | Global | N/A | Personal preferences for all projects |
+| `.codeness/settings.json` | Project | Commit | Team-wide hooks, permissions, plugins |
+| `.codeness/settings.local.json` | Project | Gitignore | Personal overrides for this project |
 
 Settings load in order: user → project → local (later overrides earlier).
 
@@ -5990,7 +5990,7 @@ Hooks can return JSON to control behavior:
       "matcher": "Bash",
       "hooks": [{
         "type": "command",
-        "command": "jq -r '.tool_input.command' >> ~/.claudex/bash-log.txt"
+        "command": "jq -r '.tool_input.command' >> ~/.codeness/bash-log.txt"
       }]
     }]
   }
@@ -6040,7 +6040,7 @@ Given an event, matcher, target file, and desired behavior, follow this flow. Ea
 
    Check exit code AND side effect (file actually formatted, test actually ran). If it fails you get a real error — fix (wrong package manager? tool not installed? jq path wrong?) and retest. Once it works, wrap with `2>/dev/null || true` (unless the user wants a blocking check).
 
-4. **Write the JSON.** Merge into the target file (schema shape in the "Hook Structure" section above). If this creates `.claudex/settings.local.json` for the first time, add it to .gitignore — the Write tool doesn't auto-gitignore it.
+4. **Write the JSON.** Merge into the target file (schema shape in the "Hook Structure" section above). If this creates `.codeness/settings.local.json` for the first time, add it to .gitignore — the Write tool doesn't auto-gitignore it.
 
 5. **Validate syntax + schema in one shot:**
 
@@ -6054,7 +6054,7 @@ Given an event, matcher, target file, and desired behavior, follow this flow. Ea
 
    **Always clean up** — revert the violation, strip the sentinel prefix — whether the proof passed or failed.
 
-   **If proof fails but pipe-test passed and `jq -e` passed**: the settings watcher isn't watching `.claudex/` — it only watches directories that had a settings file when this session started. The hook is written correctly. Tell the user to open `/hooks` once (reloads config) or restart — you can't do this yourself; `/hooks` is a user UI menu and opening it ends this turn.
+   **If proof fails but pipe-test passed and `jq -e` passed**: the settings watcher isn't watching `.codeness/` — it only watches directories that had a settings file when this session started. The hook is written correctly. Tell the user to open `/hooks` once (reloads config) or restart — you can't do this yourself; `/hooks` is a user UI menu and opening it ends this turn.
 
 7. **Handoff.** Tell the user the hook is live (or needs `/hooks`/restart per the watcher caveat). Point them at `/hooks` to review, edit, or disable it later. The UI only shows "Ran N hooks" if a hook errors or is slow — silent success is invisible by design.
 "#;
@@ -7221,14 +7221,14 @@ pub(crate) mod tests {
 
     fn root_ctx<'a>(
         project: &'a Path,
-        claudex: &'a Path,
+        codeness: &'a Path,
         config: &'a Path,
         home: &'a Path,
         managed: &'a Path,
     ) -> SkillRootContext<'a> {
         SkillRootContext {
             project: Some(project),
-            claudex_home: Some(claudex),
+            codeness_home: Some(codeness),
             config_home: Some(config),
             home: Some(home),
             managed_dir: Some(managed),
@@ -7244,13 +7244,13 @@ pub(crate) mod tests {
         // it, so the list is exactly legacy's source order:
         // `[managed, user, ...project, ...additional]` (loadSkillsDir.ts:717-723).
         let project = tempfile::tempdir().unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let ctx = root_ctx(
             project.path(),
-            claudex.path(),
+            codeness.path(),
             config.path(),
             home.path(),
             managed.path(),
@@ -7259,10 +7259,10 @@ pub(crate) mod tests {
             skill_roots_for(&ctx),
             vec![
                 managed.path().join(".claude").join("skills"),
-                claudex.path().join("skills"),
+                codeness.path().join("skills"),
                 config.path().join("skills"),
                 home.path().join(".claude").join("skills"),
-                project.path().join(".claudex").join("skills"),
+                project.path().join(".codeness").join("skills"),
                 project.path().join(".claude").join("skills"),
             ]
         );
@@ -7282,13 +7282,13 @@ pub(crate) mod tests {
             "---\ndescription: ghost\n---\nGhost\n",
         )
         .unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let mut ctx = root_ctx(
             &nested,
-            claudex.path(),
+            codeness.path(),
             config.path(),
             home.path(),
             managed.path(),
@@ -7313,17 +7313,17 @@ pub(crate) mod tests {
         // `getWatchablePaths` (`skillChangeDetector.ts:171-235`) watches the
         // user `skills`/`commands`, the project `skills`/`commands` and each
         // `<add-dir>/.claude/skills`. This port adds its own loader generations
-        // (`~/.claudex`, `.claudex`) and the session `skills` shape; it must
+        // (`~/.codeness`, `.codeness`) and the session `skills` shape; it must
         // not add project `.doge/`, which no loader reads.
         let project = tempfile::tempdir().unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let add_dir = tempfile::tempdir().unwrap();
         let ctx = root_ctx(
             project.path(),
-            claudex.path(),
+            codeness.path(),
             config.path(),
             home.path(),
             managed.path(),
@@ -7332,14 +7332,14 @@ pub(crate) mod tests {
         assert_eq!(
             paths,
             vec![
-                claudex.path().join("skills"),
-                claudex.path().join("commands"),
+                codeness.path().join("skills"),
+                codeness.path().join("commands"),
                 config.path().join("skills"),
                 config.path().join("commands"),
                 home.path().join(".claude").join("skills"),
                 home.path().join(".claude").join("commands"),
-                project.path().join(".claudex").join("skills"),
-                project.path().join(".claudex").join("commands"),
+                project.path().join(".codeness").join("skills"),
+                project.path().join(".codeness").join("commands"),
                 project.path().join(".claude").join("skills"),
                 project.path().join(".claude").join("commands"),
                 add_dir.path().join(".claude").join("skills"),
@@ -7357,13 +7357,13 @@ pub(crate) mod tests {
     #[test]
     fn an_aliased_add_dir_does_not_duplicate_the_project_watch_slot() {
         let project = tempfile::tempdir().unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let ctx = root_ctx(
             project.path(),
-            claudex.path(),
+            codeness.path(),
             config.path(),
             home.path(),
             managed.path(),
@@ -7621,12 +7621,12 @@ pub(crate) mod tests {
         let pkg = repo.join("crates").join("app");
         fs::create_dir_all(&pkg).unwrap();
         let crates = repo.join("crates");
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let mut ctx = root_ctx(
             &pkg,
-            claudex.path(),
+            codeness.path(),
             config.path(),
             home.path(),
             managed.path(),
@@ -7663,7 +7663,7 @@ pub(crate) mod tests {
         let home = tempfile::tempdir().unwrap();
         let project = home.path().join("proj");
         fs::create_dir_all(&project).unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         fs::create_dir_all(home.path().join(".doge/skills/stale")).unwrap();
@@ -7674,7 +7674,7 @@ pub(crate) mod tests {
         .unwrap();
         let ctx = root_ctx(
             &project,
-            claudex.path(),
+            codeness.path(),
             config.path(),
             home.path(),
             managed.path(),
@@ -7692,13 +7692,13 @@ pub(crate) mod tests {
         // `CLAUDE_CODE_DISABLE_POLICY_SKILLS` replaces the managed load with `[]`
         // (`loadSkillsDir.ts:686-688`).
         let project = tempfile::tempdir().unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let mut ctx = root_ctx(
             project.path(),
-            claudex.path(),
+            codeness.path(),
             config.path(),
             home.path(),
             managed.path(),
@@ -7717,12 +7717,12 @@ pub(crate) mod tests {
         let home = tempfile::tempdir().unwrap();
         let project = home.path().join("proj");
         fs::create_dir_all(&project).unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let collide = home.path().join(".claude");
         let ctx = root_ctx(
             &project,
-            claudex.path(),
+            codeness.path(),
             &collide,
             home.path(),
             managed.path(),
@@ -7742,7 +7742,7 @@ pub(crate) mod tests {
     #[test]
     fn an_aliased_root_keeps_its_first_precedence_slot() {
         let project = tempfile::tempdir().unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let managed = home
@@ -7751,7 +7751,7 @@ pub(crate) mod tests {
             .join(home.path().file_name().unwrap());
         let ctx = root_ctx(
             project.path(),
-            claudex.path(),
+            codeness.path(),
             config.path(),
             home.path(),
             &managed,
@@ -7792,13 +7792,13 @@ pub(crate) mod tests {
         // carries the root's index, so the winner is identified without
         // comparing paths (which `discover` canonicalizes to `\\?\` form).
         let project = tempfile::tempdir().unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let ctx = root_ctx(
             project.path(),
-            claudex.path(),
+            codeness.path(),
             config.path(),
             home.path(),
             managed.path(),
@@ -7837,10 +7837,10 @@ pub(crate) mod tests {
         assert_eq!(
             under_project,
             vec![
-                project.path().join(".claudex").join("skills"),
+                project.path().join(".codeness").join("skills"),
                 project.path().join(".claude").join("skills"),
             ],
-            "exactly the two project generations, `.claudex` first"
+            "exactly the two project generations, `.codeness` first"
         );
         // A `.doge` entry may only ever be the resolved user config home, never
         // a project-level generation.
@@ -8138,13 +8138,13 @@ pub(crate) mod tests {
     #[test]
     fn tagged_roots_carry_the_per_generation_source() {
         let project = tempfile::tempdir().unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let ctx = root_ctx(
             project.path(),
-            claudex.path(),
+            codeness.path(),
             config.path(),
             home.path(),
             managed.path(),
@@ -8164,7 +8164,7 @@ pub(crate) mod tests {
                 .find(|root| root.path == path)
                 .and_then(|root| root.provenance)
         };
-        // Order: managed, claudex-home, config-home, home/.claude, then the
+        // Order: managed, codeness-home, config-home, home/.claude, then the
         // project generations.
         assert_eq!(roots[0].path, managed.path().join(".claude").join("skills"));
         assert_eq!(
@@ -8172,7 +8172,7 @@ pub(crate) mod tests {
             Some(SkillSource::PolicySettings)
         );
         for path in [
-            claudex.path().join("skills"),
+            codeness.path().join("skills"),
             config.path().join("skills"),
             home.path().join(".claude").join("skills"),
         ] {
@@ -8183,7 +8183,7 @@ pub(crate) mod tests {
             );
         }
         for path in [
-            project.path().join(".claudex").join("skills"),
+            project.path().join(".codeness").join("skills"),
             project.path().join(".claude").join("skills"),
         ] {
             assert_eq!(
@@ -8212,7 +8212,7 @@ pub(crate) mod tests {
         let managed = tempfile::tempdir().unwrap();
         let ctx = SkillRootContext {
             project: Some(project.path()),
-            claudex_home: None,
+            codeness_home: None,
             config_home: None,
             home: None,
             managed_dir: Some(managed.path()),
@@ -8568,7 +8568,7 @@ pub(crate) mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let project = scratch.path().join("project");
         let user_root = scratch.path().join("user-skills");
-        let project_root = project.join(".claudex").join("skills");
+        let project_root = project.join(".codeness").join("skills");
         let plugin_parent = scratch.path().join("session-plugins");
         std::fs::create_dir_all(&project_root).unwrap();
         write_fixture_skill(&user_root, "user-audit", "User audit");
@@ -8649,7 +8649,7 @@ pub(crate) mod tests {
             )],
         );
         let roots = [panel_root(
-            &project.join(".claudex").join("skills"),
+            &project.join(".codeness").join("skills"),
             project_provenance(),
         )];
 
@@ -8675,17 +8675,17 @@ pub(crate) mod tests {
     }
 
     /// The same plugin reachable through two directories — the project's own
-    /// `.claudex/plugins` and a session `--plugin-dir` — contributes its skill
+    /// `.codeness/plugins` and a session `--plugin-dir` — contributes its skill
     /// once. The project copy wins because [`plugin_panel_directories`] lists
     /// the project scopes first, which is the panel's precedence.
     #[test]
     fn listing_dedupes_a_plugin_skill_reachable_through_two_directories() {
         let scratch = tempfile::tempdir().unwrap();
         let project = scratch.path().join("project");
-        std::fs::create_dir_all(project.join(".claudex").join("plugins")).unwrap();
+        std::fs::create_dir_all(project.join(".codeness").join("plugins")).unwrap();
         let session_parent = scratch.path().join("session-plugins");
         write_fixture_plugin(
-            &project.join(".claudex").join("plugins"),
+            &project.join(".codeness").join("plugins"),
             "demo",
             &[(
                 "review",
@@ -9150,9 +9150,9 @@ pub(crate) mod tests {
 
         let scratch = tempfile::tempdir().unwrap();
         let project = scratch.path().join("project");
-        std::fs::create_dir_all(project.join(".claudex").join("plugins")).unwrap();
+        std::fs::create_dir_all(project.join(".codeness").join("plugins")).unwrap();
         write_fixture_plugin(
-            &project.join(".claudex").join("plugins"),
+            &project.join(".codeness").join("plugins"),
             "demo",
             &[(
                 "review",
@@ -9257,7 +9257,7 @@ pub(crate) mod tests {
         // A project skill that collides with `mid-bundled`. It carries an
         // explicit description, so it is not the *filter* that keeps it out —
         // only the bundled-first dedupe can.
-        let project_root = project.join(".claudex").join("skills");
+        let project_root = project.join(".codeness").join("skills");
         let collision = project_root.join("mid-bundled");
         std::fs::create_dir_all(&collision).unwrap();
         std::fs::write(

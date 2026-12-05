@@ -1,9 +1,9 @@
-//! `claudex doctor` must name the settings documents it refused — and
+//! `codeness doctor` must name the settings documents it refused — and
 //! must be the ONLY surface on which that news appears.
 //!
 //! ## r83-doctor retarget (argv only; every assertion kept)
 //!
-//! This file used to drive `claudex doctor --details`. That flag had no legacy
+//! This file used to drive `codeness doctor --details`. That flag had no legacy
 //! counterpart — `grep -rn -- '--details' src/main.tsx src/commands/doctor/
 //! src/screens/Doctor.tsx` is empty and `program.command('doctor')`
 //! (`src/main.tsx:4352-4360`) declares no option at all — and lane r83-doctor
@@ -11,7 +11,7 @@
 //! at rc 1, so this fixture's `run()` helper called the command with an argument
 //! legacy's commander would have rejected.
 //!
-//! The retarget is argv ONLY: the helper now runs bare `claudex doctor`, which is
+//! The retarget is argv ONLY: the helper now runs bare `codeness doctor`, which is
 //! the surface legacy actually registers, and the mechanism under test is
 //! unchanged — `doctor_report` reaches `SandboxSettingsViews::read` at the same
 //! call site the old `doctor_details` did, and `report_sandbox_settings_refusals`
@@ -59,11 +59,11 @@
 //! `SandboxSettingsViews::read` has four production callers, so "print from inside
 //! `read`" is not a one-surface change:
 //!
-//!  1. `doctor_report` (reached from both `claudex doctor` and the `/doctor`
+//!  1. `doctor_report` (reached from both `codeness doctor` and the `/doctor`
 //!     slash command) — speaks now
 //!     (`a_refused_document_is_named_on_doctor_details`).
 //!   2. `sandbox_text_in` (`/sandbox`) — held shut.
-//!   3. `sandbox_description` (`/help`, and `claudex completion`) — held shut, and
+//!   3. `sandbox_description` (`/help`, and `codeness completion`) — held shut, and
 //!      this is the arm the binary can actually prove: `completion_entries` calls
 //!      `command_registry::builtin_description` for every builtin, `"sandbox"`
 //!      included (`command_registry.rs:107-108`), which calls `read`. That load
@@ -111,20 +111,20 @@ const BOGUS_FIELD_PATH: &str = "permissions.defaultMode";
 /// Run the binary with both config scopes pointed at fresh empty subdirectories of
 /// `dir`, and `NODE_ENV` removed.
 ///
-/// `SettingsPaths::resolve` reads `CLAUDEX_CONFIG_DIR` for the user scope and
+/// `SettingsPaths::resolve` reads `CODENESS_CONFIG_DIR` for the user scope and
 /// `CLAUDE_CONFIG_DIR` for the legacy scope, so an inherited value would silently
 /// add the developer's own settings — and their own validation errors — to every
 /// arm below, which would make the silent arms fail for reasons that have nothing
 /// to do with this fix. Same reasoning as `tests/settings_error_surfacing_fixture.rs`.
 fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("claudex-home"))
+        .env("CODENESS_CONFIG_DIR", dir.join("codeness-home"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-home"))
         .env_remove("NODE_ENV")
         .args(args);
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 /// A temp directory whose project `.claude/settings.json` contains `json`.
@@ -135,7 +135,7 @@ fn with_project_settings(json: &str) -> tempfile::TempDir {
     dir
 }
 
-/// `(stdout, stderr)` of a bare `claudex doctor` run, asserting the exit code.
+/// `(stdout, stderr)` of a bare `codeness doctor` run, asserting the exit code.
 ///
 /// The assert-success is the contract, not convenience: legacy's only rc-1 path for
 /// these errors is a *human choice* in the startup dialog
@@ -195,7 +195,7 @@ fn a_refused_document_is_named_on_doctor_details() {
     );
 }
 
-/// CONTROL — and the collision guard. `/sandbox` and `claudex completion` must gain
+/// CONTROL — and the collision guard. `/sandbox` and `codeness completion` must gain
 /// nothing from a refusal.
 ///
 /// With `/sandbox` hidden from human-facing advertisers (see
@@ -216,7 +216,7 @@ fn the_sandbox_and_completion_surfaces_stay_silent_about_a_refusal() {
 
     // NON-VACUITY, proved in this test rather than inherited from the one above.
     // `completion` and `doctor` are run by the same `run` helper — same cwd, same
-    // `CLAUDEX_CONFIG_DIR`/`CLAUDE_CONFIG_DIR` — so they resolve the same
+    // `CODENESS_CONFIG_DIR`/`CLAUDE_CONFIG_DIR` — so they resolve the same
     // `SettingsPaths` and `SandboxSettingsViews::read` performs the same load. If
     // this control says the document was NOT refused here, then the silent arm below
     // would be proving nothing about a refusal, and this test fails loudly instead of
@@ -233,12 +233,12 @@ fn the_sandbox_and_completion_surfaces_stay_silent_about_a_refusal() {
     let script = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(
-        script.contains("claudex"),
+        script.contains("codeness"),
         "completion stopped emitting a script: {script:?}"
     );
     assert!(
         stderr.is_empty(),
-        "`claudex completion` reaches SandboxSettingsViews::read via \
+        "`codeness completion` reaches SandboxSettingsViews::read via \
          builtin_description(\"sandbox\"), and reported the refusal from there. That \
          is the -p / /sandbox / /help blast radius SECFIX-NEXT-SITE.md §4 held back: \
          stderr was {stderr:?}"
@@ -270,7 +270,7 @@ fn a_valid_document_leaves_doctor_silent() {
     let dir = with_project_settings(r#"{"permissions":{"deny":["Read"]}}"#);
     let (report, stderr) = doctor(dir.path());
     assert!(
-        report.contains("Claudex doctor: Rust CLI core is available."),
+        report.contains("CodeNess doctor: Rust CLI core is available."),
         "doctor stopped reporting: {report:?}"
     );
     assert!(
@@ -302,7 +302,7 @@ fn an_unknown_top_level_key_earns_no_complaint_on_doctor() {
 ///
 /// A refusal changes what merged, not what doctor reports about. Two lines of the
 /// report echo the run's own paths (`working directory:` and `config directory:`,
-/// the latter from `CLAUDEX_CONFIG_DIR`), and the two arms run in different temp
+/// the latter from `CODENESS_CONFIG_DIR`), and the two arms run in different temp
 /// directories, so those two are normalised and EVERYTHING ELSE is compared exactly
 /// — including the sandbox lines, which on this host do not appear at all
 /// (`sandbox_doctor_section` returns `None` on an unsupported platform; cf.

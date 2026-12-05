@@ -865,7 +865,7 @@ mod std_spawn_tests {
     #[test]
     fn std_spawn_missing_program_is_an_error_string() {
         let error = match StdProcessSpawn.spawn(&ChildSpec {
-            exec_path: "claudex-definitely-not-a-real-program-xyz".to_owned(),
+            exec_path: "codeness-definitely-not-a-real-program-xyz".to_owned(),
             args: Vec::new(),
             cwd: String::new(),
             env: Default::default(),

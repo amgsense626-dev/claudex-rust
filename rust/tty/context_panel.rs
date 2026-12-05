@@ -723,9 +723,9 @@ mod tests {
 
     #[test]
     fn memory_paths_keep_the_original_case() {
-        let cwd = std::path::Path::new(r"E:\claudex\dogecode\doge-code-main");
+        let cwd = std::path::Path::new(r"E:\codeness\dogecode\doge-code-main");
         assert_eq!(
-            display_memory_path(r"E:\CLAUDEX\dogecode\doge-code-main\CLAUDE.md", cwd),
+            display_memory_path(r"E:\CODENESS\dogecode\doge-code-main\CLAUDE.md", cwd),
             "CLAUDE.md"
         );
         assert_eq!(

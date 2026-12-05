@@ -200,7 +200,7 @@ fn cli_for_model(
     flags: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
@@ -213,13 +213,13 @@ fn cli_for_model(
         .env("TMP", settings_root.join("tmp"))
         .env("TMPDIR", settings_root.join("tmp"))
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("CLAUDEX_CONFIG_DIR", settings_root.join("config"))
+        .env("CODENESS_CONFIG_DIR", settings_root.join("config"))
         .env("CLAUDE_CONFIG_DIR", settings_root.join("legacy"))
         .env("HOME", settings_root.join("home"))
         .env("USERPROFILE", settings_root.join("home"))
         .env("LOCALAPPDATA", settings_root.join("home"))
         .env("APPDATA", settings_root.join("home"))
-        .env("CLAUDEX_API_KEY", "fixture-only")
+        .env("CODENESS_API_KEY", "fixture-only")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
@@ -581,7 +581,7 @@ fn compatible_providers_get_the_selected_client_identity_and_no_cache_delimiter(
     for (_, body) in &requests[..2] {
         assert_eq!(body["model"], MODEL);
         let prompt = system_for(body);
-        assert!(prompt.starts_with("You are the coding agent in Claudex"));
+        assert!(prompt.starts_with("You are the coding agent in CodeNess"));
         assert!(prompt.contains(MODEL));
         assert!(prompt.contains("# Language\nAlways respond in French."));
         assert!(prompt.contains(&root.join("auto-memory").to_string_lossy()[..]));
@@ -593,7 +593,7 @@ fn compatible_providers_get_the_selected_client_identity_and_no_cache_delimiter(
         assert!(prompt.ends_with(SUFFIX));
     }
     let bare = system_for(&requests[2].1);
-    assert!(bare.starts_with("You are the coding agent in Claudex"));
+    assert!(bare.starts_with("You are the coding agent in CodeNess"));
     assert!(bare.contains(&format!("CWD: {}", root.display())));
     assert!(!bare.contains("# System"));
     assert_eq!(system_for(&requests[3].1), "exact replacement");
@@ -888,7 +888,7 @@ fn real_user_invocable_skill_enables_the_source_skill_guidance() {
     let root = dir.path();
     initialize(root, None, false);
     write(
-        &root.join(".claudex/skills/fixture-guide/SKILL.md"),
+        &root.join(".codeness/skills/fixture-guide/SKILL.md"),
         "---\nname: fixture-guide\ndescription: A user-invocable fixture skill\n---\nSKILL-GUIDE-FIXTURE.",
     );
     let (url, server) = provider(1);
@@ -926,7 +926,7 @@ fn model_invocable_hidden_skill_still_enables_source_skill_guidance() {
     let root = dir.path();
     initialize(root, None, false);
     write(
-        &root.join(".claudex/skills/hidden-fixture/SKILL.md"),
+        &root.join(".codeness/skills/hidden-fixture/SKILL.md"),
         "---\nname: hidden-fixture\ndescription: A model-invocable hidden fixture skill\nuser-invocable: false\n---\nHIDDEN-SKILL-FIXTURE.",
     );
     let (url, server) = provider(1);

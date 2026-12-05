@@ -1618,7 +1618,7 @@ pub fn sandbox_startup_decision_for_host(
 /// Kept here rather than inlined at the call site so `main.rs` holds one line of
 /// policy and this stays the single source of the bytes and the code. The exit is
 /// `std::process::exit(code)` on purpose, three alternatives rejected:
-/// - `return Err(..)` → `main.rs:92` prefixes it `claudex: {error:#}`, so the
+/// - `return Err(..)` → `main.rs:92` prefixes it `codeness: {error:#}`, so the
 ///   bytes no longer match legacy, and `main.rs:94` derives the code from
 ///   `requested_reason()`, making it hostage to whether a signal arrived.
 /// - `lifecycle` → `ShutdownReason` (`rust/lifecycle.rs:23-48`) is signal-only
@@ -2508,10 +2508,10 @@ mod tests {
 
     #[test]
     fn win32_resolve_table() {
-        let cwd = "E:\\agent\\claudex-loop";
+        let cwd = "E:\\agent\\codeness-loop";
         let f = |args: &[&str]| path_win32::resolve(args, cwd, true, None);
-        assert_eq!(f(&["a"]), "E:\\agent\\claudex-loop\\a");
-        assert_eq!(f(&["a", "b"]), "E:\\agent\\claudex-loop\\a\\b");
+        assert_eq!(f(&["a"]), "E:\\agent\\codeness-loop\\a");
+        assert_eq!(f(&["a", "b"]), "E:\\agent\\codeness-loop\\a\\b");
         assert_eq!(f(&["/x", "y"]), "E:\\x\\y");
         assert_eq!(f(&["C:\\", "a", ".."]), "C:\\");
         assert_eq!(f(&["D:\\x", "a"]), "D:\\x\\a");
@@ -2525,9 +2525,9 @@ mod tests {
             f(&["\\\\server\\share", "x\\..\\y"]),
             "\\\\server\\share\\y"
         );
-        assert_eq!(f(&[]), "E:\\agent\\claudex-loop");
-        assert_eq!(f(&["."]), "E:\\agent\\claudex-loop");
-        assert_eq!(f(&["", "x"]), "E:\\agent\\claudex-loop\\x");
+        assert_eq!(f(&[]), "E:\\agent\\codeness-loop");
+        assert_eq!(f(&["."]), "E:\\agent\\codeness-loop");
+        assert_eq!(f(&["", "x"]), "E:\\agent\\codeness-loop\\x");
         assert_eq!(f(&["..", "a"]), "E:\\agent\\a");
         assert_eq!(f(&["C:/x", "y"]), "C:\\x\\y");
         assert_eq!(f(&["/x"]), "E:\\x");
@@ -2555,11 +2555,11 @@ mod tests {
         assert_eq!(path_posix::join(&["..", "a"]), "../a");
         assert_eq!(path_posix::join(&["a", "..", "b"]), "b");
         assert_eq!(path_posix::join(&["//server", "share"]), "/server/share");
-        let cwd = "/agent/claudex-loop";
+        let cwd = "/agent/codeness-loop";
         assert_eq!(path_posix::resolve(&["/a", "b"], cwd), "/a/b");
         assert_eq!(path_posix::resolve(&["/a", "/b"], cwd), "/b");
-        assert_eq!(path_posix::resolve(&["a"], cwd), "/agent/claudex-loop/a");
-        assert_eq!(path_posix::resolve(&[""], cwd), "/agent/claudex-loop");
+        assert_eq!(path_posix::resolve(&["a"], cwd), "/agent/codeness-loop/a");
+        assert_eq!(path_posix::resolve(&[""], cwd), "/agent/codeness-loop");
         assert_eq!(path_posix::resolve(&["../x"], cwd), "/agent/x");
     }
 

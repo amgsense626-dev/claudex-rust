@@ -55,10 +55,10 @@
 //!
 //! ## Seam
 //!
-//! No lib target, so the tests run `CARGO_BIN_EXE_claudex`. Scratch lives under
+//! No lib target, so the tests run `CARGO_BIN_EXE_codeness`. Scratch lives under
 //! the crate's own `target/` (this host denies `tempfile::tempdir()` — see
 //! `tests/cli_lane_r80.rs:64-74`), with `HOME`, `USERPROFILE`,
-//! `CLAUDEX_CONFIG_DIR` and `CLAUDE_CONFIG_DIR` pinned inside it and every
+//! `CODENESS_CONFIG_DIR` and `CLAUDE_CONFIG_DIR` pinned inside it and every
 //! credential-like variable removed rather than blanked, so no case can read
 //! the operator's profile or reach a provider. The coloured-refusal ladder's
 //! inputs are removed too, because the refusal byte strings below are the plain
@@ -120,12 +120,12 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str], with_provider: bool) -> Observed {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
         for name in [
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
-            "CLAUDEX_BASE_URL",
+            "CODENESS_BASE_URL",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "OPENAI_API_KEY",
             "DOGE_API_KEY",
@@ -157,17 +157,17 @@ impl Fixture {
             "AGENT_NAME",
             // An inherited install directory would let `/install` write outside
             // the fixture; nothing here installs, but the pin must be explicit.
-            "CLAUDEX_INSTALL_DIR",
+            "CODENESS_INSTALL_DIR",
         ] {
             command.env_remove(name);
         }
         command
             .current_dir(self.project())
-            .env("CLAUDEX_CONFIG_DIR", self.root.join("config"))
+            .env("CODENESS_CONFIG_DIR", self.root.join("config"))
             .env("CLAUDE_CONFIG_DIR", self.root.join("legacy-home"))
             .env("HOME", self.root.join("home"))
             .env("USERPROFILE", self.root.join("home"))
-            .env("CLAUDEX_API_KEY", "fixture-key")
+            .env("CODENESS_API_KEY", "fixture-key")
             .stdin(Stdio::null());
         if with_provider {
             command.args([
@@ -182,7 +182,7 @@ impl Fixture {
         let output = command
             .args(args)
             .output()
-            .expect("the claudex binary under test runs");
+            .expect("the codeness binary under test runs");
         Observed {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -225,7 +225,7 @@ fn stderr_without_startup_notes(stderr: &str) -> String {
 //     occupies in the advertised slash catalog
 // ---------------------------------------------------------------------------
 
-/// `claudex install --help` is legacy's commander block for
+/// `codeness install --help` is legacy's commander block for
 /// `program.command('install [target]')` (`src/main.tsx:4401`): the usage
 /// grammar `[options] [target]`, the description naming the three accepted
 /// targets, and the `--force` switch. `rust/commands.rs:5633-5641` holds those
@@ -239,7 +239,7 @@ fn install_help_is_the_legacy_grammar() {
     assert_eq!(out.stderr, "", "help is stdout-only");
     let flat = flatten(&out.stdout);
     assert!(
-        flat.contains("Usage: claudex install [options] [target]"),
+        flat.contains("Usage: codeness install [options] [target]"),
         "the usage grammar is commander's, incl. the optional target: {flat}"
     );
     assert!(
@@ -331,7 +331,7 @@ fn install_refuses_a_pinned_version_at_the_missing_release_endpoint() {
 /// down at `rust/commands.rs:484-489` and pinned in
 /// `rust/command_registry.rs:3233-3237`; this test is the black-box half.
 #[test]
-fn install_is_advertised_as_the_recorded_claudex_extension() {
+fn install_is_advertised_as_the_recorded_codeness_extension() {
     let fixture = Fixture::new("install_listing");
     let out = fixture.print_run("/?");
 
@@ -366,9 +366,9 @@ fn install_is_advertised_as_the_recorded_claudex_extension() {
 /// found nothing, and it says where it looked.
 ///
 /// The scan roots are `rust/commands.rs:12531-12545`: the pinned config home's
-/// `ide` directory plus `~/.claudex/ide`, `~/.claude/ide`, `~/.doge/ide`. The
+/// `ide` directory plus `~/.codeness/ide`, `~/.claude/ide`, `~/.doge/ide`. The
 /// assertion names the pinned config root, so a build that read the operator's
-/// real profile instead of `CLAUDEX_CONFIG_DIR` would fail here.
+/// real profile instead of `CODENESS_CONFIG_DIR` would fail here.
 #[test]
 fn ide_reports_no_integrations_and_names_the_searched_directories() {
     let fixture = Fixture::new("ide_listing");
@@ -394,7 +394,7 @@ fn ide_reports_no_integrations_and_names_the_searched_directories() {
     let pinned = fixture.root.join("config").join("ide");
     assert!(
         out.stdout.contains(&pinned.display().to_string()),
-        "the pinned CLAUDEX_CONFIG_DIR/ide must be one of the roots \
+        "the pinned CODENESS_CONFIG_DIR/ide must be one of the roots \
          (`rust/commands.rs:12533-12535`); want {}, got {:?}",
         pinned.display(),
         out.stdout
@@ -436,11 +436,11 @@ fn ide_refuses_an_argument_outside_the_open_vocabulary() {
 
     assert_eq!(out.code, Some(1), "stdout={:?}", out.stdout);
     assert_eq!(out.stdout, "", "the refusal is stderr-only");
-    // Exact, not `contains`: the slash refusal is one `claudex:` line
+    // Exact, not `contains`: the slash refusal is one `codeness:` line
     // (`rust/main.rs:372-377`) and nothing else.
     assert_eq!(
         stderr_without_startup_notes(&out.stderr),
-        "claudex: usage: /ide [open] (unknown option --open)\n",
+        "codeness: usage: /ide [open] (unknown option --open)\n",
         "the refusal names the accepted vocabulary (`rust/commands.rs:12820`)"
     );
 }
@@ -549,7 +549,7 @@ fn plugin_update_help_advertises_the_four_update_scopes() {
     assert_eq!(out.stderr, "", "help is stdout-only");
     let flat = flatten(&out.stdout);
     assert!(
-        flat.contains("Usage: claudex plugin update [options] <plugin>"),
+        flat.contains("Usage: codeness plugin update [options] <plugin>"),
         "the verb's usage grammar (the program token is this CLI's): {flat}"
     );
     assert!(
@@ -569,7 +569,7 @@ fn plugin_update_help_advertises_the_four_update_scopes() {
     assert_eq!(install.code, Some(0), "stderr={:?}", install.stderr);
     let install_flat = flatten(&install.stdout);
     assert!(
-        install_flat.contains("Usage: claudex plugin install|i [options] <plugin>"),
+        install_flat.contains("Usage: codeness plugin install|i [options] <plugin>"),
         "install's usage carries commander's `name|alias` spelling \
          (`src/main.tsx:4215`, `rust/plugin_grammar.rs:288-293`): {install_flat}"
     );

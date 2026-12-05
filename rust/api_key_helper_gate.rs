@@ -43,7 +43,7 @@ use crate::auth::{ApiKeyHelperGate, ApiKeyHelperProvenance, ApiKeyHelperRequest}
 /// Injected because the real lookup needs the process cwd and the operator's
 /// global config file: [`crate::config::check_has_trust_dialog_accepted`] is
 /// the seam (the same one `main.rs`'s `persisted_trust_for_cwd` uses), but a
-/// gate that could only answer with the developer's own `~/.claudex` would be
+/// gate that could only answer with the developer's own `~/.codeness` would be
 /// untestable in the arms that matter — "trusted" and "never trusted" have to
 /// be assertable without writing to a home directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +73,7 @@ impl TrustState {
 /// bare `return` — no execution, no cache write, no error. Note the absence of
 /// a non-interactive term: this is the strict rule, and it is the one the port
 /// applies at its single credential site. A user-scope helper (the operator's
-/// own `~/.claudex/settings.json`) is never gated here, exactly as in legacy —
+/// own `~/.codeness/settings.json`) is never gated here, exactly as in legacy —
 /// only `projectSettings`/`localSettings`, the two files a cloned repository
 /// controls, are.
 pub fn prefetch_may_run(provenance: ApiKeyHelperProvenance, trust: &TrustState) -> bool {
@@ -117,15 +117,15 @@ impl ApiKeyHelperGate for ExecutorGate {
 /// The persisted-trust lookup for the process's current directory, through the
 /// same seam `main.rs`'s `persisted_trust_for_cwd` uses.
 ///
-/// Reads `~/.claudex/config.json` (the Rust native global config, where this
+/// Reads `~/.codeness/config.json` (the Rust native global config, where this
 /// port records acceptance) and walks the cwd's ancestors, so accepting trust
 /// for a repository root covers its subdirectories as legacy's
 /// `computeTrustDialogAccepted` does. A missing config file, an unreadable
 /// cwd, or an unresolvable home all answer `NOT_ACCEPTED` — fail-closed, which
 /// is the only safe default for a predicate that gates a spawn.
 pub fn persisted_trust_state(paths: &crate::config::SettingsPaths) -> TrustState {
-    let file = paths.claudex_home.join("config.json");
-    let backup = paths.claudex_home.join("backups");
+    let file = paths.codeness_home.join("config.json");
+    let backup = paths.codeness_home.join("backups");
     let global = crate::config::load_global_config(
         &file,
         &crate::config::default_global_config(),
@@ -418,17 +418,17 @@ mod corrupt_arm_tests {
     /// arm shrinks the assertion set visibly rather than silently.
     ///
     /// `native config.json` is its own arm because `files_for_source(User)` reads
-    /// THREE files for the user source (legacy home, `~/.claudex/config.json`,
-    /// `~/.claudex/settings.json`) and only the third is the settings-chain write
-    /// target -- the second is the file `claudex provider` owns, so it can be
+    /// THREE files for the user source (legacy home, `~/.codeness/config.json`,
+    /// `~/.codeness/settings.json`) and only the third is the settings-chain write
+    /// target -- the second is the file `codeness provider` owns, so it can be
     /// corrupt while the operator's own settings file is perfectly valid.
     fn arms() -> Vec<(&'static str, fn(&Arms, &str))> {
         vec![
             ("native user settings", |arms: &Arms, text: &str| {
-                arms.write(&arms.claudex, "settings.json", text);
+                arms.write(&arms.codeness, "settings.json", text);
             }),
             ("native config.json", |arms: &Arms, text: &str| {
-                arms.write(&arms.claudex, "config.json", text);
+                arms.write(&arms.codeness, "config.json", text);
             }),
             ("legacy home settings", |arms: &Arms, text: &str| {
                 arms.write(&arms.legacy, "settings.json", text);
@@ -450,10 +450,10 @@ mod corrupt_arm_tests {
         ]
     }
 
-    /// Private temp tree per case, so no test reads a developer's real `~/.claudex`
+    /// Private temp tree per case, so no test reads a developer's real `~/.codeness`
     /// or the machine's policy directory.
     struct Arms {
-        claudex: PathBuf,
+        codeness: PathBuf,
         legacy: PathBuf,
         work: PathBuf,
         managed: PathBuf,
@@ -468,13 +468,13 @@ mod corrupt_arm_tests {
                 let path = dir.path().to_path_buf();
                 (dir, path)
             };
-            let (t1, claudex) = made();
+            let (t1, codeness) = made();
             let (t2, legacy) = made();
             let (t3, work) = made();
             let (t4, managed) = made();
             let (t5, flag) = made();
             Self {
-                claudex,
+                codeness,
                 legacy,
                 work,
                 managed,
@@ -493,7 +493,7 @@ mod corrupt_arm_tests {
         }
 
         fn paths(&self) -> SettingsPaths {
-            SettingsPaths::from_parts(&self.claudex, &self.legacy, &self.work, &self.managed)
+            SettingsPaths::from_parts(&self.codeness, &self.legacy, &self.work, &self.managed)
         }
 
         fn paths_with_flag(&self) -> SettingsPaths {
@@ -665,7 +665,7 @@ mod corrupt_arm_tests {
                 // write target, so both are available as the stable layer.
                 match arm {
                     "managed policy file" => {
-                        arms.write(&arms.claudex, "settings.json", &valid_doc);
+                        arms.write(&arms.codeness, "settings.json", &valid_doc);
                     }
                     _ => {
                         arms.write(&arms.managed, "managed-settings.json", &valid_doc);
@@ -706,7 +706,7 @@ mod corrupt_arm_tests {
                 &corrupt_document(shape, ARMING_COMMAND),
             );
             arms.write(
-                &arms.claudex,
+                &arms.codeness,
                 "settings.json",
                 "{\"model\":\"no-helper-here\"}",
             );
@@ -746,7 +746,7 @@ mod corrupt_arm_tests {
             &corrupt_document("invalid-other-field", ARMING_COMMAND),
         );
         arms.write(
-            &arms.claudex,
+            &arms.codeness,
             "settings.json",
             &format!("{{\"apiKeyHelper\":\"{NATIVE}\"}}"),
         );
@@ -784,7 +784,7 @@ mod corrupt_arm_tests {
                 );
                 let arms = Arms::new();
                 write(&arms, &valid);
-                arms.write(&arms.claudex, "settings.json", &valid);
+                arms.write(&arms.codeness, "settings.json", &valid);
                 let repeated = configured_api_key_helper(
                     false,
                     &arms.paths_with_flag(),
@@ -842,7 +842,7 @@ mod corrupt_arm_tests {
         );
 
         let arms = Arms::new();
-        arms.write(&arms.claudex, "settings.json", &valid);
+        arms.write(&arms.codeness, "settings.json", &valid);
         assert_eq!(
             configured_api_key_helper_provenance(
                 false,
@@ -948,12 +948,12 @@ mod corrupt_arm_tests {
     fn an_unreadable_settings_file_arms_nothing_in_any_position() {
         let blockers: Vec<(&'static str, fn(&Arms))> = vec![
             ("native user settings", |arms: &Arms| {
-                std::fs::create_dir_all(&arms.claudex).unwrap();
-                std::fs::create_dir_all(arms.claudex.join("settings.json")).unwrap();
+                std::fs::create_dir_all(&arms.codeness).unwrap();
+                std::fs::create_dir_all(arms.codeness.join("settings.json")).unwrap();
             }),
             ("native config.json", |arms: &Arms| {
-                std::fs::create_dir_all(&arms.claudex).unwrap();
-                std::fs::create_dir_all(arms.claudex.join("config.json")).unwrap();
+                std::fs::create_dir_all(&arms.codeness).unwrap();
+                std::fs::create_dir_all(arms.codeness.join("config.json")).unwrap();
             }),
             ("legacy home settings", |arms: &Arms| {
                 std::fs::create_dir_all(&arms.legacy).unwrap();
@@ -978,9 +978,9 @@ mod corrupt_arm_tests {
             // by testing nothing.
             let blocked = match arm {
                 "native user settings" => {
-                    std::fs::read_to_string(arms.claudex.join("settings.json"))
+                    std::fs::read_to_string(arms.codeness.join("settings.json"))
                 }
-                "native config.json" => std::fs::read_to_string(arms.claudex.join("config.json")),
+                "native config.json" => std::fs::read_to_string(arms.codeness.join("config.json")),
                 "legacy home settings" => {
                     std::fs::read_to_string(arms.legacy.join("settings.json"))
                 }

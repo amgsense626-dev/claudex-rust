@@ -30,10 +30,10 @@
 //!
 //! This build therefore keeps the same reachable state — no fetch, no write —
 //! with two documented local stand-ins, one per direction:
-//! `CLAUDEX_SETTINGS_SYNC_UPLOAD=1` and `CLAUDEX_SETTINGS_SYNC_DOWNLOAD=1`.
+//! `CODENESS_SETTINGS_SYNC_UPLOAD=1` and `CODENESS_SETTINGS_SYNC_DOWNLOAD=1`.
 //! They have no legacy counterpart; they are the only way to open the ported
 //! capability in this restored build. The default is **closed**, which is
-//! exactly what the measured legacy literals say. `grep -r CLAUDEX_SETTINGS_SYNC
+//! exactly what the measured legacy literals say. `grep -r CODENESS_SETTINGS_SYNC
 //! src/` is empty.
 //!
 //! ## Deliberate no-ops in this port
@@ -72,10 +72,10 @@ pub const USER_MEMORY_KEY: &str = "~/.doge/CLAUDE.md";
 
 /// Local stand-in for `feature('UPLOAD_USER_SETTINGS')` + the GrowthBook
 /// `tengu_enable_settings_sync_push` leg. Default false, as measured.
-pub const UPLOAD_GATE_ENV: &str = "CLAUDEX_SETTINGS_SYNC_UPLOAD";
+pub const UPLOAD_GATE_ENV: &str = "CODENESS_SETTINGS_SYNC_UPLOAD";
 /// Local stand-in for `feature('DOWNLOAD_USER_SETTINGS')` + the GrowthBook
 /// `tengu_strap_foyer` leg. Default false, as measured.
-pub const DOWNLOAD_GATE_ENV: &str = "CLAUDEX_SETTINGS_SYNC_DOWNLOAD";
+pub const DOWNLOAD_GATE_ENV: &str = "CODENESS_SETTINGS_SYNC_DOWNLOAD";
 
 /// `SYNC_KEYS.projectSettings` (`types.ts:64-65`).
 pub fn project_settings_key(project_id: &str) -> String {
@@ -95,7 +95,7 @@ pub struct SettingsSyncGates {
 }
 
 impl SettingsSyncGates {
-    /// Production resolution: each `CLAUDEX_*` stand-in uses legacy
+    /// Production resolution: each `CODENESS_*` stand-in uses legacy
     /// `isEnvTruthy` semantics (only `1/true/yes/on`).
     pub fn from_env() -> Self {
         Self::resolve(|name| std::env::var(name).ok())

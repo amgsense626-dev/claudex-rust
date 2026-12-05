@@ -7,12 +7,12 @@ const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
-const LAUNCHER = path.join(ROOT, 'bin', 'claudex.cjs');
-const PACKAGED_BINARY = path.join(ROOT, 'target', 'release', 'claudex.exe');
-const PACKAGE_LAUNCHER = './bin/claudex.cjs';
-const PACKAGE_BINARY = 'target/release/claudex.exe';
+const LAUNCHER = path.join(ROOT, 'bin', 'codeness.cjs');
+const PACKAGED_BINARY = path.join(ROOT, 'target', 'release', 'codeness.exe');
+const PACKAGE_LAUNCHER = './bin/codeness.cjs';
+const PACKAGE_BINARY = 'target/release/codeness.exe';
 const PACKAGE_FILES = new Set([
-  'bin/claudex.cjs',
+  'bin/codeness.cjs',
   PACKAGE_BINARY,
   'README.md',
   'LICENSE',
@@ -51,10 +51,10 @@ function cargoMetadata() {
 function cargoPackage(metadata) {
   const manifest = path.resolve(ROOT, 'Cargo.toml');
   const pkg = metadata.packages.find(
-    candidate => candidate.name === 'claudex' && path.resolve(candidate.manifest_path) === manifest,
+    candidate => candidate.name === 'codeness' && path.resolve(candidate.manifest_path) === manifest,
   );
   if (!pkg) {
-    fail(`cargo metadata did not report the claudex package at ${manifest}`);
+    fail(`cargo metadata did not report the codeness package at ${manifest}`);
   }
   return pkg;
 }
@@ -77,14 +77,15 @@ function validateManifest(metadata) {
   if (!nodeMajor || Number(nodeMajor[1]) < 24) {
     fail('package.json must require Node 24 or newer');
   }
-  if (!manifest.bin || manifest.bin.claudex !== PACKAGE_LAUNCHER) {
-    fail(`package.json bin.claudex must point at ${PACKAGE_LAUNCHER}`);
+  if (!manifest.bin || manifest.bin.codeness !== PACKAGE_LAUNCHER) {
+    fail(`package.json bin.codeness must point at ${PACKAGE_LAUNCHER}`);
   }
   if (!Array.isArray(manifest.files)) {
     fail('package.json files must be an explicit array');
   }
   const files = manifest.files.map(normalizeManifestPath);
-  if (!files.includes(PACKAGE_LAUNCHER) || !files.includes(PACKAGE_BINARY)) {
+  const launcherFile = PACKAGE_LAUNCHER.replace(/^\.\//, '');
+  if (!files.includes(launcherFile) || !files.includes(PACKAGE_BINARY)) {
     fail(`package.json files must include ${PACKAGE_LAUNCHER} and ${PACKAGE_BINARY}`);
   }
   for (const file of files) {
@@ -98,10 +99,10 @@ function validateManifest(metadata) {
 
   const launcherBytes = fs.readFileSync(LAUNCHER);
   if (launcherBytes.includes(0x0d)) {
-    fail('bin/claudex.cjs contains CR bytes; npm pack must ship LF-only source');
+    fail('bin/codeness.cjs contains CR bytes; npm pack must ship LF-only source');
   }
   if (!launcherBytes.subarray(0, 20).equals(Buffer.from('#!/usr/bin/env node\n', 'latin1'))) {
-    fail('bin/claudex.cjs must start with a bare-LF node shebang');
+    fail('bin/codeness.cjs must start with a bare-LF node shebang');
   }
   const attributes = fs
     .readFileSync(path.join(ROOT, '.gitattributes'), 'utf8')
@@ -118,7 +119,7 @@ function validateManifest(metadata) {
 function buildRelease() {
   const result = spawnSync(
     'cargo',
-    ['build', '--locked', '--release', '--bin', 'claudex'],
+    ['build', '--locked', '--release', '--bin', 'codeness'],
     { cwd: ROOT, stdio: 'inherit', shell: false },
   );
   if (result.error) {
@@ -130,7 +131,7 @@ function buildRelease() {
 }
 
 function builtBinary(metadata) {
-  const source = path.join(metadata.target_directory, 'release', 'claudex.exe');
+  const source = path.join(metadata.target_directory, 'release', 'codeness.exe');
   let stat;
   try {
     stat = fs.statSync(source);
@@ -182,10 +183,10 @@ function verifyLauncher(binary) {
     fail('the packaged launcher is Windows-only');
   }
   ensureNode24();
-  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'claudex-package-'));
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'codeness-package-'));
   try {
-    const stagedLauncher = path.join(stage, 'bin', 'claudex.cjs');
-    const stagedBinary = path.join(stage, 'target', 'release', 'claudex.exe');
+    const stagedLauncher = path.join(stage, 'bin', 'codeness.cjs');
+    const stagedBinary = path.join(stage, 'target', 'release', 'codeness.exe');
     fs.mkdirSync(path.dirname(stagedLauncher), { recursive: true });
     fs.mkdirSync(path.dirname(stagedBinary), { recursive: true });
     fs.copyFileSync(LAUNCHER, stagedLauncher);
@@ -193,10 +194,10 @@ function verifyLauncher(binary) {
 
     const env = {
       ...process.env,
-      CLAUDEX_CONFIG_DIR: path.join(stage, 'config'),
+      CODENESS_CONFIG_DIR: path.join(stage, 'config'),
     };
-    delete env.CLAUDEX_BINARY;
-    delete env.CLAUDEX_NATIVE_BINARY;
+    delete env.CODENESS_BINARY;
+    delete env.CODENESS_NATIVE_BINARY;
 
     for (const args of [['--version'], ['--help'], ['--definitely-invalid-option']]) {
       const direct = runChecked(stagedBinary, args, { cwd: stage, env });
@@ -243,7 +244,7 @@ function parseArgs(argv) {
 function main() {
   const options = parseArgs(process.argv.slice(2));
   if (process.platform !== 'win32') {
-    fail('claudex packages are Windows-only');
+    fail('codeness packages are Windows-only');
   }
   if (!options.verifyOnly) {
     buildRelease();

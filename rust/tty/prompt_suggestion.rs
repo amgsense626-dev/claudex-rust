@@ -273,7 +273,7 @@ impl ApiSuggestionProvider {
         // Parsing the bare program name is how the rest of this repo builds a
         // default `Options` (see `cli_args` tests): flags come from the real
         // argv, everything else from env + settings files.
-        let options = crate::cli_args::Options::try_parse_from(["claudex"]).ok()?;
+        let options = crate::cli_args::Options::try_parse_from(["codeness"]).ok()?;
         let settings = crate::config::Settings::load(&options).ok()?;
         let client = match settings.provider {
             Some(kind) => crate::api::ApiClient::new_for_provider(settings, kind).ok()?,

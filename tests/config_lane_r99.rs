@@ -4,7 +4,7 @@
 //! `tests/config_lane_r80.rs` proved the Rust ladder one layer pair at a time but
 //! never ran the legacy TypeScript oracle next to it, so every row there is a
 //! reading of Rust alone (plus a source citation of legacy). This file closes
-//! that: for each row it runs the real `claudex` binary AND the real legacy
+//! that: for each row it runs the real `codeness` binary AND the real legacy
 //! resolver (`src/utils/settings/settings.ts` under bun) and asserts they name the
 //! same winner.
 //!
@@ -49,8 +49,8 @@
 //!
 //! ## Sandbox-safety
 //!
-//! Nothing touches `~/.claudex`, `~/.doge` or the real `%USERPROFILE%`: every run
-//! gets `CLAUDEX_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, `HOME`, `USERPROFILE`,
+//! Nothing touches `~/.codeness`, `~/.doge` or the real `%USERPROFILE%`: every run
+//! gets `CODENESS_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, `HOME`, `USERPROFILE`,
 //! `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP` inside a per-test directory, and the
 //! Rust child runs under `env_clear()`. The legacy probe runs from the main
 //! checkout (bun cannot read a file in a lane worktree on this host — EPERM, a
@@ -169,7 +169,7 @@ impl Provider {
     }
 }
 
-/// A hermetic `claudex` command rooted inside `dir`.
+/// A hermetic `codeness` command rooted inside `dir`.
 fn command(dir: &Path, address: &str) -> Command {
     for name in ["rust", "doge", "home", "proj", "tmp"] {
         fs::create_dir_all(dir.join(name)).expect("fixture dir");
@@ -199,7 +199,7 @@ fn command(dir: &Path, address: &str) -> Command {
         &json!({"customApiEndpoint": {"providers": []}}).to_string(),
     );
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
@@ -208,7 +208,7 @@ fn command(dir: &Path, address: &str) -> Command {
     }
     command
         .current_dir(dir.join("proj"))
-        .env("CLAUDEX_CONFIG_DIR", dir.join("rust"))
+        .env("CODENESS_CONFIG_DIR", dir.join("rust"))
         .env("CLAUDE_CONFIG_DIR", dir.join("doge"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
@@ -232,7 +232,7 @@ fn rust_model(dir: &Path, configure: impl FnOnce(&mut Command)) -> String {
     let (provider, address) = Provider::spawn();
     let mut child = command(dir, &address);
     configure(&mut child);
-    let output = child.output().expect("the claudex binary runs");
+    let output = child.output().expect("the codeness binary runs");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         output.status.success(),
@@ -264,9 +264,9 @@ fn legacy_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// The bun executable, from `CLAUDEX_LEGACY_BUN` or the pinned tree.
+/// The bun executable, from `CODENESS_LEGACY_BUN` or the pinned tree.
 fn bun_program() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("CLAUDEX_LEGACY_BUN") {
+    if let Some(value) = std::env::var_os("CODENESS_LEGACY_BUN") {
         let path = PathBuf::from(value);
         if path.is_file() {
             return Some(path);
@@ -595,7 +595,7 @@ fn managed_policy_outranks_local_on_both() {
 /// Permissions rules CONCATENATE across every source (`settingsMergeCustomizer`,
 /// `settings.ts:538-547`), so a `deny` rule in each of the four layers means the
 /// count is four on both sides — the merge must not drop a layer. Observed on the
-/// Rust side via `claudex permissions` (the merged chain, no provider needed) and
+/// Rust side via `codeness permissions` (the merged chain, no provider needed) and
 /// on the legacy side via the probe's merged `permissions.deny`.
 #[test]
 fn deny_rules_from_every_layer_merge_on_both() {
@@ -628,7 +628,7 @@ fn deny_rules_from_every_layer_merge_on_both() {
     if !dir.join("rust/config.json").is_file() {
         fs::write(dir.join("rust/config.json"), "{}").expect("native config");
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codeness"));
     child.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
@@ -639,7 +639,7 @@ fn deny_rules_from_every_layer_merge_on_both() {
         .current_dir(dir.join("proj"))
         .env("USER_TYPE", "ant")
         .env("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("rust"))
+        .env("CODENESS_CONFIG_DIR", dir.join("rust"))
         .env("CLAUDE_CONFIG_DIR", dir.join("doge"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"))
@@ -648,7 +648,7 @@ fn deny_rules_from_every_layer_merge_on_both() {
         .env("TEMP", dir.join("tmp"))
         .env("TMP", dir.join("tmp"))
         .arg("permissions");
-    let output = child.output().expect("the claudex binary runs");
+    let output = child.output().expect("the codeness binary runs");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let count: u32 = stdout
         .lines()
@@ -683,14 +683,14 @@ fn deny_rules_from_every_layer_merge_on_both() {
 // 4. Corruption recovery (verify, not re-implement)
 // ---------------------------------------------------------------------------
 //
-// A fifth row — an empty `CLAUDEX_CONFIG_DIR` falling back to `<home>/.claudex`
+// A fifth row — an empty `CODENESS_CONFIG_DIR` falling back to `<home>/.codeness`
 // — is NOT tested here, and the reason is a measurement, not an omission: the
-// fallback home is `dirs::home_dir()` (`config.rs:22-33`, `claudex_home` at
+// fallback home is `dirs::home_dir()` (`config.rs:22-33`, `codeness_home` at
 // `:1367`), which resolves the OS user profile (`SHGetKnownFolderPath`), not
 // `$HOME`/`$USERPROFILE`. No environment variable can pin it, so a binary test of
-// the fallback would read (and could write) the developer's REAL `~/.claudex`,
+// the fallback would read (and could write) the developer's REAL `~/.codeness`,
 // which this lane is forbidden to touch. The empty-value handling itself is in
-// `SettingsSource::from_option`/`claudex_home` and is unit-visible there; the
+// `SettingsSource::from_option`/`codeness_home` and is unit-visible there; the
 // observable binary behaviour is simply not reachable hermetically. Recorded
 // rather than faked.
 

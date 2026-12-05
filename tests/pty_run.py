@@ -1,7 +1,7 @@
 """Minimal ConPTY driver: run a child on a real Windows pseudo-console.
 
 Both fds given to the child are the ConPTY's, so `is_terminal()` (Rust) and
-`isatty()` are true for stdin AND stdout. This is what lets a `claudex -p` run
+`isatty()` are true for stdin AND stdout. This is what lets a `codeness -p` run
 reach the `can_prompt` arm in `rust/main.rs:11065` that the prompt-tool dispatch
 lives behind.
 

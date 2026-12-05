@@ -812,14 +812,21 @@ fn parse_rows(
             let lang = line.trim_start()[length..].trim();
             let ink = theme.and_then(|t| CodeInk::new(lang, t));
             // Chat path: show language label as a separate row for discoverability
-            if theme.is_some() && !lang.is_empty() {
+            if theme.is_some()
+                && let Some(lang) = code_ink::canonical_language(lang)
+            {
                 let label_style = theme
                     .and_then(|t| t.style("subtle"))
                     .unwrap_or_default()
                     .add_modifier(Modifier::ITALIC);
+                // A descriptive label is chrome, not content: on a narrow
+                // frame it must not wrap into a column of stray `┌`, `─`, and
+                // language letters. One truncated row keeps the opener's
+                // height stable for the live band and the committed view.
+                let label = super::truncate_to_width(&format!("┌─ {lang}"), terminal_width.max(1));
                 rows.push(StyledRow {
                     block: Block::Plain,
-                    spans: vec![Span::styled(format!("┌─ {}", lang), label_style)],
+                    spans: vec![Span::styled(label, label_style)],
                 });
             }
             index = fenced_body(&lines, index + 1, marker, length, ink.as_ref(), &mut rows);

@@ -3,7 +3,7 @@
 
 set -e
 
-echo "=== Claudex Performance Benchmark Suite ==="
+echo "=== CodeNess Performance Benchmark Suite ==="
 echo "Date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")"
 echo "Commit: $(git rev-parse HEAD 2>/dev/null || echo 'N/A')"
 echo "Rust: $(rustc --version)"
@@ -52,10 +52,10 @@ cargo bench --bench session_ops
 
 echo ""
 echo "=== 3. Command Response Time Benchmarks ==="
-if [ -f target/release/claudex.exe ]; then
-    BINARY="target/release/claudex.exe"
-elif [ -f target/release/claudex ]; then
-    BINARY="target/release/claudex"
+if [ -f target/release/codeness.exe ]; then
+    BINARY="target/release/codeness.exe"
+elif [ -f target/release/codeness ]; then
+    BINARY="target/release/codeness"
 else
     echo "Binary not found!"
     exit 1

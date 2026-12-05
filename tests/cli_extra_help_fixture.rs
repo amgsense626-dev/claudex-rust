@@ -50,7 +50,7 @@ const VERBS: [(&str, &str); 10] = [
 
 /// Each verb answers both flag spellings with its authored block on stdout at
 /// rc 0, where it previously printed clap's generic
-/// `Usage: claudex.exe <verb> [ARGS]...` stub.
+/// `Usage: codeness.exe <verb> [ARGS]...` stub.
 ///
 /// This is the gate for the `disable_help_flag = true` attributes on `Server`,
 /// `Ssh`, `Open`, `AutoMode`, `Up`, `Log`, `Error`, `Export`, `Task` and
@@ -69,12 +69,12 @@ fn ten_extra_verbs_print_authored_help_on_both_flag_spellings() {
             assert_eq!(
                 out.status.code(),
                 Some(0),
-                "`claudex {verb} {spelling}` exited {:?}, stderr={stderr:?}",
+                "`codeness {verb} {spelling}` exited {:?}, stderr={stderr:?}",
                 out.status.code()
             );
             assert_eq!(
                 stdout, wanted,
-                "`claudex {verb} {spelling}` printed the wrong bytes"
+                "`codeness {verb} {spelling}` printed the wrong bytes"
             );
             assert!(
                 !stdout.contains("[ARGS]..."),
@@ -82,14 +82,14 @@ fn ten_extra_verbs_print_authored_help_on_both_flag_spellings() {
             );
             assert!(
                 stderr.is_empty(),
-                "`claudex {verb} {spelling}` also wrote to stderr: {stderr:?}"
+                "`codeness {verb} {spelling}` also wrote to stderr: {stderr:?}"
             );
         }
     }
 }
 
 /// The `rollback` alias shares `up`'s variant, so it must share its bytes.
-/// Left to clap, the alias path would print `Usage: claudex.exe rollback
+/// Left to clap, the alias path would print `Usage: codeness.exe rollback
 /// [ARGS]...` while `up --help` printed the authored block -- the same split
 /// the `plugins` and `upgrade` aliases had to be fixed for.
 #[test]
@@ -115,15 +115,15 @@ fn rollback_alias_shares_up_help_bytes() {
 fn every_block_discloses_the_extension_and_mimics_no_legacy_wording() {
     for (verb, wanted) in VERBS {
         assert!(
-            wanted.contains("Claudex (Rust) extension"),
-            "`{verb}` help does not disclose that it is a Claudex extension: {wanted:?}"
+            wanted.contains("CodeNess (Rust) extension"),
+            "`{verb}` help does not disclose that it is a CodeNess extension: {wanted:?}"
         );
         assert!(
             !wanted.contains("Display help for command"),
             "`{verb}` help reuses commander's exact help-row wording: {wanted:?}"
         );
         assert!(
-            !wanted.contains("Usage: claudex-legacy"),
+            !wanted.contains("Usage: codeness-legacy"),
             "`{verb}` help claims the legacy program name it never ran: {wanted:?}"
         );
         assert!(
@@ -147,14 +147,14 @@ fn help_flag_anywhere_after_the_verb_prints_the_block() {
             assert_eq!(
                 out.status.code(),
                 Some(0),
-                "`claudex {}` exited {:?}, stderr={stderr:?}",
+                "`codeness {}` exited {:?}, stderr={stderr:?}",
                 argv.join(" "),
                 out.status.code()
             );
             assert_eq!(
                 stdout,
                 wanted,
-                "`claudex {}` did not print the pinned block",
+                "`codeness {}` did not print the pinned block",
                 argv.join(" ")
             );
         }
@@ -182,15 +182,15 @@ fn the_ten_verbs_keep_their_non_help_behaviour() {
             "bare `{verb}` lost its refusal: {stderr:?}"
         );
         assert!(
-            !String::from_utf8_lossy(&out.stdout).starts_with("Usage: claudex"),
+            !String::from_utf8_lossy(&out.stdout).starts_with("Usage: codeness"),
             "bare `{verb}` printed help instead of refusing"
         );
     }
 
     for (verb, needle) in [
-        ("server", "usage: claudex server"),
-        ("ssh", "usage: claudex ssh"),
-        ("open", "usage: claudex open"),
+        ("server", "usage: codeness server"),
+        ("ssh", "usage: codeness ssh"),
+        ("open", "usage: codeness open"),
     ] {
         let out = run(dir.path(), &[verb]);
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -212,7 +212,7 @@ fn the_ten_verbs_keep_their_non_help_behaviour() {
         "bare `auto-mode` must still exit 2"
     );
     assert!(
-        String::from_utf8_lossy(&auto_mode.stderr).contains("usage: claudex auto-mode"),
+        String::from_utf8_lossy(&auto_mode.stderr).contains("usage: codeness auto-mode"),
         "bare `auto-mode` lost its usage line: {:?}",
         String::from_utf8_lossy(&auto_mode.stderr)
     );
@@ -262,11 +262,11 @@ fn bare_help_word_still_refuses_rather_than_printing_help() {
         assert_ne!(
             out.status.code(),
             Some(0),
-            "`claudex {verb} help` was accepted; stdout={stdout:?}"
+            "`codeness {verb} help` was accepted; stdout={stdout:?}"
         );
         assert!(
-            !stdout.contains("Usage: claudex"),
-            "`claudex {verb} help` printed a help block instead of refusing: {stdout:?}"
+            !stdout.contains("Usage: codeness"),
+            "`codeness {verb} help` printed a help block instead of refusing: {stdout:?}"
         );
     }
 }
@@ -284,12 +284,12 @@ fn global_help_before_the_verb_does_not_print_a_subcommand_block() {
         assert_eq!(
             out.status.code(),
             Some(0),
-            "`claudex --help {verb}` must exit 0"
+            "`codeness --help {verb}` must exit 0"
         );
         for (block_verb, block) in VERBS {
             assert!(
                 !stdout.contains(block),
-                "`claudex --help {verb}` leaked the `{block_verb}` help block into the top-level help"
+                "`codeness --help {verb}` leaked the `{block_verb}` help block into the top-level help"
             );
         }
     }
@@ -324,7 +324,7 @@ fn four_verbs_still_bypass_the_help_renderer_pending_main_and_bootstrap() {
         "provider --help must exit 0"
     );
     assert!(
-        provider_stdout.starts_with("Usage: claudex provider"),
+        provider_stdout.starts_with("Usage: codeness provider"),
         "provider --help must be its real usage block, not clap's stub: {provider_stdout:?}"
     );
     assert!(
@@ -336,7 +336,7 @@ fn four_verbs_still_bypass_the_help_renderer_pending_main_and_bootstrap() {
     let compact_stdout = String::from_utf8_lossy(&compact.stdout).into_owned();
     assert_eq!(compact.status.code(), Some(0), "compact --help must exit 0");
     assert!(
-        compact_stdout.starts_with("Usage: claudex compact"),
+        compact_stdout.starts_with("Usage: codeness compact"),
         "compact --help must be its real usage block, not clap's stub: {compact_stdout:?}"
     );
     assert!(
@@ -352,12 +352,12 @@ fn four_verbs_still_bypass_the_help_renderer_pending_main_and_bootstrap() {
         assert_eq!(
             out.status.code(),
             Some(0),
-            "`claudex {verb} --help` must exit 0 with legacy help: stderr={:?}",
+            "`codeness {verb} --help` must exit 0 with legacy help: stderr={:?}",
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
             stdout.contains("Remote Control - Connect your local environment"),
-            "`claudex {verb} --help` missing legacy help: {stdout:?}"
+            "`codeness {verb} --help` missing legacy help: {stdout:?}"
         );
     }
 }
@@ -366,8 +366,8 @@ fn four_verbs_still_bypass_the_help_renderer_pending_main_and_bootstrap() {
 /// bootstrap fast-path spellings (`remote-control rc remote sync bridge`,
 /// `rust/bootstrap.rs:279-282`) render the bridge host's own help before clap
 /// ever parses, but `assistant` is NOT in that set, so it used to reach clap:
-/// measured, `claudex assistant --help` printed
-/// `Usage: claudex.exe remote-control [ARGS]...` — clap's stub, advertising an
+/// measured, `codeness assistant --help` printed
+/// `Usage: codeness.exe remote-control [ARGS]...` — clap's stub, advertising an
 /// `[ARGS]...` positional this verb does not honour. `disable_help_flag` on the
 /// variant now lets the token fall through: `dispatch_command` names the variant
 /// `remote-control` (`rust/commands.rs:558`), `subcommand_help_text` has no
@@ -386,16 +386,16 @@ fn assistant_alias_no_longer_prints_a_clap_stub() {
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(
-            !stdout.contains("[ARGS]...") && !stdout.contains("Usage: claudex.exe"),
-            "`claudex assistant {spelling}` still printed clap's stub: stdout={stdout:?}"
+            !stdout.contains("[ARGS]...") && !stdout.contains("Usage: codeness.exe"),
+            "`codeness assistant {spelling}` still printed clap's stub: stdout={stdout:?}"
         );
         assert!(
             stdout.is_empty(),
-            "`claudex assistant {spelling}` wrote the stub to stdout: {stdout:?}"
+            "`codeness assistant {spelling}` wrote the stub to stdout: {stdout:?}"
         );
         assert!(
-            stderr.contains("usage: claudex remote-control connect"),
-            "`claudex assistant {spelling}` lost the family usage: stderr={stderr:?}"
+            stderr.contains("usage: codeness remote-control connect"),
+            "`codeness assistant {spelling}` lost the family usage: stderr={stderr:?}"
         );
     }
 
@@ -407,26 +407,26 @@ fn assistant_alias_no_longer_prints_a_clap_stub() {
         assert_eq!(
             out.status.code(),
             Some(0),
-            "`claudex {verb} --help` must exit 0, stderr={:?}",
+            "`codeness {verb} --help` must exit 0, stderr={:?}",
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
             stdout.contains("Remote Control - Connect your local environment"),
-            "`claudex {verb} --help` lost the bridge host help: {stdout:?}"
+            "`codeness {verb} --help` lost the bridge host help: {stdout:?}"
         );
     }
 }
 
 fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-absent"))
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
         .env_remove("NODE_ENV")
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 // Mirrors of the `rust/commands.rs` blocks, written with explicit `\n` escapes
@@ -434,14 +434,14 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
 // impossible: it has to be changed in both places deliberately.
 
 const SERVER_HELP: &str = concat!(
-    "Usage: claudex server create <URL> [--auth-token TOKEN] [--cwd PATH]\n",
+    "Usage: codeness server create <URL> [--auth-token TOKEN] [--cwd PATH]\n",
     "                               [--dangerously-skip-permissions]\n",
-    "       claudex server connect <WS_URL|cc+unix://SOCKET|SESSION_ID> <PROMPT>\n",
+    "       codeness server connect <WS_URL|cc+unix://SOCKET|SESSION_ID> <PROMPT>\n",
     "                              [--auth-token TOKEN] [--dangerously-skip-permissions]\n",
-    "       claudex server list\n",
-    "       claudex server forget <SESSION_ID>\n",
+    "       codeness server list\n",
+    "       codeness server forget <SESSION_ID>\n",
     "\n",
-    "Manage direct-connect sessions against a claudex server (rust/commands.rs,\n",
+    "Manage direct-connect sessions against a codeness server (rust/commands.rs,\n",
     "server_command). `create` POSTs to <URL>/sessions, requires an http(s) URL with\n",
     "no embedded credentials and an existing --cwd directory (default: the current\n",
     "directory), and records the returned session_id/ws_url in the local server\n",
@@ -454,19 +454,19 @@ const SERVER_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: the legacy build used for parity\n",
-    "does not register `server` -- `claudex-legacy server --help` answers the\n",
+    "This subcommand is a CodeNess (Rust) extension: the legacy build used for parity\n",
+    "does not register `server` -- `codeness-legacy server --help` answers the\n",
     "top-level help (8491 bytes, measured). This text describes the Rust implementation.\n",
 );
 
 const SSH_HELP: &str = concat!(
-    "Usage: claudex ssh <HOST> [DIR] -p <PROMPT> [--model MODEL]\n",
+    "Usage: codeness ssh <HOST> [DIR] -p <PROMPT> [--model MODEL]\n",
     "       [--resume VALUE] [--permission-mode MODE] [--continue|-c]\n",
     "       [--dangerously-skip-permissions]\n",
     "\n",
-    "Run `claudex -p PROMPT` on HOST through the system ssh client\n",
+    "Run `codeness -p PROMPT` on HOST through the system ssh client\n",
     "(rust/commands.rs, ssh_command), optionally after `cd DIR`. --model, --resume\n",
-    "and --permission-mode are forwarded to the remote claudex together with\n",
+    "and --permission-mode are forwarded to the remote codeness together with\n",
     "--continue/-c and --dangerously-skip-permissions. HOST and DIR are validated\n",
     "before the spawn: HOST may not contain whitespace, quotes, or control\n",
     "characters, and DIR must be nonempty and NUL-free. Interactive ssh mode is not\n",
@@ -475,13 +475,13 @@ const SSH_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: the legacy build used for parity\n",
-    "does not register `ssh` -- `claudex-legacy ssh --help` answers the top-level\n",
+    "This subcommand is a CodeNess (Rust) extension: the legacy build used for parity\n",
+    "does not register `ssh` -- `codeness-legacy ssh --help` answers the top-level\n",
     "help (8491 bytes, measured). This text describes the Rust implementation.\n",
 );
 
 const OPEN_HELP: &str = concat!(
-    "Usage: claudex open <cc://|http(s)://|ws(s)://|cc+unix://...> -p <PROMPT>\n",
+    "Usage: codeness open <cc://|http(s)://|ws(s)://|cc+unix://...> -p <PROMPT>\n",
     "       [--auth-token TOKEN] [--output-format text]\n",
     "       [--dangerously-skip-permissions]\n",
     "\n",
@@ -496,13 +496,13 @@ const OPEN_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: the legacy build used for parity\n",
-    "does not register `open` -- `claudex-legacy open --help` answers the top-level\n",
+    "This subcommand is a CodeNess (Rust) extension: the legacy build used for parity\n",
+    "does not register `open` -- `codeness-legacy open --help` answers the top-level\n",
     "help (8491 bytes, measured). This text describes the Rust implementation.\n",
 );
 
 const AUTO_MODE_HELP: &str = concat!(
-    "Usage: claudex auto-mode <defaults|config|critique [--model <MODEL>]>\n",
+    "Usage: codeness auto-mode <defaults|config|critique [--model <MODEL>]>\n",
     "\n",
     "Inspect the auto-mode classifier rules (rust/auto_mode.rs).\n",
     "  defaults  print the built-in default rule set as JSON.\n",
@@ -517,63 +517,63 @@ const AUTO_MODE_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: the legacy build used for parity\n",
-    "does not register `auto-mode` -- `claudex-legacy auto-mode --help` answers the\n",
+    "This subcommand is a CodeNess (Rust) extension: the legacy build used for parity\n",
+    "does not register `auto-mode` -- `codeness-legacy auto-mode --help` answers the\n",
     "top-level help (8491 bytes, measured). This text describes the Rust implementation.\n",
 );
 
 const UP_HELP: &str = concat!(
-    "Usage: claudex up\n",
+    "Usage: codeness up\n",
     "\n",
     "Reserved verb. The `up` (alias `rollback`) service is not implemented in this\n",
-    "build: invoking it exits 1 with `claudex: Claudex up service is unavailable in\n",
+    "build: invoking it exits 1 with `codeness: CodeNess up service is unavailable in\n",
     "this build` (rust/commands.rs, service_notice).\n",
     "\n",
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension placeholder: the legacy build used\n",
+    "This subcommand is a CodeNess (Rust) extension placeholder: the legacy build used\n",
     "for parity registers neither `up` nor `rollback` -- both --help spellings answer\n",
     "the top-level help (8491 bytes, measured) -- and the Rust handler is a refusal,\n",
     "so there are no legacy bytes to match.\n",
 );
 
 const LOG_HELP: &str = concat!(
-    "Usage: claudex log\n",
+    "Usage: codeness log\n",
     "\n",
     "Reserved verb. The `log` service is not implemented in this build: invoking it\n",
-    "exits 1 with `claudex: Claudex log service is unavailable in this build`\n",
+    "exits 1 with `codeness: CodeNess log service is unavailable in this build`\n",
     "(rust/commands.rs, service_notice).\n",
     "\n",
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension placeholder: the legacy build used\n",
-    "for parity does not register `log` -- `claudex-legacy log --help` answers the\n",
+    "This subcommand is a CodeNess (Rust) extension placeholder: the legacy build used\n",
+    "for parity does not register `log` -- `codeness-legacy log --help` answers the\n",
     "top-level help (8491 bytes, measured) -- and the Rust handler is a refusal, so\n",
     "there are no legacy bytes to match.\n",
 );
 
 const ERROR_HELP: &str = concat!(
-    "Usage: claudex error\n",
+    "Usage: codeness error\n",
     "\n",
     "Reserved verb. The `error` service is not implemented in this build: invoking it\n",
-    "exits 1 with `claudex: Claudex error service is unavailable in this build`\n",
+    "exits 1 with `codeness: CodeNess error service is unavailable in this build`\n",
     "(rust/commands.rs, service_notice).\n",
     "\n",
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension placeholder: the legacy build used\n",
-    "for parity does not register `error` -- `claudex-legacy error --help` answers the\n",
+    "This subcommand is a CodeNess (Rust) extension placeholder: the legacy build used\n",
+    "for parity does not register `error` -- `codeness-legacy error --help` answers the\n",
     "top-level help (8491 bytes, measured) -- and the Rust handler is a refusal, so\n",
     "there are no legacy bytes to match.\n",
 );
 
 const EXPORT_HELP: &str = concat!(
-    "Usage: claudex export [OUTPUT]\n",
-    "       claudex export SESSION_ID OUTPUT\n",
-    "       claudex export [--session SESSION_ID] [--output PATH | --stdout] [--json]\n",
+    "Usage: codeness export [OUTPUT]\n",
+    "       codeness export SESSION_ID OUTPUT\n",
+    "       codeness export [--session SESSION_ID] [--output PATH | --stdout] [--json]\n",
     "\n",
     "Render a Rust-native session as text and write it to a file, or print it with\n",
     "--stdout (rust/commands.rs, export_command). With no SESSION_ID it uses the most\n",
@@ -585,29 +585,29 @@ const EXPORT_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: the legacy build used for parity\n",
-    "does not register `export` -- `claudex-legacy export --help` answers the\n",
+    "This subcommand is a CodeNess (Rust) extension: the legacy build used for parity\n",
+    "does not register `export` -- `codeness-legacy export --help` answers the\n",
     "top-level help (8491 bytes, measured). This text describes the Rust implementation.\n",
 );
 
 const TASK_HELP: &str = concat!(
-    "Usage: claudex task\n",
+    "Usage: codeness task\n",
     "\n",
     "Reserved verb. The `task` service is not implemented in this build: invoking it\n",
-    "exits 1 with `claudex: Claudex task service is unavailable in this build`\n",
+    "exits 1 with `codeness: CodeNess task service is unavailable in this build`\n",
     "(rust/commands.rs, service_notice).\n",
     "\n",
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension placeholder: the legacy build used\n",
-    "for parity does not register `task` -- `claudex-legacy task --help` answers the\n",
+    "This subcommand is a CodeNess (Rust) extension placeholder: the legacy build used\n",
+    "for parity does not register `task` -- `codeness-legacy task --help` answers the\n",
     "top-level help (8491 bytes, measured) -- and the Rust handler is a refusal, so\n",
     "there are no legacy bytes to match.\n",
 );
 
 const COMPLETION_HELP: &str = concat!(
-    "Usage: claudex completion [bash|zsh|fish|powershell]\n",
+    "Usage: codeness completion [bash|zsh|fish|powershell]\n",
     "\n",
     "Print a shell completion script for the named shell (default: bash) covering\n",
     "the commands and flags this build advertises (rust/commands.rs,\n",
@@ -617,7 +617,7 @@ const COMPLETION_HELP: &str = concat!(
     "Options:\n",
     "  -h, --help  Show help for this command\n",
     "\n",
-    "This subcommand is a Claudex (Rust) extension: the legacy build used for parity\n",
-    "does not register `completion` -- `claudex-legacy completion --help` answers the\n",
+    "This subcommand is a CodeNess (Rust) extension: the legacy build used for parity\n",
+    "does not register `completion` -- `codeness-legacy completion --help` answers the\n",
     "top-level help (8491 bytes, measured). This text describes the Rust implementation.\n",
 );

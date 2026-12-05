@@ -1,4 +1,4 @@
-﻿use std::{path::PathBuf, str::FromStr};
+use std::{path::PathBuf, str::FromStr};
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
@@ -83,7 +83,7 @@ impl FromStr for PermissionMode {
 /// (`src/main.tsx:3814`) is the label commander prints; the separate zero-import
 /// fast path (`src/entrypoints/cli.tsx:40`, mirrored by `bootstrap::classify`,
 /// which only fires when `--version`/`-v`/`-V` is the WHOLE argv) prints
-/// `(Claudex Legacy)` instead — legacy's two paths disagree with each other, and
+/// `(CodeNess Legacy)` instead — legacy's two paths disagree with each other, and
 /// `bootstrap::version_line` already owns that one. This is the commander path,
 /// so `-v -p hi` and `--version --model opus` print it.
 ///
@@ -96,7 +96,7 @@ impl FromStr for PermissionMode {
 /// renders `ArgAction::Version` as `"{display_name} {version}\n"`
 /// (`clap_builder-4.6.7/src/builder/command.rs:4895-4910`) and `main.rs` prints
 /// that error verbatim for `ErrorKind::DisplayVersion`, so the line here comes
-/// out as `claudex 0.1.0-legacy (Claude Code)` where legacy's commander prints
+/// out as `codeness 0.1.0-legacy (Claude Code)` where legacy's commander prints
 /// `0.1.0-legacy (Claude Code)`. The label and the `(Claude Code)` suffix are now
 /// legacy's; only clap's own `{name} ` prefix is not. Two candidate fixes were
 /// tried and BOTH fail, so do not reach for them: `render_version()` is the same
@@ -646,7 +646,7 @@ pub fn parse_with_explicit(argv: &[String]) -> Result<(Options, ExplicitFlags), 
 /// commander's parser refusals start at `error:` itself
 /// (`commander/lib/command.js:2095`) — so the refusal line is
 /// `error: unknown option '--tmux=classic'`, legacy's own sentence (any
-/// tip/usage trailer aside). Runtime errors still carry `claudex:`. Same rc (1)
+/// tip/usage trailer aside). Runtime errors still carry `codeness:`. Same rc (1)
 /// and same stream (stderr).
 fn legacy_unknown_option_for_a_valued_tmux(error: clap::Error) -> clap::Error {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
@@ -1168,7 +1168,7 @@ fn commander_diagnostic(
 
 /// The four verbs still routed as `GenericArgs` (`setup-token`, `agents`,
 /// `update`, `install`) scan their own tail and bail with a Rust-shaped usage
-/// string (`<file>:line`), which `main.rs` prefixes with `claudex:`. Legacy's
+/// string (`<file>:line`), which `main.rs` prefixes with `codeness:`. Legacy's
 /// commander refuses the same tokens with one bare line, so the unknown option
 /// is caught here before dispatch. `--help`/`-h` is left alone: the ported help
 /// text is printed by `commands::subcommand_help_text`.
@@ -1218,7 +1218,7 @@ fn commander_verb_unknown_option(
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "claudex",
+    name = "codeness",
     about = "Rust-native CLI with optional tools and incremental stream output",
     version = COMMANDER_VERSION_LINE.as_str(),
     // Legacy's `.version(..., '-v, --version', ...)` REPLACES commander's
@@ -1516,7 +1516,7 @@ pub struct Options {
     ///
     /// Hidden so the legacy `--help` page keeps its measured bytes: this is a
     /// Rust extension with no legacy spelling. Precedence is flag >
-    /// `CLAUDEX_LANG`/`CLAUDEX_LOCALE` > persisted `uiLanguage` > system >
+    /// `CODENESS_LANG`/`CODENESS_LOCALE` > persisted `uiLanguage` > system >
     /// English. Machine-readable output never consults translations.
     #[arg(long, value_name = "LOCALE", hide = true)]
     pub locale: Option<String>,
@@ -1974,24 +1974,24 @@ pub struct Options {
     pub bare: bool,
     /// `--import-legacy-providers` (BLOCKERS B5, Option B): explicitly copy
     /// provider profiles from the legacy `~/.doge` home (or `--from <dir>`)
-    /// into `~/.claudex/config.json` and provider keys into
-    /// `~/.claudex/.credentials.json` (0600). Legacy files are never touched.
+    /// into `~/.codeness/config.json` and provider keys into
+    /// `~/.codeness/.credentials.json` (0600). Legacy files are never touched.
     /// `apiKeyHelper` and `primaryApiKey` are never imported (B12 guard-wins).
     /// This is a Rust-invented surface: legacy has no such flag — its only
     /// provider surface is `/provider [info|use|add|rename|remove]`
     /// (`src/commands/provider/provider.ts:128`).
     ///
-    /// Refused when `CLAUDEX_CONFIG_DIR` is pinned (isolated home) unless
+    /// Refused when `CODENESS_CONFIG_DIR` is pinned (isolated home) unless
     /// `--from <legacy-dir>` is also given, matching the isolated-home guard
     /// in `config.rs::doge_root`.
     #[arg(
         long = "import-legacy-providers",
-        help = "Import provider profiles/keys from the legacy ~/.doge home into ~/.claudex (explicit; legacy files untouched)"
+        help = "Import provider profiles/keys from the legacy ~/.doge home into ~/.codeness (explicit; legacy files untouched)"
     )]
     pub import_legacy_providers: bool,
     /// Explicit legacy source directory for `--import-legacy-providers`
     /// (the `--from` path). Also the only form allowed when
-    /// `CLAUDEX_CONFIG_DIR` is pinned.
+    /// `CODENESS_CONFIG_DIR` is pinned.
     #[arg(long = "from", value_name = "DIR")]
     pub import_legacy_from: Option<PathBuf>,
     /// Skip the interactive confirmation for `--import-legacy-providers`
@@ -2127,11 +2127,11 @@ pub struct Options {
     /// argv then fails with `the following required argument was not provided:
     /// version_flag` (probed in an isolated crate before touching this one).
     ///
-    /// The bare-argv form (`claudex -v`, `claudex --version`, `claudex -V`) never
+    /// The bare-argv form (`codeness -v`, `codeness --version`, `codeness -V`) never
     /// reaches clap at all: `bootstrap::classify` short-circuits it to
     /// `bootstrap::version_line()`, mirroring legacy's zero-import fast path at
     /// `src/entrypoints/cli.tsx:40` — which is also why legacy's two version
-    /// labels differ from each other (`(Claudex Legacy)` bare, `(Claude Code)`
+    /// labels differ from each other (`(CodeNess Legacy)` bare, `(Claude Code)`
     /// with any other argv).
     #[arg(
         short = 'v',
@@ -2163,7 +2163,7 @@ pub struct Options {
     /// This used to read `num_args = 1`, with the same claim attached, and the
     /// claim was false: on a `Vec` positional clap applies `num_args` PER
     /// OCCURRENCE, so two bare words appended two elements and
-    /// `claudex hello there` booted the TUI where legacy exits 1. Measured
+    /// `codeness hello there` booted the TUI where legacy exits 1. Measured
     /// against the real legacy binary and reproduced on this one on 2026-10-23
     /// (`.audit-reports/cli-surface-audit-r50.md`, gap 2). Pinned by
     /// `a_second_bare_word_is_rejected_rather_than_becoming_the_prompt`.
@@ -2411,7 +2411,7 @@ pub enum Command {
     // verb listing, which this port reproduces byte-for-byte in
     // `mcp_parent_help` (`rust/commands.rs`) and reaches via `mcp help`. Clap
     // intercepts `--help`/`-h` before any of that can run, so the user got
-    // `Usage: claudex mcp [ARGS]...` -- clap's generic shape -- where the legacy
+    // `Usage: codeness mcp [ARGS]...` -- clap's generic shape -- where the legacy
     // binary prints the nine-verb table. Disabling clap's help flag for THIS
     // variant only lets the token fall through into `GenericArgs::args`, where
     // the ported grammar already treats `--help`/`-h` as help at every position
@@ -2429,10 +2429,10 @@ pub enum Command {
     // The ten verbs below (`server`, `ssh`, `open`, `auto-mode`, `up`/`rollback`,
     // `log`, `error`, `export`, `task`, `completion`) are legacy-named but NOT
     // registered by the legacy build used for parity: measured 2026-11-04,
-    // `claudex-legacy <verb> --help` answers the 8491-byte TOP-LEVEL help for
+    // `codeness-legacy <verb> --help` answers the 8491-byte TOP-LEVEL help for
     // every one of them, the same fallback a control verb (`zzz-not-a-verb`)
     // gets. Their Rust implementations are therefore the only help text that
-    // can exist, and clap's `Usage: claudex.exe <verb> [ARGS]...` stub (or, for
+    // can exist, and clap's `Usage: codeness.exe <verb> [ARGS]...` stub (or, for
     // `remote-control`/`remote`, the transport error) is the shape this
     // replaces. Same one-attribute trap as `Mcp`/`Auth`/`Plugin`/`Skills`: with
     // the attribute absent clap intercepts `--help`/`-h` before
@@ -2454,8 +2454,8 @@ pub enum Command {
     // usage strings — `rust/auth.rs` renders commander's own bytes for the parent
     // and all three verbs, pinned case by case against
     // `.loop/r53-auth-salvage/legacy-auth-probe*.txt`. Without this attribute clap
-    // intercepts `--help`/`-h` before any of that runs, so `claudex auth --help`
-    // answers `Usage: claudex auth [ARGS]...` where legacy prints the
+    // intercepts `--help`/`-h` before any of that runs, so `codeness auth --help`
+    // answers `Usage: codeness auth [ARGS]...` where legacy prints the
     // four-verb table, and `auth badverb --help` — which legacy sends to the
     // parent help on STDOUT with rc 0 — cannot be reached at all.
     //
@@ -2471,14 +2471,14 @@ pub enum Command {
     Provider(GenericArgs),
     // These nine are the Rust-only verbs of the 21 clap-stub set: legacy declares
     // no top-level subcommand for any of them, which is measured rather than
-    // inferred — `claudex-legacy <verb> --help` answers commander's
+    // inferred — `codeness-legacy <verb> --help` answers commander's
     // unknown-command fallback, the 8491-byte TOP-LEVEL help, for all nine and for
     // a control verb (`zzz-not-a-verb`) that exists nowhere. Captures and the
     // validation run sit in `.loop/r55c-verbs/MANIFEST.txt`.
     //
     // So there are no legacy bytes to be byte-equal to, and that is what makes the
     // flag worth disabling here rather than leaving clap to answer: for a Rust
-    // extension, `--help` printing clap's `Usage: claudex.exe status [ARGS]...` is
+    // extension, `--help` printing clap's `Usage: codeness.exe status [ARGS]...` is
     // not "parity-preserving", it is a stub standing where real help belongs. The
     // same reasoning and the same shape as `Skills` below — see
     // `commands::skills_command` for the precedent (`rust/commands.rs:3965-3997`).
@@ -2509,20 +2509,20 @@ pub enum Command {
     // `commands::plugin_command` and `rust/plugin_grammar.rs`), so clap must not
     // intercept them here. Mirrors the Mcp variant above and the measured
     // probes in .loop/r53-lanes/plugin-verb-probes.txt; without it clap prints
-    // `Usage: claudex plugin [ARGS]...` and rc 0 instead of the ported table.
+    // `Usage: codeness plugin [ARGS]...` and rc 0 instead of the ported table.
     #[command(disable_help_flag = true)]
     Plugin(GenericArgs),
     #[command(name = "plugins")]
     // The alias variant needs the same treatment as `Plugin`: clap owns BOTH
     // spellings, so leaving `plugins` to intercept --help means the alias path
     // prints clap's generic usage while `plugin` prints the ported table. Measured:
-    // `plugins --help` produced `Usage: claudex.exe plugins [ARGS]...`.
+    // `plugins --help` produced `Usage: codeness.exe plugins [ARGS]...`.
     #[command(disable_help_flag = true)]
     Plugins(GenericArgs),
     // These five verbs (`setup-token`, `agents`, `doctor`, `update`, `install`)
     // are the M4 item in `.loop/r55-survey/CLI-SURFACE.md`: clap intercepts
-    // `--help`/`-h` before `dispatch_command` runs, so `claudex agents --help`
-    // answered clap's generic `Usage: claudex.exe agents [ARGS]...` where the
+    // `--help`/`-h` before `dispatch_command` runs, so `codeness agents --help`
+    // answered clap's generic `Usage: codeness.exe agents [ARGS]...` where the
     // legacy binary prints commander's own help block. Same one-attribute trap
     // `Mcp`, `Auth`, `Plugin` and `Skills` each hit; here it lets the token fall
     // through into `GenericArgs::args` so `commands::subcommand_help_text` can
@@ -2541,8 +2541,8 @@ pub enum Command {
     // spellings already render the host's own help (`bridge_main::help_text`,
     // reached via `dispatch_remote_control`, `rust/main.rs:3229`) instead of
     // clap's stub. `assistant` is NOT in that fast-path set, so it fell to
-    // clap: measured, `claudex assistant --help` printed
-    // `Usage: claudex.exe remote-control [ARGS]...` (clap's stub, advertising
+    // clap: measured, `codeness assistant --help` printed
+    // `Usage: codeness.exe remote-control [ARGS]...` (clap's stub, advertising
     // an `[ARGS]...` positional the verb does not honour) where `assistant`
     // is a legacy alias for attaching to a remote-control/bridge session. With
     // `disable_help_flag` the `--help`/`-h` token instead stays actionable:
@@ -2559,7 +2559,7 @@ pub enum Command {
     // `skills`'s help is rendered by `skills_command` (a Rust extension with no
     // legacy counterpart — see the note there), so clap must not answer
     // `--help`/`-h` first. Measured with the branch missing: `skills --help`
-    // printed clap's `Usage: claudex.exe skills [ARGS]...` (97 B, rc 0) while
+    // printed clap's `Usage: codeness.exe skills [ARGS]...` (97 B, rc 0) while
     // only the non-flag spelling `skills help` reached the real help text.
     #[command(disable_help_flag = true)]
     Skills(GenericArgs),
@@ -2592,7 +2592,7 @@ pub enum Command {
     // `main.rs::dispatch_remote_control`, which renders `bridge_main::help_text`
     // for `remote|sync|bridge --help` today): like every other `GenericArgs` verb
     // this variant suppresses clap's `-h`/`--help` so clap never answers it with
-    // its own `Usage: claudex remote [ARGS]...` stub, and so `--help` stays in
+    // its own `Usage: codeness remote [ARGS]...` stub, and so `--help` stays in
     // `GenericArgs::args` for `commands::subcommand_help_text` to route to
     // `REMOTE_HELP` (see `rust/commands.rs`). Without the attribute clap would
     // print the stub at rc 0 for any invocation that bypasses that fast path.
@@ -2964,27 +2964,27 @@ mod tests {
     fn legacy_option_value_diagnostics_are_byte_exact() {
         let cases = [
             (
-                &["claudex", "--agent"][..],
+                &["codeness", "--agent"][..],
                 "error: option '--agent <agent>' argument missing\n",
             ),
             (
-                &["claudex", "--verbose=bogus"][..],
+                &["codeness", "--verbose=bogus"][..],
                 "error: unknown option '--verbose=bogus'\n",
             ),
             (
-                &["claudex", "--effort", "bogus"][..],
+                &["codeness", "--effort", "bogus"][..],
                 "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, none, auto\n",
             ),
             (
-                &["claudex", "--input-format", "bogus"][..],
+                &["codeness", "--input-format", "bogus"][..],
                 "error: option '--input-format <format>' argument 'bogus' is invalid. Allowed choices are text, stream-json.\n",
             ),
             (
-                &["claudex", "--teammate-mode", "bogus"][..],
+                &["codeness", "--teammate-mode", "bogus"][..],
                 "error: option '--teammate-mode <mode>' argument 'bogus' is invalid. Allowed choices are auto, tmux, in-process.\n",
             ),
             (
-                &["claudex", "--thinking", "bogus"][..],
+                &["codeness", "--thinking", "bogus"][..],
                 "error: option '--thinking <mode>' argument 'bogus' is invalid. Allowed choices are enabled, adaptive, disabled.\n",
             ),
         ];
@@ -3003,23 +3003,23 @@ mod tests {
     fn legacy_attached_value_and_missing_alias_diagnostics_are_byte_exact() {
         let cases = [
             (
-                &["claudex", "--effort=bogus"][..],
+                &["codeness", "--effort=bogus"][..],
                 "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, none, auto\n",
             ),
             (
-                &["claudex", "--input-format=bogus"][..],
+                &["codeness", "--input-format=bogus"][..],
                 "error: option '--input-format <format>' argument 'bogus' is invalid. Allowed choices are text, stream-json.\n",
             ),
             (
-                &["claudex", "--teammate-mode=bogus"][..],
+                &["codeness", "--teammate-mode=bogus"][..],
                 "error: option '--teammate-mode <mode>' argument 'bogus' is invalid. Allowed choices are auto, tmux, in-process.\n",
             ),
             (
-                &["claudex", "--thinking=bogus"][..],
+                &["codeness", "--thinking=bogus"][..],
                 "error: option '--thinking <mode>' argument 'bogus' is invalid. Allowed choices are enabled, adaptive, disabled.\n",
             ),
             (
-                &["claudex", "-n"][..],
+                &["codeness", "-n"][..],
                 "error: option '-n, --name <name>' argument missing\n",
             ),
         ];
@@ -3038,8 +3038,8 @@ mod tests {
     fn choice_errors_keep_their_bytes_around_help_and_version() {
         let expected = "error: option '--input-format <format>' argument 'bogus' is invalid. Allowed choices are text, stream-json.\n";
         for args in [
-            &["claudex", "--help", "--input-format", "bogus"][..],
-            &["claudex", "--input-format", "bogus", "--version"][..],
+            &["codeness", "--help", "--input-format", "bogus"][..],
+            &["codeness", "--input-format", "bogus", "--version"][..],
         ] {
             let argv = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
             assert_eq!(help_request_prefix(&argv), None, "argv={args:?}");
@@ -3055,7 +3055,7 @@ mod tests {
     #[test]
     fn parses_short_session_aliases_and_legacy_permission_values() {
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "-c",
             "-r",
             "--permission-mode",
@@ -3070,7 +3070,7 @@ mod tests {
     }
 
     /// Legacy declares `[prompt]` as a single argument and commander enforces
-    /// it: `claudex hello there` exits 1 with
+    /// it: `codeness hello there` exits 1 with
     /// `error: too many arguments. Expected 1 argument but got 2.`, and
     /// `-p hello there` is rejected the same way. Measured against the real
     /// legacy CLI on 2026-10-18 and re-measured 2026-10-23, when it was found
@@ -3081,23 +3081,23 @@ mod tests {
     /// every real caller sends one.
     #[test]
     fn a_second_bare_word_is_rejected_rather_than_becoming_the_prompt() {
-        let two_words = Options::try_parse_from(["claudex", "hello", "there"]);
+        let two_words = Options::try_parse_from(["codeness", "hello", "there"]);
         assert!(
             two_words.is_err(),
             "legacy exits 1 on two bare words; clap accepted {:?} instead",
             two_words.map(|options| options.prompt)
         );
         assert!(
-            Options::try_parse_from(["claudex", "-p", "hello", "there"]).is_err(),
+            Options::try_parse_from(["codeness", "-p", "hello", "there"]).is_err(),
             "the same arity applies after --print"
         );
         // The half that must keep working: one element, whatever it contains.
-        let quoted = Options::try_parse_from(["claudex", "hello there, friend"])
+        let quoted = Options::try_parse_from(["codeness", "hello there, friend"])
             .expect("a quoted multi-word prompt is one argv element");
         assert_eq!(quoted.prompt, vec!["hello there, friend".to_owned()]);
         assert_eq!(quoted.prompt_text(), "hello there, friend");
         assert!(
-            Options::try_parse_from(["claudex"]).is_ok(),
+            Options::try_parse_from(["codeness"]).is_ok(),
             "zero prompts stays parseable: the TUI and the piped-stdin paths"
         );
     }
@@ -3105,7 +3105,7 @@ mod tests {
     #[test]
     fn parses_variadic_lists_and_camel_case_aliases() {
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--allowedTools",
             "Read,Edit",
             "--add-dir",
@@ -3130,7 +3130,7 @@ mod tests {
         // Measured on commander 13.1.0: a variadic option consumes every
         // following bare word and repeated occurrences accumulate.
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--allowedTools",
             "Bash",
             "Edit",
@@ -3144,7 +3144,7 @@ mod tests {
         assert_eq!(options.prompt_text(), "hello");
 
         let denied = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--disallowedTools",
             "Write",
             "Bash(rm:*)",
@@ -3164,7 +3164,7 @@ mod tests {
     #[test]
     fn prompt_before_variadic_tool_flags_stays_the_prompt() {
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "-p",
             "read",
             "--tools",
@@ -3185,13 +3185,14 @@ mod tests {
     #[test]
     fn allowed_tools_variadic_stops_at_the_next_option() {
         let stopped =
-            Options::try_parse_from(["claudex", "--allowed-tools", "Read", "-p", "hello"]).unwrap();
+            Options::try_parse_from(["codeness", "--allowed-tools", "Read", "-p", "hello"])
+                .unwrap();
         assert_eq!(stopped.allowed_tools, ["Read"]);
         assert_eq!(stopped.prompt_text(), "hello");
 
         // Like legacy, a bare word after the flag is a tool, not the prompt.
         let consumed =
-            Options::try_parse_from(["claudex", "--allowed-tools", "Read", "hello"]).unwrap();
+            Options::try_parse_from(["codeness", "--allowed-tools", "Read", "hello"]).unwrap();
         assert_eq!(consumed.allowed_tools, ["Read", "hello"]);
         assert!(consumed.prompt.is_empty());
     }
@@ -3271,20 +3272,20 @@ mod tests {
         );
         // `auto` stays parseable for the internal spawn path
         // (`swarm/teammate.rs` pushes it); the approval-engine gate refuses it.
-        let options = Options::try_parse_from(["claudex", "--permission-mode", "auto"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--permission-mode", "auto"]).unwrap();
         assert_eq!(options.permission_mode, Some(PermissionMode::Auto));
     }
 
     #[test]
     fn auto_permission_is_parseable_for_explicit_validation() {
-        let options = Options::try_parse_from(["claudex", "--permission-mode", "auto"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--permission-mode", "auto"]).unwrap();
         assert_eq!(options.permission_mode, Some(PermissionMode::Auto));
     }
 
     #[test]
     fn thinking_and_max_turns_are_parseable() {
         let options =
-            Options::try_parse_from(["claudex", "--thinking", "enabled", "--max-turns", "3"])
+            Options::try_parse_from(["codeness", "--thinking", "enabled", "--max-turns", "3"])
                 .unwrap();
         assert_eq!(options.thinking.as_deref(), Some("enabled"));
         assert_eq!(options.max_turns, Some(3));
@@ -3293,7 +3294,7 @@ mod tests {
     #[test]
     fn max_thinking_tokens_uses_javascript_number_not_an_integer_domain() {
         let parsed = |raw: &str| {
-            Options::try_parse_from(["claudex", "--max-thinking-tokens", raw, "-p", "hi"])
+            Options::try_parse_from(["codeness", "--max-thinking-tokens", raw, "-p", "hi"])
                 .unwrap_or_else(|error| panic!("legacy Number() accepts {raw:?}: {error}"))
                 .max_thinking_tokens
                 .expect("the flag carries a value")
@@ -3313,13 +3314,13 @@ mod tests {
     #[test]
     fn thinking_domain_is_enforced_per_occurrence_and_case_sensitively() {
         for accepted in ["enabled", "adaptive", "disabled"] {
-            let options = Options::try_parse_from(["claudex", "--thinking", accepted, "-p", "hi"])
+            let options = Options::try_parse_from(["codeness", "--thinking", accepted, "-p", "hi"])
                 .unwrap_or_else(|error| panic!("--thinking {accepted} must parse: {error}"));
             assert_eq!(options.thinking.as_deref(), Some(accepted));
         }
         for rejected in ["invalid", "ENABLED", "Enabled", "", "auto"] {
             assert!(
-                Options::try_parse_from(["claudex", "--thinking", rejected, "-p", "hi"]).is_err(),
+                Options::try_parse_from(["codeness", "--thinking", rejected, "-p", "hi"]).is_err(),
                 "legacy's .choices rejects {rejected:?}"
             );
         }
@@ -3327,7 +3328,7 @@ mod tests {
         // still refused, because the check runs per occurrence.
         for argv in [
             [
-                "claudex",
+                "codeness",
                 "--thinking",
                 "bogus",
                 "--thinking",
@@ -3336,7 +3337,7 @@ mod tests {
                 "hi",
             ],
             [
-                "claudex",
+                "codeness",
                 "--thinking",
                 "enabled",
                 "--thinking",
@@ -3351,7 +3352,7 @@ mod tests {
             );
         }
         let repeated = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--thinking",
             "adaptive",
             "--thinking",
@@ -3365,13 +3366,13 @@ mod tests {
 
     #[test]
     fn skills_subcommand_accepts_only_trailing_arguments_for_validation() {
-        let options = Options::try_parse_from(["claudex", "skills"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "skills"]).unwrap();
         assert!(matches!(options.command, Some(Command::Skills(args)) if args.args.is_empty()));
     }
 
     #[test]
     fn remote_without_description_does_not_consume_following_option() {
-        let options = Options::try_parse_from(["claudex", "--remote", "-p", "hello"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--remote", "-p", "hello"]).unwrap();
         assert_eq!(options.remote, Some(String::new()));
         assert!(options.print);
     }
@@ -3379,7 +3380,7 @@ mod tests {
     #[test]
     fn plugin_dir_repetition_does_not_swallow_following_prompt_or_option() {
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--plugin-dir",
             "one",
             "--plugin-dir",
@@ -3398,7 +3399,7 @@ mod tests {
     #[test]
     fn worktree_and_tmux_are_parseable_for_explicit_unavailable_errors() {
         let options =
-            Options::try_parse_from(["claudex", "--worktree", "topic", "--tmux"]).unwrap();
+            Options::try_parse_from(["codeness", "--worktree", "topic", "--tmux"]).unwrap();
         assert_eq!(options.worktree.as_deref(), Some("topic"));
         assert!(options.tmux);
     }
@@ -3409,7 +3410,7 @@ mod tests {
         // `--name=value` arm (`command.js:1802-1808`, required/optional only)
         // never matches and the whole token is unknown — measured on the legacy
         // build as `error: unknown option '--tmux=classic'`, rc 1.
-        let argv = ["claudex", "--tmux=classic"].map(String::from);
+        let argv = ["codeness", "--tmux=classic"].map(String::from);
         let error = parse_with_explicit(&argv).expect_err("--tmux takes no value");
         assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
         assert_eq!(
@@ -3421,27 +3422,32 @@ mod tests {
         // spelling (`cli-GEN-3`), not only `--tmux`; `--verbose=bogus` is the
         // measured legacy line. The boolean spelling of `--tmux` still parses
         // as the flag it is.
-        let verbose = ["claudex", "--verbose=1"].map(String::from);
+        let verbose = ["codeness", "--verbose=1"].map(String::from);
         let reshaped = parse_with_explicit(&verbose).expect_err("--verbose takes no value");
         assert_eq!(reshaped.kind(), clap::error::ErrorKind::UnknownArgument);
         assert_eq!(
             reshaped.to_string(),
             "error: unknown option '--verbose=1'\n"
         );
-        assert!(Options::try_parse_from(["claudex", "--tmux"]).unwrap().tmux);
+        assert!(
+            Options::try_parse_from(["codeness", "--tmux"])
+                .unwrap()
+                .tmux
+        );
     }
 
     #[test]
     fn variadic_tools_stop_at_an_explicit_prompt_terminator() {
         let options =
-            Options::try_parse_from(["claudex", "-p", "--tools", "Read", "--", "inspect"]).unwrap();
+            Options::try_parse_from(["codeness", "-p", "--tools", "Read", "--", "inspect"])
+                .unwrap();
         assert_eq!(options.tools, ["Read"]);
         assert_eq!(options.prompt_text(), "inspect");
     }
     #[test]
     fn hooks_config_survives_resume_before_a_slash_prompt() {
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "-p",
             "--resume",
             "hooked",
@@ -3456,11 +3462,11 @@ mod tests {
     #[test]
     fn provider_and_dump_system_prompt_are_parseable() {
         let options =
-            Options::try_parse_from(["claudex", "--provider", "gemini", "-p", "hello"]).unwrap();
+            Options::try_parse_from(["codeness", "--provider", "gemini", "-p", "hello"]).unwrap();
         assert_eq!(options.provider.as_deref(), Some("gemini"));
         assert!(!options.dump_system_prompt);
 
-        let dump = Options::try_parse_from(["claudex", "--dump-system-prompt"]).unwrap();
+        let dump = Options::try_parse_from(["codeness", "--dump-system-prompt"]).unwrap();
         assert!(dump.dump_system_prompt);
         assert!(dump.prompt.is_empty());
     }
@@ -3471,11 +3477,11 @@ mod tests {
         // value and must not swallow the following token the way a valued
         // option would.
         let options =
-            Options::try_parse_from(["claudex", "--strict-mcp-config", "-p", "hello"]).unwrap();
+            Options::try_parse_from(["codeness", "--strict-mcp-config", "-p", "hello"]).unwrap();
         assert!(options.strict_mcp_config);
         assert_eq!(options.prompt_text(), "hello");
 
-        let off = Options::try_parse_from(["claudex", "-p", "hello"]).unwrap();
+        let off = Options::try_parse_from(["codeness", "-p", "hello"]).unwrap();
         assert!(!off.strict_mcp_config);
     }
 
@@ -3483,36 +3489,36 @@ mod tests {
     fn verbose_is_a_valueless_flag() {
         // Legacy `--verbose` (main.tsx:982) is declared with no value
         // placeholder, so it is boolean and must not swallow the next token.
-        let options = Options::try_parse_from(["claudex", "--verbose", "-p", "hello"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--verbose", "-p", "hello"]).unwrap();
         assert!(options.verbose);
         assert_eq!(options.prompt_text(), "hello");
 
-        let off = Options::try_parse_from(["claudex", "-p", "hello"]).unwrap();
+        let off = Options::try_parse_from(["codeness", "-p", "hello"]).unwrap();
         assert!(!off.verbose);
 
         // `--verbose=level` is not a legacy spelling: the value is rejected
         // rather than silently accepted as a log level.
-        assert!(Options::try_parse_from(["claudex", "--verbose=verbose"]).is_err());
+        assert!(Options::try_parse_from(["codeness", "--verbose=verbose"]).is_err());
     }
 
     #[test]
     fn debug_takes_an_optional_filter_and_never_swallows_options() {
         // Legacy `-d, --debug [filter]` (main.tsx:977): present without a value
         // still means "debug on", which `Some("")` carries.
-        let bare = Options::try_parse_from(["claudex", "-d", "-p", "hello"]).unwrap();
+        let bare = Options::try_parse_from(["codeness", "-d", "-p", "hello"]).unwrap();
         assert_eq!(bare.debug.as_deref(), Some(""));
         assert!(bare.print);
 
         let long =
-            Options::try_parse_from(["claudex", "--debug", "api,hooks", "-p", "hello"]).unwrap();
+            Options::try_parse_from(["codeness", "--debug", "api,hooks", "-p", "hello"]).unwrap();
         assert_eq!(long.debug.as_deref(), Some("api,hooks"));
         assert_eq!(long.prompt_text(), "hello");
 
         let equals =
-            Options::try_parse_from(["claudex", "--debug=!1p,!file", "-p", "hello"]).unwrap();
+            Options::try_parse_from(["codeness", "--debug=!1p,!file", "-p", "hello"]).unwrap();
         assert_eq!(equals.debug.as_deref(), Some("!1p,!file"));
 
-        let off = Options::try_parse_from(["claudex", "-p", "hello"]).unwrap();
+        let off = Options::try_parse_from(["codeness", "-p", "hello"]).unwrap();
         assert!(off.debug.is_none());
     }
 
@@ -3521,11 +3527,11 @@ mod tests {
         // Legacy hides this one with hideHelp() (main.tsx:982), so it must
         // parse but must not appear in `--help`.
         let options =
-            Options::try_parse_from(["claudex", "--debug-to-stderr", "-p", "hello"]).unwrap();
+            Options::try_parse_from(["codeness", "--debug-to-stderr", "-p", "hello"]).unwrap();
         assert!(options.debug_to_stderr);
         assert_eq!(options.prompt_text(), "hello");
 
-        let rendered = Options::try_parse_from(["claudex", "--help"])
+        let rendered = Options::try_parse_from(["codeness", "--help"])
             .unwrap_err()
             .to_string();
         assert!(!rendered.contains("--debug-to-stderr"));
@@ -3554,19 +3560,20 @@ mod tests {
         // Legacy re-reads the path from raw argv (debug.ts:91-102) after its
         // parser throws the value away; carrying it here keeps the effect.
         let options =
-            Options::try_parse_from(["claudex", "--debug-file", "out.txt", "-p", "hello"]).unwrap();
+            Options::try_parse_from(["codeness", "--debug-file", "out.txt", "-p", "hello"])
+                .unwrap();
         assert_eq!(options.debug_file, Some(PathBuf::from("out.txt")));
 
-        let equals = Options::try_parse_from(["claudex", "--debug-file=out.txt"]).unwrap();
+        let equals = Options::try_parse_from(["codeness", "--debug-file=out.txt"]).unwrap();
         assert_eq!(equals.debug_file, Some(PathBuf::from("out.txt")));
 
-        let missing = Options::try_parse_from(["claudex", "--debug-file"]);
+        let missing = Options::try_parse_from(["codeness", "--debug-file"]);
         assert!(missing.is_err());
     }
 
     #[test]
     fn mcp_debug_is_parseable() {
-        let options = Options::try_parse_from(["claudex", "--mcp-debug", "-p", "hello"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--mcp-debug", "-p", "hello"]).unwrap();
         assert!(options.mcp_debug);
         assert!(options.debug.is_none());
         assert_eq!(options.prompt_text(), "hello");
@@ -3581,7 +3588,7 @@ mod tests {
         // `bootstrap::apply_rewrites` carries that rewrite in this port (its
         // test asserts the rewritten form). This test pins the reason the
         // rewrite cannot be dropped as redundant.
-        let raw = Options::try_parse_from(["claudex", "-d2e"]).unwrap();
+        let raw = Options::try_parse_from(["codeness", "-d2e"]).unwrap();
         assert_eq!(raw.debug.as_deref(), Some("2e"));
         assert!(!raw.debug_to_stderr);
     }
@@ -3602,7 +3609,7 @@ mod tests {
     #[test]
     fn a_repeated_scalar_flag_takes_the_last_value_like_commander() {
         let model = Options::try_parse_from([
-            "claudex", "--model", "opus", "--model", "sonnet", "-p", "hi",
+            "codeness", "--model", "opus", "--model", "sonnet", "-p", "hi",
         ])
         .expect("legacy parses a repeated --model");
         assert_eq!(model.model.as_deref(), Some("sonnet"), "last wins");
@@ -3610,15 +3617,16 @@ mod tests {
 
         // `-p` is a SetTrue, which has its own self-conflict arm in clap's
         // parser (`parser.rs:1252`) -- the Command-level switch must cover it.
-        let print =
-            Options::try_parse_from(["claudex", "-p", "-p", "hello"]).expect("legacy parses -p -p");
+        let print = Options::try_parse_from(["codeness", "-p", "-p", "hello"])
+            .expect("legacy parses -p -p");
         assert!(print.print);
         assert_eq!(print.prompt_text(), "hello");
 
         // A Set with an explicit value, the third clap action shape.
-        let effort =
-            Options::try_parse_from(["claudex", "--effort", "low", "--effort", "high", "-p", "hi"])
-                .expect("legacy parses a repeated --effort");
+        let effort = Options::try_parse_from([
+            "codeness", "--effort", "low", "--effort", "high", "-p", "hi",
+        ])
+        .expect("legacy parses a repeated --effort");
         assert_eq!(effort.effort.as_deref(), Some("high"));
 
         // And the shapes the r50 audit listed as rejected: these used to be
@@ -3649,7 +3657,7 @@ mod tests {
             vec!["--system-prompt", "a", "--system-prompt", "b"],
             vec!["--settings", "a.json", "--settings", "b.json", "-p", "hi"],
         ] {
-            let mut full = vec!["claudex"];
+            let mut full = vec!["codeness"];
             full.extend(argv.iter().copied());
             assert!(
                 Options::try_parse_from(full).is_ok(),
@@ -3667,7 +3675,7 @@ mod tests {
     #[test]
     fn repeated_list_flags_still_accumulate_after_the_scalar_relaxation() {
         let options = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--add-dir",
             "one",
             "--add-dir",
@@ -3725,11 +3733,11 @@ mod tests {
     #[test]
     fn the_positional_arity_still_holds_after_the_scalar_relaxation() {
         assert!(
-            Options::try_parse_from(["claudex", "hello", "there"]).is_err(),
+            Options::try_parse_from(["codeness", "hello", "there"]).is_err(),
             "args_override_self is about options, not the [prompt] positional"
         );
-        assert!(Options::try_parse_from(["claudex", "-p", "hello", "there"]).is_err());
-        assert!(Options::try_parse_from(["claudex", "-p", "-p", "one quoted prompt"]).is_ok());
+        assert!(Options::try_parse_from(["codeness", "-p", "hello", "there"]).is_err());
+        assert!(Options::try_parse_from(["codeness", "-p", "-p", "one quoted prompt"]).is_ok());
     }
 
     // ---------------------------------------------------------------------
@@ -3755,7 +3763,7 @@ mod tests {
             "",
         ] {
             let parsed =
-                Options::try_parse_from(["claudex", "--permission-mode", rejected, "-p", "hi"]);
+                Options::try_parse_from(["codeness", "--permission-mode", rejected, "-p", "hi"]);
             assert!(
                 parsed.is_err(),
                 "legacy rejects {rejected:?}; clap accepted {parsed:?}",
@@ -3771,7 +3779,7 @@ mod tests {
             ("plan", PermissionMode::Plan),
             ("auto", PermissionMode::Auto),
         ] {
-            let options = Options::try_parse_from(["claudex", "--permission-mode", accepted])
+            let options = Options::try_parse_from(["codeness", "--permission-mode", accepted])
                 .unwrap_or_else(|error| panic!("{accepted} must parse: {error}"));
             assert_eq!(options.permission_mode, Some(expected));
         }
@@ -3792,13 +3800,13 @@ mod tests {
             ("AUTO", "auto"),
         ] {
             let options =
-                Options::try_parse_from(["claudex", "--effort", "high", "--effort", raw]).unwrap();
+                Options::try_parse_from(["codeness", "--effort", "high", "--effort", raw]).unwrap();
             assert_eq!(options.effort.as_deref(), Some(expected));
         }
         for rejected in ["bogus", "unset", "", "  none  ", "auto ", "highest"] {
             for (first, last) in [(rejected, "Auto"), ("NONE", rejected)] {
                 assert!(
-                    Options::try_parse_from(["claudex", "--effort", first, "--effort", last])
+                    Options::try_parse_from(["codeness", "--effort", first, "--effort", last])
                         .is_err(),
                     "invalid occurrence must be refused: {first:?}, {last:?}"
                 );
@@ -3836,7 +3844,7 @@ mod tests {
         }
 
         // `-V` is not a spelling legacy knows.
-        let upper = Options::try_parse_from(["claudex", "-V", "-p", "hi"]).unwrap_err();
+        let upper = Options::try_parse_from(["codeness", "-V", "-p", "hi"]).unwrap_err();
         assert!(
             matches!(upper.kind(), clap::error::ErrorKind::UnknownArgument),
             "-V must be an unknown argument, got {:?}",
@@ -3851,7 +3859,7 @@ mod tests {
             "got {text}"
         );
         assert!(
-            !text.contains("Claudex Legacy") && !text.contains("Claude Code"),
+            !text.contains("CodeNess Legacy") && !text.contains("Claude Code"),
             "-V must not print a version: {text}"
         );
     }
@@ -3871,14 +3879,14 @@ mod tests {
         let rendered = Options::command().render_version();
         assert_eq!(
             rendered.trim_end(),
-            format!("claudex {}", COMMANDER_VERSION_LINE.as_str()),
+            format!("codeness {}", COMMANDER_VERSION_LINE.as_str()),
             "RESIDUAL: clap prefixes its own display name; legacy's commander prints no prefix"
         );
         let expected = format!("{} (Claude Code)", crate::bootstrap::legacy_version());
         assert_eq!(COMMANDER_VERSION_LINE.as_str(), expected.as_str());
         // Legacy's commander path and its zero-import fast path carry different
         // suffixes; both are now reproduced, and this pins that they differ.
-        assert!(crate::bootstrap::version_line().ends_with("(Claudex Legacy)"));
+        assert!(crate::bootstrap::version_line().ends_with("(CodeNess Legacy)"));
         assert!(COMMANDER_VERSION_LINE.ends_with("(Claude Code)"));
     }
 
@@ -3902,7 +3910,7 @@ mod tests {
         // `Option<bool>` declaration is what avoids it; this is the regression
         // gate for that.
         assert!(
-            Options::try_parse_from(["claudex", "-p", "hello"]).is_ok(),
+            Options::try_parse_from(["codeness", "-p", "hello"]).is_ok(),
             "the version arg must not become a required argument: {help}"
         );
     }
@@ -3910,7 +3918,7 @@ mod tests {
     /// Unwrap the error of an argv form this test EXPECTS to fail, naming the
     /// argv if it parsed instead.
     fn expect_parse_error(argv: &[&str]) -> clap::Error {
-        let mut full = vec!["claudex"];
+        let mut full = vec!["codeness"];
         full.extend(argv.iter().copied());
         match Options::try_parse_from(full) {
             Err(error) => error,
@@ -3935,7 +3943,7 @@ mod tests {
             ("5.", 5),
         ];
         for (raw, expected) in accepted {
-            let options = Options::try_parse_from(["claudex", "--task-budget", raw, "-p", "hi"])
+            let options = Options::try_parse_from(["codeness", "--task-budget", raw, "-p", "hi"])
                 .unwrap_or_else(|error| panic!("`--task-budget {raw:?}` must parse: {error}"));
             assert_eq!(
                 options.task_budget,
@@ -3976,8 +3984,11 @@ mod tests {
             (".5", 0.5),
         ];
         for (raw, expected) in accepted {
-            let options = Options::try_parse_from(["claudex", "--max-budget-usd", raw, "-p", "hi"])
-                .unwrap_or_else(|error| panic!("`--max-budget-usd {raw:?}` must parse: {error}"));
+            let options =
+                Options::try_parse_from(["codeness", "--max-budget-usd", raw, "-p", "hi"])
+                    .unwrap_or_else(|error| {
+                        panic!("`--max-budget-usd {raw:?}` must parse: {error}")
+                    });
             assert_eq!(
                 options.max_budget_usd,
                 Some(*expected),
@@ -4034,7 +4045,7 @@ mod tests {
             vec!["--max-budget-usd", "0.05", "-p", "hi"],
             vec!["-p", "hi", "--max-budget-usd", "0.05"],
         ] {
-            let mut full = vec!["claudex"];
+            let mut full = vec!["codeness"];
             full.extend(argv.iter().copied());
             let options = Options::try_parse_from(full.clone()).expect("both orders must parse");
             assert_eq!(options.max_budget_usd, Some(0.05), "{argv:?}");
@@ -4060,7 +4071,7 @@ mod tests {
     /// `maxBudgetUsd === undefined` (`QueryEngine.ts:972`).
     #[test]
     fn max_budget_usd_absent_is_no_cap() {
-        let options = Options::try_parse_from(["claudex", "-p", "hi"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
         assert_eq!(options.max_budget_usd, None);
     }
 
@@ -4122,9 +4133,15 @@ mod tests {
         );
 
         for argv in [
-            vec!["claudex", "--sdk-url", "ws://127.0.0.1/session"],
-            vec!["claudex", "-p", "hi", "--sdk-url", "ws://127.0.0.1/session"],
-            vec!["claudex", "--sdk-url=ws://127.0.0.1/session", "-p", "hi"],
+            vec!["codeness", "--sdk-url", "ws://127.0.0.1/session"],
+            vec![
+                "codeness",
+                "-p",
+                "hi",
+                "--sdk-url",
+                "ws://127.0.0.1/session",
+            ],
+            vec!["codeness", "--sdk-url=ws://127.0.0.1/session", "-p", "hi"],
         ] {
             let options = Options::try_parse_from(argv.clone()).expect("argv must parse");
             assert_eq!(
@@ -4141,7 +4158,7 @@ mod tests {
     /// `src/cli/print.ts:774`).
     #[test]
     fn empty_sdk_url_is_falsy() {
-        let options = Options::try_parse_from(["claudex", "--sdk-url", "", "-p", "hi"])
+        let options = Options::try_parse_from(["codeness", "--sdk-url", "", "-p", "hi"])
             .expect("argv must parse");
         assert_eq!(options.sdk_url.as_deref(), Some(""));
         assert!(!options.sdk_url_enabled());
@@ -4154,7 +4171,7 @@ mod tests {
     /// alone so `src/main.tsx:1836` can refuse the conflict.
     #[test]
     fn sdk_url_promotion_defaults_only_absent_formats_and_forces_verbose() {
-        let argv = ["claudex", "--sdk-url", "ws://127.0.0.1/session"];
+        let argv = ["codeness", "--sdk-url", "ws://127.0.0.1/session"];
         let owned: Vec<String> = argv.iter().map(|value| (*value).to_owned()).collect();
         let (mut options, explicit) = parse_with_explicit(&owned).expect("argv must parse");
         assert_eq!(
@@ -4175,7 +4192,7 @@ mod tests {
         // Explicit formats survive the promotion, including the invalid pair
         // the `main.tsx:1836` refusal exists for.
         let argv = [
-            "claudex",
+            "codeness",
             "--sdk-url",
             "ws://127.0.0.1/session",
             "--input-format",
@@ -4203,7 +4220,7 @@ mod tests {
     /// cannot leak stream-json/verbose/print into ordinary invocations.
     #[test]
     fn sdk_url_promotion_is_inert_without_the_flag() {
-        let argv = ["claudex", "-p", "hi"];
+        let argv = ["codeness", "-p", "hi"];
         let owned: Vec<String> = argv.iter().map(|value| (*value).to_owned()).collect();
         let (mut options, explicit) = parse_with_explicit(&owned).expect("argv must parse");
         let before = (options.input_format, options.output_format, options.verbose);
@@ -4234,8 +4251,8 @@ mod tests {
         );
 
         for argv in [
-            ["claudex", "--prefill", "draft", "-p", "hi"],
-            ["claudex", "-p", "hi", "--prefill", "draft"],
+            ["codeness", "--prefill", "draft", "-p", "hi"],
+            ["codeness", "-p", "hi", "--prefill", "draft"],
         ] {
             let options = Options::try_parse_from(argv).expect("argv must parse");
             assert_eq!(options.prefill.as_deref(), Some("draft"), "{argv:?}");
@@ -4245,7 +4262,7 @@ mod tests {
         // Commander silently last-wins on a repeated non-collection option, and
         // this parser's `args_override_self` reproduces that.
         let repeated = Options::try_parse_from([
-            "claudex",
+            "codeness",
             "--prefill",
             "first",
             "--prefill",
@@ -4259,8 +4276,8 @@ mod tests {
         // An explicitly empty value is PRESENT (`Some("")`), not absent: legacy's
         // `if (options.prefill)` falsiness gate is the consumer's job
         // (`tty::prefill_input`), not the parser's.
-        let empty =
-            Options::try_parse_from(["claudex", "--prefill", "", "-p", "hi"]).expect("argv parses");
+        let empty = Options::try_parse_from(["codeness", "--prefill", "", "-p", "hi"])
+            .expect("argv parses");
         assert_eq!(empty.prefill.as_deref(), Some(""));
 
         // A missing value is a parse error, as in commander.
@@ -4300,14 +4317,14 @@ mod tests {
         );
 
         // Absent stays absent.
-        let absent = Options::try_parse_from(["claudex", "-p", "hi"]).expect("argv must parse");
+        let absent = Options::try_parse_from(["codeness", "-p", "hi"]).expect("argv must parse");
         assert_eq!(absent.advisor, None);
 
         // Both value spellings, in both argv orders, like every other value flag.
         for argv in [
-            vec!["claudex", "--advisor", "opus", "-p", "hi"],
-            vec!["claudex", "-p", "hi", "--advisor", "opus"],
-            vec!["claudex", "--advisor=opus", "-p", "hi"],
+            vec!["codeness", "--advisor", "opus", "-p", "hi"],
+            vec!["codeness", "-p", "hi", "--advisor", "opus"],
+            vec!["codeness", "--advisor=opus", "-p", "hi"],
         ] {
             let options = Options::try_parse_from(argv.clone()).expect("argv must parse");
             assert_eq!(options.advisor.as_deref(), Some("opus"), "{argv:?}");
@@ -4318,14 +4335,14 @@ mod tests {
         // legacy's exact declaration); legacy's `if (advisorOption)` is the
         // consumer gate that turns it into "no advisor".
         let empty =
-            Options::try_parse_from(["claudex", "--advisor=", "-p", "hi"]).expect("argv parses");
+            Options::try_parse_from(["codeness", "--advisor=", "-p", "hi"]).expect("argv parses");
         assert_eq!(empty.advisor.as_deref(), Some(""));
 
         // Commander's required-value scanner takes the NEXT token even when it
         // looks like an option (`--advisor --print hi` yields advisor
         // "--print"); clap needs `allow_hyphen_values` to match, and the same
         // argv must therefore NOT set `--print`.
-        let greedy = Options::try_parse_from(["claudex", "--advisor", "--print", "hi"])
+        let greedy = Options::try_parse_from(["codeness", "--advisor", "--print", "hi"])
             .expect("argv parses");
         assert_eq!(greedy.advisor.as_deref(), Some("--print"));
         assert!(!greedy.print);
@@ -4375,7 +4392,7 @@ mod tests {
             ),
         ];
         for (argv, expected) in cases {
-            let mut full = vec!["claudex"];
+            let mut full = vec!["codeness"];
             full.extend(argv.iter().copied());
             let options = Options::try_parse_from(full)
                 .unwrap_or_else(|error| panic!("`{argv:?}` must parse: {error}"));
@@ -4394,16 +4411,16 @@ mod tests {
     /// `debug_filter` records that instead of pretending otherwise.
     #[test]
     fn debug_filter_returns_the_stored_value_verbatim() {
-        let bare = Options::try_parse_from(["claudex", "--debug", "-p", "hi"]).unwrap();
+        let bare = Options::try_parse_from(["codeness", "--debug", "-p", "hi"]).unwrap();
         assert_eq!(bare.debug_filter(), Some(""));
         let filtered =
-            Options::try_parse_from(["claudex", "--debug=!1p,!file", "-p", "hi"]).unwrap();
+            Options::try_parse_from(["codeness", "--debug=!1p,!file", "-p", "hi"]).unwrap();
         assert_eq!(filtered.debug_filter(), Some("!1p,!file"));
-        let off = Options::try_parse_from(["claudex", "-p", "hi"]).unwrap();
+        let off = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
         assert_eq!(off.debug_filter(), None);
         // `--debug-file` enables debug without supplying a filter.
         let file =
-            Options::try_parse_from(["claudex", "--debug-file", "d.log", "-p", "hi"]).unwrap();
+            Options::try_parse_from(["codeness", "--debug-file", "d.log", "-p", "hi"]).unwrap();
         assert!(file.debug_enabled());
         assert_eq!(file.debug_filter(), None);
     }
@@ -4414,10 +4431,10 @@ mod tests {
     /// there is no argv shape that turns a config-`true` off.
     #[test]
     fn effective_verbose_folds_flag_over_config_like_legacy() {
-        let absent = Options::try_parse_from(["claudex", "-p", "hi"]).unwrap();
+        let absent = Options::try_parse_from(["codeness", "-p", "hi"]).unwrap();
         assert!(!absent.effective_verbose(false));
         assert!(absent.effective_verbose(true));
-        let present = Options::try_parse_from(["claudex", "--verbose", "-p", "hi"]).unwrap();
+        let present = Options::try_parse_from(["codeness", "--verbose", "-p", "hi"]).unwrap();
         assert!(present.effective_verbose(false));
         assert!(present.effective_verbose(true));
     }
@@ -4680,30 +4697,30 @@ mod tests {
     /// variadic stop rule, and the optional-value branch that must NOT swallow.
     #[test]
     fn commander_value_consumption_takes_option_shaped_tokens_when_required() {
-        let options = Options::try_parse_from(["claudex", "--agent", "--version"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--agent", "--version"]).unwrap();
         assert_eq!(options.agent.as_deref(), Some("--version"));
-        let options = Options::try_parse_from(["claudex", "--model", "--version"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--model", "--version"]).unwrap();
         assert_eq!(options.model.as_deref(), Some("--version"));
-        let options = Options::try_parse_from(["claudex", "--agent", "-1"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--agent", "-1"]).unwrap();
         assert_eq!(options.agent.as_deref(), Some("-1"));
         // `--help` is a clap built-in action; commander still swallows it here.
-        let options = Options::try_parse_from(["claudex", "--agent", "--help"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--agent", "--help"]).unwrap();
         assert_eq!(options.agent.as_deref(), Some("--help"));
-        let options = Options::try_parse_from(["claudex", "-n", "--version"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "-n", "--version"]).unwrap();
         assert_eq!(options.session_name.as_deref(), Some("--version"));
         // commander takes `--` as the value when it is in value position.
-        let options = Options::try_parse_from(["claudex", "--agent", "--"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--agent", "--"]).unwrap();
         assert_eq!(options.agent.as_deref(), Some("--"));
         // Variadic: the first value is unconditional...
-        let options = Options::try_parse_from(["claudex", "--tools", "--version"]).unwrap();
+        let options = Options::try_parse_from(["codeness", "--tools", "--version"]).unwrap();
         assert_eq!(options.tools, vec!["--version".to_owned()]);
         // ...but a later option-shaped token stops the run and parses as itself.
         let error =
-            Options::try_parse_from(["claudex", "--tools", "Read", "--version"]).unwrap_err();
+            Options::try_parse_from(["codeness", "--tools", "Read", "--version"]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
         // Optional value: `--debug` leaves `--version` alone (commander's
         // `option.optional` branch requires `!maybeOption(next)`).
-        let error = Options::try_parse_from(["claudex", "--debug", "--version"]).unwrap_err();
+        let error = Options::try_parse_from(["codeness", "--debug", "--version"]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 
@@ -4734,7 +4751,7 @@ mod tests {
                 continue;
             };
             let argv = vec![
-                "claudex".to_owned(),
+                "codeness".to_owned(),
                 format!("--{long}"),
                 sentinel.to_owned(),
             ];

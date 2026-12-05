@@ -14,16 +14,16 @@ The project uses GitHub Actions with these workflows:
 ## Release Gate
 
 - A release must use a `vX.Y.Z` tag or a manually dispatched version with the same exact shape.
-- `scripts/verify-release.py` requires the tag, `Cargo.toml` version, and `package.json` version to agree, checks the npm file allowlist and LF pinning, and derives `claudex-<version>-windows-x64.exe`.
+- `scripts/verify-release.py` requires the tag, `Cargo.toml` version, and `package.json` version to agree, checks the npm file allowlist and LF pinning, and derives `codeness-<version>-windows-x64.exe`.
 - `release.yml` runs a Windows test gate (Python/Node prerequisites, debug build, Node launcher suite, parallel Cargo suite, serial filters, and package-launcher smoke test) before the build job can be packaged.
-- `scripts/prepare-package.cjs` builds via Cargo metadata's actual target directory, stages exactly `bin/claudex.cjs` plus `target/release/claudex.exe`, and checks `--version`, `--help`, and invalid-option parity between the native binary and the launcher.
-- Package payload excludes the whole `target/` tree and every target-triple directory; only `target/release/claudex.exe` is shipped.
+- `scripts/prepare-package.cjs` builds via Cargo metadata's actual target directory, stages exactly `bin/codeness.cjs` plus `target/release/codeness.exe`, and checks `--version`, `--help`, and invalid-option parity between the native binary and the launcher.
+- Package payload excludes the whole `target/` tree and every target-triple directory; only `target/release/codeness.exe` is shipped.
 
 ## Local prerequisites
 
 - **Python**: `python` (3.8+) must be on `PATH` for the Windows PTY acceptance fixtures (`tests/tui_pty_acceptance.rs`, including prompt/transcript editor handoff and terminal copy/clipboard cases), permission-prompt tests, and many MCP fixtures. The Windows `py` launcher alone does not satisfy a fixture that declares `"command": "python"`. CI installs Python 3.12 and asserts the major/minor requirement before every Windows test lane.
 - **Node**: Node 24+ must be on `PATH` for `tests/package_launcher_fixture.rs`, which `cargo test` invokes, the launcher-only suite `node --test tests/package_launcher.test.cjs`, and `scripts/prepare-package.cjs`. CI installs Node 24 and fails fast if the active major is below 24.
-- **Target directory**: every workflow sets `CARGO_TARGET_DIR=target`. The Node launcher defaults to `<package root>/target/release/claudex.exe`; with a custom target directory or target triple, set `CLAUDEX_BINARY` (or pass the binary to `scripts\tui_snapshots.bat`). `scripts\release.bat --print-target-dir` and `cargo metadata` report the actual root. `scripts\prepare-package.cjs` reads Cargo metadata and stages the verified release binary into the fixed package layout.
+- **Target directory**: every workflow sets `CARGO_TARGET_DIR=target`. The Node launcher defaults to `<package root>/target/release/codeness.exe`; with a custom target directory or target triple, set `CODENESS_BINARY` (or pass the binary to `scripts\tui_snapshots.bat`). `scripts\release.bat --print-target-dir` and `cargo metadata` report the actual root. `scripts\prepare-package.cjs` reads Cargo metadata and stages the verified release binary into the fixed package layout.
 
 ## Status Badges
 
@@ -96,7 +96,7 @@ Add these badges to README.md after setting up the repository:
 ### Node launcher tests
 - **Setup**: `actions/setup-node@v4` with Node 24
 - **Command**: `node --test tests/package_launcher.test.cjs`
-- **Rust counterpart**: `tests/package_launcher_fixture.rs` runs in the Cargo test suite and invokes the same `bin/claudex.cjs` against a built binary.
+- **Rust counterpart**: `tests/package_launcher_fixture.rs` runs in the Cargo test suite and invokes the same `bin/codeness.cjs` against a built binary.
 
 ### Documentation
 - **Purpose**: Validate all documentation builds
@@ -111,7 +111,7 @@ Add these badges to README.md after setting up the repository:
 ### Nextest unit groups
 - **Platform**: Windows
 - **Install**: `taiki-e/install-action@nextest`
-- **Command**: `cargo nextest run --locked --all-features -E 'binary(claudex)'`
+- **Command**: `cargo nextest run --locked --all-features -E 'binary(codeness)'`
 - **Config**: `.config/nextest.toml` defines slow-timeouts, `retries = 0`, and one-thread groups for shell-background, plan, worktree, voice, and MCP-loopback tests. The `shell-background` group also contains `commands::tests::status_text_delegates_to_its_own_cwd_lookup`, which reads the process cwd twice. The job uploads `target/nextest/default/junit.xml` as `nextest-results`.
 - **Local**: `cargo install cargo-nextest --locked`, then `scripts\nextest.bat unit`. The wrapper clears host-injected provider variables and stale ConPTY scratch first.
 
@@ -123,7 +123,7 @@ Add these badges to README.md after setting up the repository:
 ### TUI golden frames (local, not a CI gate)
 - **Harness**: `tests/fast100_tui_snapshots.py` (real Windows ConPTY, serial)
 - **Check**: `scripts\tui_snapshots.bat check`
-- **Regenerate**: `scripts\tui_snapshots.bat generate target\release\claudex.exe`
+- **Regenerate**: `scripts\tui_snapshots.bat generate target\release\codeness.exe`
 - `check` compares only the visible grid; per-capture headers (binary path, exit code, byte count) are ignored.
 
 ## Running Locally
@@ -137,7 +137,7 @@ cargo fmt
 cargo fmt -- --check
 cargo clippy --all-features --all-targets -- -D warnings
 cargo test --locked --all-features
-cargo nextest run --locked --all-features -E 'binary(claudex)'
+cargo nextest run --locked --all-features -E 'binary(codeness)'
 node --test tests/package_launcher.test.cjs
 node scripts/prepare-package.cjs
 scripts\test.bat serial-groups

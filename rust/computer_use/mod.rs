@@ -114,7 +114,7 @@ pub fn log_debug(message: &str) {
 fn debug_logging_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        ["CLAUDEX_DEBUG", "CLAUDE_CODE_DEBUG", "DEBUG"]
+        ["CODENESS_DEBUG", "CLAUDE_CODE_DEBUG", "DEBUG"]
             .iter()
             .any(|key| {
                 std::env::var_os(key)

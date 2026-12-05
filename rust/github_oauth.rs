@@ -18,7 +18,7 @@ const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 /// GitHub's OAuth access token endpoint
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
-/// Default client ID for Claudex (matches Doge Code's public client)
+/// Default client ID for CodeNess (matches Doge Code's public client)
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DEFAULT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 
@@ -285,7 +285,7 @@ impl DeviceFlow {
         println!("\n╭─────────────────────────────────────────╮");
         println!("│  GitHub Device Authorization Required  │");
         println!("╰─────────────────────────────────────────╯\n");
-        println!("To authorize Claudex, please:");
+        println!("To authorize CodeNess, please:");
         println!("  1. Visit: {}", self.verification_uri);
         println!("  2. Enter code: {}\n", self.user_code);
         println!("Waiting for authorization...");
@@ -386,13 +386,13 @@ impl DeviceFlow {
     }
 }
 
-/// Get the path to the token storage file: ~/.claudex/github_token.json
+/// Get the path to the token storage file: ~/.codeness/github_token.json
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn token_path() -> Result<PathBuf> {
     Ok(crate::auth::config_dir()?.join("github_token.json"))
 }
 
-/// Store an access token to ~/.claudex/github_token.json
+/// Store an access token to ~/.codeness/github_token.json
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn store_token(token: &AccessToken) -> Result<()> {
     let path = token_path()?;
@@ -405,7 +405,7 @@ fn store_token_at(path: &Path, token: &AccessToken) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
-                "Failed to create the claudex config directory {}",
+                "Failed to create the codeness config directory {}",
                 parent.display()
             )
         })?;
@@ -426,7 +426,7 @@ fn store_token_at(path: &Path, token: &AccessToken) -> Result<()> {
     Ok(())
 }
 
-/// Load the stored token from ~/.claudex/github_token.json
+/// Load the stored token from ~/.codeness/github_token.json
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn load_token() -> Result<StoredToken> {
     let path = token_path()?;
@@ -476,10 +476,10 @@ mod tests {
     }
 
     #[test]
-    fn token_path_uses_home_claudex() {
+    fn token_path_uses_home_codeness() {
         let path = token_path().expect("token path");
-        if std::env::var_os("CLAUDEX_CONFIG_DIR").is_none() {
-            assert!(path.to_string_lossy().contains(".claudex"));
+        if std::env::var_os("CODENESS_CONFIG_DIR").is_none() {
+            assert!(path.to_string_lossy().contains(".codeness"));
         }
         assert!(path.to_string_lossy().ends_with("github_token.json"));
     }
@@ -536,7 +536,7 @@ mod tests {
         assert!(has_token_at(&path));
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(!on_disk.contains("gho_roundtrip"), "{on_disk}");
-        assert!(on_disk.contains("claudexCredential"), "{on_disk}");
+        assert!(on_disk.contains("codenessCredential"), "{on_disk}");
 
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -595,7 +595,7 @@ mod tests {
         store_token_at(&path, &access_token("gho_tamper_secret")).unwrap();
         let mut envelope: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        envelope["claudexCredential"]["payload"] = serde_json::Value::String("AAAA".to_owned());
+        envelope["codenessCredential"]["payload"] = serde_json::Value::String("AAAA".to_owned());
         std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
 
         let error = load_token_at(&path).unwrap_err();

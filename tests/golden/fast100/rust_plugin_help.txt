@@ -1,4 +1,4 @@
-Usage: claudex plugin|plugins [options] [command]
+Usage: codeness plugin|plugins [options] [command]
 
 Manage Claude Code plugins
 

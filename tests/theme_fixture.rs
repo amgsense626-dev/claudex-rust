@@ -210,15 +210,15 @@ fn start_tui(home: &Path) -> pty::PtySession {
         [
             ("HOME", home.to_path_buf()),
             ("USERPROFILE", home.to_path_buf()),
-            ("CLAUDEX_CONFIG_DIR", home.to_path_buf()),
+            ("CODENESS_CONFIG_DIR", home.to_path_buf()),
             ("CLAUDE_CONFIG_DIR", home.join("legacy")),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_string_lossy().into_owned())),
     );
     vars.extend(
         [
-            ("CLAUDEX_API_KEY", "fake-theme-fixture"),
-            ("CLAUDEX_MAX_RETRIES", "0"),
+            ("CODENESS_API_KEY", "fake-theme-fixture"),
+            ("CODENESS_MAX_RETRIES", "0"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("FORCE_COLOR", "3"),
         ]
@@ -227,7 +227,7 @@ fn start_tui(home: &Path) -> pty::PtySession {
     let block = pty::build_env_block(&vars).expect("isolated environment");
     let command = format!(
         "\"{}\" --model claude-opus-5 --api-format anthropic --base-url http://127.0.0.1:1",
-        env!("CARGO_BIN_EXE_claudex")
+        env!("CARGO_BIN_EXE_codeness")
     );
     pty::PtySession::spawn_with_env(
         &command,

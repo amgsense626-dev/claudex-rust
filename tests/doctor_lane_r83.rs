@@ -1,9 +1,9 @@
-//! LANE r83-doctor — `claudex doctor` against legacy's real commander grammar
+//! LANE r83-doctor — `codeness doctor` against legacy's real commander grammar
 //! and legacy's real diagnostic facts.
 //!
 //! ## What the brief claimed, and what was measurable
 //!
-//! The brief said `claudex doctor` prints one line and that the port invented a
+//! The brief said `codeness doctor` prints one line and that the port invented a
 //! `--details` flag with no legacy counterpart. Both were re-measured here
 //! rather than inherited:
 //!
@@ -48,14 +48,14 @@ use std::path::Path;
 /// flips the installation type). Clearing them is what makes the fact-line
 /// assertions below deterministic rather than host-dependent.
 fn binary() -> std::process::Command {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_codeness"));
     for name in [
-        "CLAUDEX_MODEL",
+        "CODENESS_MODEL",
         "ANTHROPIC_MODEL",
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_API_KEY",
         "DOGE_API_KEY",
-        "CLAUDEX_API_KEY",
+        "CODENESS_API_KEY",
         "OPENAI_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_AUTH_TOKEN",
@@ -64,7 +64,7 @@ fn binary() -> std::process::Command {
         "ENABLE_PID_BASED_VERSION_LOCKING",
         "XDG_STATE_HOME",
         "NODE_ENV",
-        "CLAUDEX_MCP_CONFIG",
+        "CODENESS_MCP_CONFIG",
         "DISABLE_INSTALLATION_CHECKS",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
         "CLAUDE_CODE_SIMPLE",
@@ -95,14 +95,14 @@ fn run_with(dir: &Path, env: &[(&str, &str)], argv: &[&str]) -> (Option<i32>, St
     // (DISABLE_AUTOUPDATER set)" for a run whose own environment had that
     // variable removed. That is correct product behaviour and a broken fixture.
     command
-        .env("CLAUDEX_CONFIG_DIR", dir.join("claudex-home"))
+        .env("CODENESS_CONFIG_DIR", dir.join("codeness-home"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy-home"))
         .env("HOME", dir.join("home"))
         .env("USERPROFILE", dir.join("home"));
     for (name, value) in env {
         command.env(name, value);
     }
-    let output = command.output().expect("spawn claudex");
+    let output = command.output().expect("spawn codeness");
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -270,8 +270,8 @@ fn doctor_grammar_matches_the_commander_capture() {
         let (code, stdout, stderr) = run(argv);
         let out_ok = match want_out {
             Out::Empty => stdout.is_empty(),
-            Out::Help => stdout.starts_with("Usage: claudex doctor [options]\n"),
-            Out::Run => stdout.starts_with("Claudex doctor: Rust CLI core is available."),
+            Out::Help => stdout.starts_with("Usage: codeness doctor [options]\n"),
+            Out::Run => stdout.starts_with("CodeNess doctor: Rust CLI core is available."),
         };
         let err_ok = match want_err {
             None => stderr.is_empty(),
@@ -373,7 +373,7 @@ fn suggestions_only_ever_name_help_never_a_global_flag() {
 #[test]
 fn help_bytes_are_unchanged_by_the_grammar_port() {
     const DOCTOR_HELP: &str = concat!(
-        "Usage: claudex doctor [options]\n",
+        "Usage: codeness doctor [options]\n",
         "\n",
         "Check the health of your Claude Code auto-updater. Note: The workspace trust\n",
         "dialog is skipped and stdio servers from .mcp.json are spawned for health\n",
@@ -413,9 +413,9 @@ fn the_report_carries_the_diagnostic_facts() {
         "a clean `doctor` wrote to stderr: {stderr:?}"
     );
 
-    let version = claudex_version();
+    let version = codeness_version();
     for expected in [
-        "Claudex doctor: Rust CLI core is available.",
+        "CodeNess doctor: Rust CLI core is available.",
         // `newest_capabilities_fixture.rs:107` pins this exact line, and it is
         // also the only line the OLD report had; both survive the rewrite.
         "core: available",
@@ -456,29 +456,29 @@ fn the_report_carries_the_diagnostic_facts() {
         stdout.contains(&dir.display().to_string()),
         "the report's working directory is not this run's cwd:\n{stdout}"
     );
-    // `CLAUDEX_CONFIG_DIR` is unset here, so the config line names the RESOLVED
-    // home rather than the literal `"<default ~/.claudex>"` placeholder the old
+    // `CODENESS_CONFIG_DIR` is unset here, so the config line names the RESOLVED
+    // home rather than the literal `"<default ~/.codeness>"` placeholder the old
     // report printed. A placeholder would satisfy "contains Config directory",
     // which is exactly the fake this assertion forbids.
     assert!(
-        !stdout.contains("<default ~/.claudex>"),
+        !stdout.contains("<default ~/.codeness>"),
         "the config directory is a placeholder, not the resolved path:\n{stdout}"
     );
     // No credential is set (the spawn scrubbed all four families), so the report
     // must say so rather than silently omitting the line.
     assert!(
         stdout.contains(
-            "Provider credentials: anthropic=missing, openai=missing, claudex=missing, \
+            "Provider credentials: anthropic=missing, openai=missing, codeness=missing, \
              oauth_bearer=missing"
         ),
         "the credential line must report absence explicitly:\n{stdout}"
     );
 }
 
-fn claudex_version() -> String {
+fn codeness_version() -> String {
     let (code, stdout, _) = run(&["--version"]);
     assert_eq!(code, Some(0), "`--version` exit code");
-    // `claudex <version> (Claude Code)` — take the first token.
+    // `codeness <version> (Claude Code)` — take the first token.
     stdout
         .split_whitespace()
         .next()
@@ -679,13 +679,13 @@ fn the_neighbouring_fixtures_pins_still_hold() {
     let (code, stdout, _) = run(&["doctor"]);
     assert_eq!(code, Some(0));
     assert!(
-        !stdout.starts_with("Usage: claudex doctor"),
+        !stdout.starts_with("Usage: codeness doctor"),
         "bare doctor printed help instead of running"
     );
     // cli_subcommand_help_fixture: `doctor --help extra` is still help.
     let (code, stdout, _) = run(&["doctor", "--help", "extra"]);
     assert_eq!(code, Some(0));
-    assert!(stdout.starts_with("Usage: claudex doctor [options]\n"));
+    assert!(stdout.starts_with("Usage: codeness doctor [options]\n"));
     // newest_capabilities_fixture: the `/doctor` slash command goes through
     // `commands::doctor_details`, which is now the same report. Asserted through
     // the CLI verb here because the slash path needs a provider-backed session;
@@ -768,7 +768,7 @@ fn doctor_memory_row_follows_real_instruction_files() {
 #[test]
 fn doctor_plugin_row_follows_the_discovery_report() {
     let dir = scratch("plugin-health");
-    let manifest = dir.join(".claudex/plugins/broken/.claude-plugin/plugin.json");
+    let manifest = dir.join(".codeness/plugins/broken/.claude-plugin/plugin.json");
     std::fs::create_dir_all(manifest.parent().unwrap()).expect("plugin dir");
     std::fs::write(&manifest, "{not a manifest").expect("broken manifest");
 
@@ -804,9 +804,9 @@ fn doctor_mcp_row_follows_declared_configs() {
     assert!(mcp.contains(".mcp.json"), "{mcp}");
 
     std::fs::remove_file(&project).unwrap();
-    std::fs::create_dir_all(dir.join("claudex-home")).unwrap();
+    std::fs::create_dir_all(dir.join("codeness-home")).unwrap();
     std::fs::write(
-        dir.join("claudex-home/mcp.json"),
+        dir.join("codeness-home/mcp.json"),
         r#"{"mcpServers":{"ok":{"type":"stdio","command":"echo"}}}"#,
     )
     .expect("user mcp");
@@ -829,9 +829,9 @@ fn doctor_mcp_row_follows_declared_configs() {
 #[test]
 fn doctor_install_method_row_follows_the_config() {
     let dir = scratch("install-health");
-    std::fs::create_dir_all(dir.join("claudex-home")).unwrap();
+    std::fs::create_dir_all(dir.join("codeness-home")).unwrap();
     std::fs::write(
-        dir.join("claudex-home/config.json"),
+        dir.join("codeness-home/config.json"),
         r#"{"installMethod":"npm-global"}"#,
     )
     .expect("config");
@@ -843,7 +843,7 @@ fn doctor_install_method_row_follows_the_config() {
     assert!(method.contains("npm-global"), "{method}");
 
     std::fs::write(
-        dir.join("claudex-home/config.json"),
+        dir.join("codeness-home/config.json"),
         r#"{"installMethod":"native"}"#,
     )
     .expect("config");

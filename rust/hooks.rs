@@ -792,7 +792,7 @@ pub const MEASURED_POWERSHELL_HOOK_START_P_MAX_MS: u64 = 6_829;
 /// The env var legacy's `getSessionEndHookTimeoutMs` reads
 /// (`src/utils/hooks.ts:176-182`). Same name, same semantics: the port is the
 /// Rust CLI, but this knob is a runtime escape hatch for slow teardown hosts, so
-/// inventing a `CLAUDEX_` alias would strand users who follow the documented
+/// inventing a `CODENESS_` alias would strand users who follow the documented
 /// name.
 pub const SESSION_END_HOOK_TIMEOUT_MS_ENV: &str = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
 
@@ -846,17 +846,17 @@ pub(crate) static SESSION_END_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::M
 #[cfg(test)]
 pub(crate) fn lock_session_end_env() -> std::sync::MutexGuard<'static, ()> {
     // The shared process-environment lock, not a hooks-local one: several
-    // modules mutate `CLAUDEX_CONFIG_DIR`, and a per-module mutex only serialises
+    // modules mutate `CODENESS_CONFIG_DIR`, and a per-module mutex only serialises
     // a module against itself.
     crate::test_support::process_env_guard()
 }
 
-/// `getClaudeConfigHomeDir()` for this CLI: `$CLAUDEX_CONFIG_DIR` or
-/// `~/.claudex`. The Rust CLI never writes into the legacy `~/.doge` tree.
-pub fn claudex_config_home() -> Option<PathBuf> {
-    std::env::var_os("CLAUDEX_CONFIG_DIR")
+/// `getClaudeConfigHomeDir()` for this CLI: `$CODENESS_CONFIG_DIR` or
+/// `~/.codeness`. The Rust CLI never writes into the legacy `~/.doge` tree.
+pub fn codeness_config_home() -> Option<PathBuf> {
+    std::env::var_os("CODENESS_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| crate::config::home_dir().map(|home| home.join(".claudex")))
+        .or_else(|| crate::config::home_dir().map(|home| home.join(".codeness")))
 }
 
 /// The `getHookEnvFilePath` file name for one hook execution:
@@ -906,7 +906,7 @@ pub fn hook_env_file_path_in(
 
 /// [`hook_env_file_path_in`] against this CLI's config home.
 pub fn hook_env_file_path(session_id: &str, event: HookEvent, index: usize) -> Option<PathBuf> {
-    hook_env_file_path_in(&claudex_config_home()?, session_id, event, index)
+    hook_env_file_path_in(&codeness_config_home()?, session_id, event, index)
 }
 
 /// Legacy `getSessionEnvDirPath` (`src/utils/sessionEnvironment.ts:15-23`):
@@ -1955,7 +1955,7 @@ impl SessionEnvConfig {
     /// platform gate.
     pub fn current() -> Option<Self> {
         Some(Self {
-            config_home: claudex_config_home()?,
+            config_home: codeness_config_home()?,
             platform_supported: !cfg!(windows),
         })
     }
@@ -3677,8 +3677,8 @@ const HOOK_SECRET_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_FOUNDRY_API_KEY",
-    "CLAUDEX_API_KEY",
-    "CLAUDEX_VERTEX_ACCESS_TOKEN",
+    "CODENESS_API_KEY",
+    "CODENESS_VERTEX_ACCESS_TOKEN",
     "DOGE_API_KEY",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
@@ -7659,7 +7659,7 @@ mod tests {
     fn process_hook_honors_pre_cancel() {
         let hooks = ProcessHooks::new().with_command(
             HookEvent::PreToolUse,
-            HookCommand::new("missing-claudex-hook", Vec::<String>::new()),
+            HookCommand::new("missing-codeness-hook", Vec::<String>::new()),
         );
         let cancelled = AtomicBool::new(true);
         let context = HookContext {
@@ -10306,11 +10306,11 @@ mod tests {
         // process globals; the variable is restored on drop before the lock
         // releases, matching `OverrideGuard::set` below.
         let lock = crate::hooks::lock_session_end_env();
-        let previous = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let previous = std::env::var_os("CODENESS_CONFIG_DIR");
         // SAFETY: single test at a time on this variable (holding `lock`), and
         // it is restored before the lock releases.
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", home.path());
+            std::env::set_var("CODENESS_CONFIG_DIR", home.path());
         }
         let _ = &lock;
         let mut hooks = ProcessHooks::new()
@@ -10391,8 +10391,8 @@ mod tests {
         // SAFETY: still holding `lock`; restored before it releases.
         unsafe {
             match previous {
-                Some(value) => std::env::set_var("CLAUDEX_CONFIG_DIR", value),
-                None => std::env::remove_var("CLAUDEX_CONFIG_DIR"),
+                Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
+                None => std::env::remove_var("CODENESS_CONFIG_DIR"),
             }
         }
     }
@@ -10419,7 +10419,7 @@ mod tests {
                 )
             }
         }
-        let env_path = std::env::temp_dir().join("claudex-hook-env-test.sh");
+        let env_path = std::env::temp_dir().join("codeness-hook-env-test.sh");
         let context = HookContext {
             cancelled: &AtomicBool::new(false),
             timeout: Duration::from_secs(10),
@@ -10593,7 +10593,7 @@ mod tests {
                     "command": command,
                     // Seconds, per `hook_timeout_setting`. This fixture starts
                     // five PowerShell child processes per run; at 30 s a fully
-                    // loaded `cargo test --bin claudex` (6.4k tests on 20 cores)
+                    // loaded `cargo test --bin codeness` (6.4k tests on 20 cores)
                     // can starve a child past the budget and the hook reports
                     // `timed out` — measured once in a parallel gate while the
                     // same test passes alone in ~9.7 s. The budget is scheduling
@@ -10789,7 +10789,7 @@ mod tests {
         let document = settings_document(&["UserPromptSubmit"], &command);
         let inline = serde_json::to_string(&document).unwrap();
         let options =
-            crate::cli_args::Options::try_parse_from(["claudex", "--settings", &inline]).unwrap();
+            crate::cli_args::Options::try_parse_from(["codeness", "--settings", &inline]).unwrap();
         let registry = crate::ToolRegistry::discover(
             &options,
             crate::tools::definitions_for_tools(),

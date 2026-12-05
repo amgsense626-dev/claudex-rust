@@ -1936,9 +1936,9 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
 
 /// What the wizard writes when it finishes, in the two-document shape legacy
 /// uses. `config_patch` is merged into the global config (Rust:
-/// `~/.claudex/config.json`) and `credentials_document` is the secure store
+/// `~/.codeness/config.json`) and `credentials_document` is the secure store
 /// document that goes under `customApiEndpoint` (Rust:
-/// `~/.claudex/.credentials.json`).
+/// `~/.codeness/.credentials.json`).
 ///
 /// Keys and shapes are legacy's: `customApiProviders` (apiKey stripped),
 /// `currentCustomApiProviderId`, `customApiKeyResponses` from

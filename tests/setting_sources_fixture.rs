@@ -4,7 +4,7 @@
 //! `config.rs` `SettingsResolver::resolve_selection` reads only
 //! `setting_source_is_enabled(SettingSource::User)` — the process-wide store
 //! installed by `main.rs:592-606`. That claim was unverified at CLI level; this
-//! fixture verifies it against the real binary (`env!("CARGO_BIN_EXE_claudex")`).
+//! fixture verifies it against the real binary (`env!("CARGO_BIN_EXE_codeness")`).
 //!
 //! Legacy truth being pinned:
 //! * `src/main.tsx:510-513` — the flag is applied only when present; an
@@ -16,7 +16,7 @@
 //!   source, so `CLAUDE.md` in the project is excluded under
 //!   `--setting-sources user`.
 //!
-//! Hermetic rules: `CLAUDEX_CONFIG_DIR` and the legacy home var
+//! Hermetic rules: `CODENESS_CONFIG_DIR` and the legacy home var
 //! (`CLAUDE_CONFIG_DIR`) are pinned to the tempdir, no host absolute path is
 //! encoded in any expectation, and the provider is a loopback mock
 //! (127.0.0.1, ephemeral port, pattern copied from `tests/integration_main.rs`)
@@ -92,12 +92,12 @@ fn response(text: &str) -> String {
 /// `CLAUDE.md` leg can load (tests/integration_main.rs sets it only because
 /// those tests do not want memory files).
 fn cli(dir: &std::path::Path, url: &str, args: &[&str]) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.join("legacy"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_API_KEY", "fixture")
         .env_remove("CLAUDE_CODE_DISABLE_CLAUDE_MDS")
         .env_remove("NODE_ENV")
         .env_remove("CI")
@@ -107,8 +107,8 @@ fn cli(dir: &std::path::Path, url: &str, args: &[&str]) -> std::process::Output 
         .env_remove("ANTHROPIC_MODEL")
         .env_remove("OPENAI_BASE_URL")
         .env_remove("DOGE_API_KEY")
-        .env_remove("CLAUDEX_MODEL")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_MODEL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .env_remove("CLAUDE_CODE_SIMPLE")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
@@ -124,11 +124,11 @@ fn cli(dir: &std::path::Path, url: &str, args: &[&str]) -> std::process::Output 
 #[test]
 fn bad_setting_source_is_rejected_with_the_verbatim_message_and_exit_1() {
     let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_API_KEY", "fixture")
         .args(["-p", "--setting-sources", "bogus", "hi"])
         .output()
         .unwrap();

@@ -326,11 +326,11 @@ fn run_sdk(
     sdk_url: &str,
     extra: &[&str],
 ) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .args([
@@ -733,9 +733,9 @@ fn sdk_url_rejects_an_explicitly_conflicting_format_pair_with_legacy_bytes() {
 #[test]
 fn sdk_url_is_hidden_from_help_and_accepted_in_both_argv_orders() {
     let dir = tempfile::tempdir().unwrap();
-    let help = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let help = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .arg("--help")
         .output()
         .unwrap();
@@ -755,10 +755,10 @@ fn sdk_url_is_hidden_from_help_and_accepted_in_both_argv_orders() {
         vec!["--sdk-url", "http://127.0.0.1:1/session", "-p", "hi"],
         vec!["-p", "hi", "--sdk-url", "http://127.0.0.1:1/session"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+        let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-            .env("CLAUDEX_API_KEY", "fixture-key")
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_API_KEY", "fixture-key")
             .args(&args)
             .stdin(Stdio::null())
             .output()

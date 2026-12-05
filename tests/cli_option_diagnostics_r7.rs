@@ -32,7 +32,7 @@ fn commander_option_value_diagnostics_are_exact_on_the_real_binary() {
     ];
     let home = tempfile::tempdir().expect("isolated HOME");
     for (args, expected) in cases {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
         command.env_clear().current_dir(home.path()).args(args);
         for name in ["PATH", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
             if let Some(value) = std::env::var_os(name) {
@@ -42,17 +42,17 @@ fn commander_option_value_diagnostics_are_exact_on_the_real_binary() {
         let output = command
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
-            .env("CLAUDEX_CONFIG_DIR", home.path().join("config"))
+            .env("CODENESS_CONFIG_DIR", home.path().join("config"))
             .env("CLAUDE_CONFIG_DIR", home.path().join("legacy-config"))
             .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-            .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+            .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
             .env("DOGE_BASE_URL", "http://127.0.0.1:9")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
-            .env("CLAUDEX_API_KEY", "sk-mock")
+            .env("CODENESS_API_KEY", "sk-mock")
             .env("NO_COLOR", "1")
             .env("TERM", "dumb")
             .output()
-            .expect("run real claudex binary");
+            .expect("run real codeness binary");
         assert_eq!(output.status.code(), Some(1), "argv={args:?}");
         assert!(output.stdout.is_empty(), "argv={args:?}");
         assert_eq!(output.stderr, expected.as_bytes(), "argv={args:?}");

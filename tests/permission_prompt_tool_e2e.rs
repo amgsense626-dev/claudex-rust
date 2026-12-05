@@ -1,5 +1,5 @@
 //! r100 / lane PROMPTVERIFY — `--permission-prompt-tool` end to end, through the
-//! REAL `claudex` binary.
+//! REAL `codeness` binary.
 //!
 //! Round 99 landed the *consumer* of `--permission-prompt-tool`
 //! (`tool_loop::dispatch_call_with_permission_prompt`) and its call site in
@@ -170,7 +170,7 @@ const REMOVE_ENV: &[&str] = &[
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_BASE_URL",
-    "CLAUDEX_BASE_URL",
+    "CODENESS_BASE_URL",
     "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
     "CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP",
     "CLAUDE_CODE_DISABLE_FAST_MODE",
@@ -249,33 +249,33 @@ fn read_calls(log: &Path) -> Vec<Value> {
 /// non-terminal `-p` run), with every ambient provider/credential var removed.
 fn run_cli(dir: &Path, provider: &Provider, mcp_mode: &str, prompt_tool: Option<&str>) -> Run {
     let home = dir.join("home");
-    std::fs::create_dir_all(home.join(".claudex")).unwrap();
+    std::fs::create_dir_all(home.join(".codeness")).unwrap();
     let log = dir.join("prompt-calls.jsonl");
     let target = dir.join("prompt-target.txt");
     let _ = std::fs::remove_file(&log);
     let _ = std::fs::remove_file(&target);
 
     let args = cli_args(dir, &provider.url, mcp_mode, prompt_tool);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .args(&args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("CLAUDEX_CONFIG_DIR", home.join(".claudex"))
+        .env("CODENESS_CONFIG_DIR", home.join(".codeness"))
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_MAX_RETRIES", "0")
         .env("API_TIMEOUT_MS", "15000");
     for name in REMOVE_ENV {
         command.env_remove(name);
     }
-    let mut child = command.spawn().expect("spawn claudex");
+    let mut child = command.spawn().expect("spawn codeness");
     let deadline = Instant::now() + Duration::from_secs(40);
     let code = loop {
-        match child.try_wait().expect("wait claudex") {
+        match child.try_wait().expect("wait codeness") {
             Some(status) => break status.code(),
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
             None => {

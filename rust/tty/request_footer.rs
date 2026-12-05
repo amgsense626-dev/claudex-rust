@@ -345,8 +345,8 @@ mod tests {
         let footer = RequestFooter::new("部署[128k]", ProviderKind::OpenAiResponses);
         let effort = EffortReport::Requested("max".into());
         footer.usage.begin_request(now);
-        footer.observe(&json!({"input_tokens":7,"output_tokens":6}), now);
         let observed = now + std::time::Duration::from_secs(2);
+        footer.observe(&json!({"input_tokens":7,"output_tokens":6}), observed);
         for (width, budget) in [(125, 1), (48, 3), (30, 4)] {
             let rows = footer.rows(&effort, observed, width, budget, &theme);
             let text = rows

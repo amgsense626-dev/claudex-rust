@@ -32,7 +32,7 @@
 //! ## Why the real binary
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so this test cannot name
-//! the parser. It spawns `CARGO_BIN_EXE_claudex` against a loopback SSE fixture
+//! the parser. It spawns `CARGO_BIN_EXE_codeness` against a loopback SSE fixture
 //! exactly as `tests/api_stream_lane_r80.rs` does — the real HTTP read path, the
 //! real SSE splitter, the real `providers::RichStream` assembly and the real
 //! stream-json emitter.
@@ -98,23 +98,23 @@ fn sse_server(frames: Vec<Vec<u8>>) -> (String, thread::JoinHandle<Vec<String>>)
 
 /// Run the binary against `url` in `dir`, returning stdout on success.
 fn cli(dir: &Path, url: &str, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "lane-mcpchildren-r101")
-        .env("CLAUDEX_BASE_URL", url)
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "lane-mcpchildren-r101")
+        .env("CODENESS_BASE_URL", url)
         .env("ANTHROPIC_BASE_URL", url)
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
         .env_remove("NODE_ENV")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .expect("the claudex binary runs");
+        .expect("the codeness binary runs");
     assert!(
         output.status.success(),
-        "claudex exited {:?}\nstderr:\n{}",
+        "codeness exited {:?}\nstderr:\n{}",
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );

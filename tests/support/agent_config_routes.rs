@@ -99,7 +99,7 @@ fn isolated_route_command(
     native: &std::path::Path,
     doge: &std::path::Path,
 ) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codeness"));
     cmd.env_clear();
     for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(v) = std::env::var_os(key) {
@@ -117,9 +117,9 @@ fn isolated_route_command(
         cmd.env(key, root.join("home"));
     }
     cmd.current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", native)
+        .env("CODENESS_CONFIG_DIR", native)
         .env("CLAUDE_CONFIG_DIR", doge)
-        .env("CLAUDEX_API_KEY", "local-fixture")
+        .env("CODENESS_API_KEY", "local-fixture")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
@@ -127,7 +127,7 @@ fn isolated_route_command(
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("ENABLE_TOOL_SEARCH", "false")
         .env("API_TIMEOUT_MS", "3000")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .stdin(Stdio::null());
     cmd
 }
@@ -292,7 +292,7 @@ fn fallback_policy_checks_the_exact_deployment_before_install_and_before_replay(
         });
         let output = isolated_route_command(root.path(), &native, &doge)
             .env("LOCAL_ROUTE_KEY", "fixture-only")
-            .env("CLAUDEX_MAX_RETRIES", "3")
+            .env("CODENESS_MAX_RETRIES", "3")
             .args([
                 "-p",
                 "fallback policy receipt",
@@ -355,7 +355,7 @@ fn fallback_policy_preserves_native_family_rules_and_denies_empty_allowlists() {
             // concrete first-party id the allowlist names. That vocabulary is
             // deliberately opt-in in the Rust runtime, so the fixture must
             // enable the migration boundary it is exercising.
-            .env("CLAUDEX_LEGACY_MODEL_MIGRATION", "1")
+            .env("CODENESS_LEGACY_MODEL_MIGRATION", "1")
             .args([
                 "-p",
                 "/cost",
@@ -489,7 +489,7 @@ fn fallback_policy_is_revalidated_when_switching_provider_in_a_live_session() {
         .unwrap();
         let mut cmd = isolated_route_command(root.path(), &native, &doge);
         cmd.env("LOCAL_ROUTE_KEY", "fixture-only")
-            .env("CLAUDEX_MAX_RETRIES", "3")
+            .env("CODENESS_MAX_RETRIES", "3")
             .env("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0");
         let vars: Vec<_> = cmd
             .get_envs()
@@ -502,7 +502,7 @@ fn fallback_policy_is_revalidated_when_switching_provider_in_a_live_session() {
             .collect();
         let command = format!(
             "\"{}\" --tools \"\" --fallback-model {BACKUP} warm-up",
-            env!("CARGO_BIN_EXE_claudex")
+            env!("CARGO_BIN_EXE_codeness")
         );
         let mut session = PtySession::spawn_with_env(
             &command,

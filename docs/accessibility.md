@@ -1,4 +1,4 @@
-# Accessibility in the Claudex TUI
+# Accessibility in the CodeNess TUI
 
 This file describes what the terminal UI actually ships today. It used to
 document a set of modules (`keyboard_navigation.rs`, `screen_reader.rs`,
@@ -40,7 +40,7 @@ ceilings — if a palette is hard to read on your terminal, that is a bug in the
 palette, not a missing feature.
 
 **Localized text.** Embedded translations fall back to English key-by-key, and
-an optional `CLAUDEX_LOCALES_DIR` can supply validated `<locale>.json` packs.
+an optional `CODENESS_LOCALES_DIR` can supply validated `<locale>.json` packs.
 Packs are size/nesting bounded, NFC-normalized, and stripped of terminal control
 and explicit bidi-override characters before rendering. Translation helpers
 offer width-aware truncation so a long or wide localized label cannot overflow

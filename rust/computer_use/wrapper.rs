@@ -1210,7 +1210,7 @@ pub const DENIED_APPS_SETTINGS_KEY: &str = "deniedApps";
 /// `getUserDeniedBundleIds` (`src/utils/computerUse/wrapper.tsx:64-65`).
 ///
 /// Reads the **user** settings chain only — `~/.doge/settings.json`, then
-/// `~/.claudex/config.json`, then `~/.claudex/settings.json`, later winning
+/// `~/.codeness/config.json`, then `~/.codeness/settings.json`, later winning
 /// ([`crate::config::SettingsPaths::read_user_setting`]) — deliberately not
 /// the project / local / policy / `--settings` layers: this is the *user's*
 /// deny list, and a repository must not be able to widen it by committing a
@@ -2666,30 +2666,30 @@ mod tests {
         use crate::config::SettingsPaths;
         let _guard = crate::test_support::process_env_guard();
         let dir = tempfile::tempdir().unwrap();
-        let claudex = dir.path().join("claudex");
+        let codeness = dir.path().join("codeness");
         let legacy = dir.path().join("legacy");
-        std::fs::create_dir_all(&claudex).unwrap();
+        std::fs::create_dir_all(&codeness).unwrap();
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(
-            SettingsPaths::for_default_dir(&claudex).user_settings_file(),
+            SettingsPaths::for_default_dir(&codeness).user_settings_file(),
             settings_json,
         )
         .unwrap();
-        let previous_claudex = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let previous_codeness = std::env::var_os("CODENESS_CONFIG_DIR");
         let previous_legacy = std::env::var_os("CLAUDE_CONFIG_DIR");
         // SAFETY: `crate::test_support::process_env_guard` serialises every test
         // in this binary that mutates the variables the settings resolver reads,
         // and both are restored below, before the guard is released.
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", &claudex);
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
             std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
         }
         let result = body();
         // SAFETY: same critical section — the guard is still held.
         unsafe {
-            match previous_claudex {
-                Some(value) => std::env::set_var("CLAUDEX_CONFIG_DIR", value),
-                None => std::env::remove_var("CLAUDEX_CONFIG_DIR"),
+            match previous_codeness {
+                Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
+                None => std::env::remove_var("CODENESS_CONFIG_DIR"),
             }
             match previous_legacy {
                 Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),

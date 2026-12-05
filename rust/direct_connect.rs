@@ -121,7 +121,7 @@ pub enum DirectConnectEvent {
     Disconnected,
 }
 
-/// Headless prompt runner shared by `claudex open` and `claudex server connect`.
+/// Headless prompt runner shared by `codeness open` and `codeness server connect`.
 ///
 /// Legacy's `connectHeadless.ts` is absent from the restored tree; this keeps
 /// the shape the existing Rust extension had: send one user turn, print every
@@ -1508,13 +1508,13 @@ mod tests {
     fn connect_argv_rewrite_matches_the_legacy_headless_path() {
         assert_eq!(
             rewrite_connect_argv(&[
-                "claudex".to_owned(),
+                "codeness".to_owned(),
                 "-p".to_owned(),
                 "hi".to_owned(),
                 "cc://host?authToken=secret".to_owned(),
             ]),
             ConnectArgvRewrite::Headless(vec![
-                "claudex".to_owned(),
+                "codeness".to_owned(),
                 "open".to_owned(),
                 "cc://host?authToken=secret".to_owned(),
                 "-p".to_owned(),
@@ -1523,26 +1523,26 @@ mod tests {
         );
         assert_eq!(
             rewrite_connect_argv(&[
-                "claudex".to_owned(),
+                "codeness".to_owned(),
                 "--print".to_owned(),
                 "cc+unix:///tmp/sock".to_owned(),
             ]),
             ConnectArgvRewrite::Headless(vec![
-                "claudex".to_owned(),
+                "codeness".to_owned(),
                 "open".to_owned(),
                 "cc+unix:///tmp/sock".to_owned(),
                 "--print".to_owned(),
             ])
         );
         assert_eq!(
-            rewrite_connect_argv(&["claudex".to_owned(), "cc://host".to_owned()]),
+            rewrite_connect_argv(&["codeness".to_owned(), "cc://host".to_owned()]),
             ConnectArgvRewrite::Interactive {
                 url: "cc://host".to_owned(),
             }
         );
         assert_eq!(
             rewrite_connect_argv(&[
-                "claudex".to_owned(),
+                "codeness".to_owned(),
                 "open".to_owned(),
                 "cc://host".to_owned()
             ]),
@@ -1550,7 +1550,7 @@ mod tests {
         );
         assert_eq!(
             rewrite_connect_argv(&[
-                "claudex".to_owned(),
+                "codeness".to_owned(),
                 "server".to_owned(),
                 "connect".to_owned(),
                 "cc+unix:///tmp/sock".to_owned(),
@@ -1560,7 +1560,7 @@ mod tests {
         );
         assert_eq!(
             rewrite_connect_argv(&[
-                "claudex".to_owned(),
+                "codeness".to_owned(),
                 "--debug".to_owned(),
                 "mcp".to_owned(),
                 "cc://host".to_owned(),
@@ -1568,7 +1568,7 @@ mod tests {
             ConnectArgvRewrite::NotConnect
         );
         assert_eq!(
-            rewrite_connect_argv(&["claudex".to_owned(), "hello".to_owned()]),
+            rewrite_connect_argv(&["codeness".to_owned(), "hello".to_owned()]),
             ConnectArgvRewrite::NotConnect
         );
     }

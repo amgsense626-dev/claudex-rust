@@ -106,7 +106,7 @@ pub fn build_setup(
         command: std::env::current_exe()
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "claudex".to_owned()),
+            .unwrap_or_else(|| "codeness".to_owned()),
         args: script_args(bundled),
         scope: "dynamic",
     }];

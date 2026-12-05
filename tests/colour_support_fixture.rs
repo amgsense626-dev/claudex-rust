@@ -54,15 +54,15 @@
 //!
 //! **So the Rust CLI's rejection IS parity, and the hunk my brief asked for would have
 //! been a divergence.** `cli_args.rs` is untouched and no `.lane/cli-args.hunk.txt`
-//! exists: it would have made `claudex --no-color` accept an argument legacy exits 1 on.
+//! exists: it would have made `codeness --no-color` accept an argument legacy exits 1 on.
 //! The env half of the ladder — `FORCE_COLOR`, `TERM`, `COLORTERM`, `TERM_PROGRAM`, the
 //! CI vendors, `TEAMCITY_VERSION`, `TMUX`, isTTY — is reachable in legacy and is what
 //! `colour::level()` now honours.
 
 use std::process::Command;
 
-fn claudex() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudex"));
+fn codeness() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codeness"));
     // §1a of the preflight: this box's process environment carries provider and
     // experimental-beta vars that change behaviour, and `FORCE_COLOR`/`TERM`/`TMUX` are
     // inputs to the very ladder under test. Every case pops what it does not mean to
@@ -91,8 +91,8 @@ fn claudex() -> Command {
     // Hermetic: no settings file can supply a model or credentials, so a case that got
     // PAST the parser fails fast on "set --model" rather than reaching a provider.
     cmd.env(
-        "CLAUDEX_CONFIG_DIR",
-        std::env::temp_dir().join("claudex-colour-fixture-none"),
+        "CODENESS_CONFIG_DIR",
+        std::env::temp_dir().join("codeness-colour-fixture-none"),
     );
     cmd
 }
@@ -129,7 +129,7 @@ fn the_port_rejects_the_argv_colour_forms_because_legacy_rejects_them() {
     // not a constant.
     let mut accepted = Vec::new();
     for flag in LADDER_FLAGS {
-        let output = claudex().args([flag, "-p", "hi"]).output().expect("spawn");
+        let output = codeness().args([flag, "-p", "hi"]).output().expect("spawn");
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -162,10 +162,10 @@ fn the_port_rejects_the_argv_colour_forms_because_legacy_rejects_them() {
 fn the_rejection_is_specific_and_not_a_broad_parser_hole() {
     // Guards the other direction: real flags still work, so the test above is about
     // these forms and not about the binary refusing everything.
-    let help = claudex().arg("--help").output().expect("spawn");
+    let help = codeness().arg("--help").output().expect("spawn");
     assert!(help.status.success(), "--help must still work");
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage"));
-    let version = claudex().arg("--version").output().expect("spawn");
+    let version = codeness().arg("--version").output().expect("spawn");
     assert!(version.status.success(), "--version must still work");
 }
 
@@ -193,11 +193,11 @@ fn a_negative_or_unparseable_force_color_does_not_abort_the_port() {
         "9",
         "999999999999999999999",
     ] {
-        let output = claudex()
+        let output = codeness()
             .env("FORCE_COLOR", value)
             .arg("--help")
             .output()
-            .expect("spawn claudex");
+            .expect("spawn codeness");
         assert!(
             output.status.success(),
             "FORCE_COLOR={value:?} must not abort the CLI; rc={:?} stderr={:?}",
@@ -223,12 +223,12 @@ fn no_color_is_inert_in_the_port_because_it_is_inert_in_legacy() {
     // the spec, and the ladder module refuses to implement one.
     //
     // This pins that shipping it later would be a visible change, not a free one.
-    let with = claudex()
+    let with = codeness()
         .env("NO_COLOR", "1")
         .arg("--help")
         .output()
         .expect("spawn");
-    let without = claudex().arg("--help").output().expect("spawn");
+    let without = codeness().arg("--help").output().expect("spawn");
     assert!(with.status.success() && without.status.success());
     assert_eq!(
         String::from_utf8_lossy(&with.stdout),

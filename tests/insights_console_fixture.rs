@@ -19,7 +19,7 @@
 //! therefore calls `FreeConsole` first and then `AllocConsole`, which creates a
 //! classic `ConsoleWindowClass` console (window hidden with `SW_HIDE`). The
 //! console's `CONOUT$` and `CONIN$` are opened as inheritable handles and handed
-//! to the child through `STARTF_USESTDHANDLES`, so `claudex` runs on that same
+//! to the child through `STARTF_USESTDHANDLES`, so `codeness` runs on that same
 //! console: its `is_terminal()` probe sees a console handle, and everything it
 //! writes becomes screen cells. The screen is then read back with
 //! `ReadConsoleOutputW` and each row is joined with `\n`. `ENABLE_VIRTUAL_
@@ -48,7 +48,7 @@
 //! console and must relay its marker into the screen buffer; if that fails the
 //! test also skips, because a console that cannot hold a child's output cannot
 //! substantiate the claim in this file. The probe means a skip never hides a
-//! failure of `claudex` itself: by the time `claudex` runs, the console is proven
+//! failure of `codeness` itself: by the time `codeness` runs, the console is proven
 //! to work. Run with `--nocapture` to see the skip reason and the evidence.
 
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
@@ -88,7 +88,7 @@ const NARRATIVE_BODIES: [&str; 8] = [
     "CONSOLE-AT-A-GLANCE-BODY you build and test in tight loops.",
 ];
 
-/// The marker a `cmd.exe` probe must leave on the screen before `claudex` runs.
+/// The marker a `cmd.exe` probe must leave on the screen before `codeness` runs.
 const PROBE_MARKER: &str = "insights-console-probe";
 
 /// Variables the child must not inherit: any credential, provider endpoint,
@@ -97,15 +97,15 @@ const PROBE_MARKER: &str = "insights-console-probe";
 /// [`isolated_env`] is also filtered here so `CreateProcessW` never sees the
 /// same name twice (it resolves duplicates ambiguously).
 const REMOVED_KEYS: &[&str] = &[
-    "CLAUDEX_CONFIG_DIR",
+    "CODENESS_CONFIG_DIR",
     "CLAUDE_CONFIG_DIR",
     "HOME",
     "USERPROFILE",
-    "CLAUDEX_API_KEY",
+    "CODENESS_API_KEY",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
-    "CLAUDEX_BASE_URL",
+    "CODENESS_BASE_URL",
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
     "GEMINI_API_KEY",
@@ -116,7 +116,7 @@ const REMOVED_KEYS: &[&str] = &[
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_MAX_RETRIES",
-    "CLAUDEX_MAX_RETRIES",
+    "CODENESS_MAX_RETRIES",
     "API_TIMEOUT_MS",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -129,7 +129,7 @@ const REMOVED_KEYS: &[&str] = &[
 ];
 
 fn binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_claudex"))
+    PathBuf::from(env!("CARGO_BIN_EXE_codeness"))
 }
 
 /// Scratch under the crate's own `target/`, the convention the other insights
@@ -202,12 +202,12 @@ fn isolated_env(config: &Path, home: &Path, base_url: &str) -> Vec<u16> {
     let config = config.to_string_lossy().into_owned();
     let home = home.to_string_lossy().into_owned();
     for (key, value) in [
-        ("CLAUDEX_CONFIG_DIR", config.clone()),
+        ("CODENESS_CONFIG_DIR", config.clone()),
         ("CLAUDE_CONFIG_DIR", config),
         ("HOME", home.clone()),
         ("USERPROFILE", home),
-        ("CLAUDEX_API_KEY", "fixture-key".to_string()),
-        ("CLAUDEX_MAX_RETRIES", "0".to_string()),
+        ("CODENESS_API_KEY", "fixture-key".to_string()),
+        ("CODENESS_MAX_RETRIES", "0".to_string()),
         ("API_TIMEOUT_MS", "30000".to_string()),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_string()),
         // `prompt_memory::ensure_memory_directory` refuses to run when the
@@ -217,7 +217,7 @@ fn isolated_env(config: &Path, home: &Path, base_url: &str) -> Vec<u16> {
         // split the config home and lose the report path the plan names.
         ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1".to_string()),
         ("NO_PROXY", "127.0.0.1,localhost".to_string()),
-        ("CLAUDEX_BASE_URL", base_url.to_string()),
+        ("CODENESS_BASE_URL", base_url.to_string()),
     ] {
         pairs.push((key.to_string(), value));
     }
@@ -1152,7 +1152,7 @@ fn insights_generates_the_report_on_a_real_windows_console() {
     ));
     assert!(
         attached,
-        "the `claudex` child never joined the real console (pid {}, console pids {processes:?})",
+        "the `codeness` child never joined the real console (pid {}, console pids {processes:?})",
         running.id
     );
 

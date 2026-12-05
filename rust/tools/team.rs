@@ -1279,9 +1279,9 @@ fn broadcast(
 // `getTeamMemPath()`, i.e. `<auto-memory dir>/team`, and the auto-memory dir
 // resolver lives in `rust/prompt_memory.rs` — a file this lane does not own.
 // Rather than copy that resolver (drift) or scan nothing, the root is injected:
-// `CLAUDEX_TEAM_MEMORY_DIR` selects it explicitly and doubles as this port's
+// `CODENESS_TEAM_MEMORY_DIR` selects it explicitly and doubles as this port's
 // stand-in for the bundle-time `feature('TEAMMEM')` flag, the same device
-// `CLAUDEX_CRON_ENABLED` is for `feature('AGENT_TRIGGERS')` in
+// `CODENESS_CRON_ENABLED` is for `feature('AGENT_TRIGGERS')` in
 // `rust/tools/cron.rs:117`. Unset ⇒ the guard is inert, which is the *measured*
 // behaviour of legacy in this tree: TEAMMEM is a `bun:bundle` flag and this
 // checkout compiles it false, so `checkTeamMemSecrets` returns null even on a
@@ -1292,11 +1292,11 @@ fn broadcast(
 // forced flag). An error-free Rust
 // default is therefore parity today; the wiring is what the flag would enable.
 
-/// `CLAUDEX_TEAM_MEMORY_DIR` — the directory whose contents sync to every
+/// `CODENESS_TEAM_MEMORY_DIR` — the directory whose contents sync to every
 /// repository collaborator. Mirrors `getTeamMemPath()`
 /// (`src/memdir/teamMemPaths.ts:84-86`, i.e. `join(getAutoMemPath(), 'team')`).
 /// Presence of a non-empty value is the opt-in; see the gate note above.
-pub const TEAM_MEMORY_DIR_ENV: &str = "CLAUDEX_TEAM_MEMORY_DIR";
+pub const TEAM_MEMORY_DIR_ENV: &str = "CODENESS_TEAM_MEMORY_DIR";
 
 /// `checkTeamMemSecrets(filePath, content)`
 /// (`src/services/teamMemorySync/teamMemSecretGuard.ts:15-44`).
@@ -2766,7 +2766,7 @@ mod tests {
         let trimmed = team_mem_root_from_raw(Some("  membase/team  ".to_owned()));
         assert_eq!(trimmed, Some(PathBuf::from("membase/team")));
         // The constant is the documented spelling of the opt-in.
-        assert_eq!(TEAM_MEMORY_DIR_ENV, "CLAUDEX_TEAM_MEMORY_DIR");
+        assert_eq!(TEAM_MEMORY_DIR_ENV, "CODENESS_TEAM_MEMORY_DIR");
     }
 
     /// `isTeamMemPath`'s containment, row-for-row against the real legacy

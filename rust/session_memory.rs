@@ -75,7 +75,7 @@ pub const SESSION_MEMORY_CONFIG_KEY: &str = "tengu_sm_config";
 /// device as [`crate::extract_memories::FEATURE_OPT_IN_ENV`]. Legacy has no
 /// env override for this gate; the cached flag alone would leave a 3P install
 /// permanently off.
-pub const SESSION_MEMORY_OPT_IN_ENV: &str = "CLAUDEX_SESSION_MEMORY";
+pub const SESSION_MEMORY_OPT_IN_ENV: &str = "CODENESS_SESSION_MEMORY";
 
 // ===========================================================================
 // JS-faithful primitives
@@ -757,7 +757,7 @@ pub fn truncate_session_memory_for_compact(content: &str) -> (String, bool) {
 // ===========================================================================
 
 /// envUtils.ts seam: legacy resolves `CLAUDE_CONFIG_DIR ?? homedir/.doge`
-/// (NFC). The Rust caller passes its own config home — `~/.claudex` per the
+/// (NFC). The Rust caller passes its own config home — `~/.codeness` per the
 /// config-isolation contract; this module never guesses it.
 pub fn template_config_path(config_home: &Path) -> PathBuf {
     config_home
@@ -1267,7 +1267,7 @@ pub struct ExtractionContext<'a> {
     /// `getSessionMemoryRemoteConfig()` — cached `tengu_sm_config`.
     pub remote_config: SessionMemoryConfigPatch,
     /// `getClaudeConfigHomeDir()` for the template/prompt overrides. Native
-    /// `~/.claudex`; the caller resolves it, this never guesses.
+    /// `~/.codeness`; the caller resolves it, this never guesses.
     pub config_home: &'a Path,
     /// Legacy `getSessionMemoryDir()`/`getSessionMemoryPath()` inputs.
     pub project_dir: &'a Path,
@@ -2071,7 +2071,7 @@ mod tests {
 
     #[test]
     fn paths_follow_legacy_join_plus_sep_shape() {
-        let root = Path::new("/home/u/.claudex/projects/p1");
+        let root = Path::new("/home/u/.codeness/projects/p1");
         let dir = session_memory_dir(root, "sess-9");
         let s = dir.to_string_lossy().into_owned();
         assert!(s.ends_with(MAIN_SEPARATOR), "{s}");
@@ -2087,7 +2087,7 @@ mod tests {
 
     #[test]
     fn is_session_memory_path_prefix_and_traversal() {
-        let root = Path::new("/home/u/.claudex/projects/p1");
+        let root = Path::new("/home/u/.codeness/projects/p1");
         let inside = root
             .join("sess-9")
             .join("session-memory")
@@ -2107,19 +2107,19 @@ mod tests {
         ));
         // '..' traversal must not forge membership (SECURITY case in legacy)
         let traversal =
-            Path::new("/home/u/.claudex/projects/p1/sess-9/session-memory/../../outside/x.md");
+            Path::new("/home/u/.codeness/projects/p1/sess-9/session-memory/../../outside/x.md");
         assert!(!is_session_memory_path(traversal, root, "sess-9"));
         // '.' segments normalize fine and DO pass
-        let dotted = Path::new("/home/u/.claudex/projects/p1/sess-9/./session-memory/summary.md");
+        let dotted = Path::new("/home/u/.codeness/projects/p1/sess-9/./session-memory/summary.md");
         assert!(is_session_memory_path(dotted, root, "sess-9"));
     }
 
     #[cfg(windows)]
     #[test]
     fn session_memory_path_comparison_is_case_insensitive_on_windows() {
-        let project = Path::new(r"C:\Users\u\.claudex\projects\p1");
+        let project = Path::new(r"C:\Users\u\.codeness\projects\p1");
         let spelled_differently =
-            Path::new(r"c:\users\U\.CLAUDEX\PROJECTS\P1\sess-9\SESSION-MEMORY\SUMMARY.MD");
+            Path::new(r"c:\users\U\.CODENESS\PROJECTS\P1\sess-9\SESSION-MEMORY\SUMMARY.MD");
         assert!(is_session_memory_path(
             spelled_differently,
             project,
@@ -2160,7 +2160,7 @@ mod tests {
         static N: AtomicU64 = AtomicU64::new(0);
         let mut p = std::env::temp_dir();
         p.push(format!(
-            "claudex-session_memory-{tag}-{}-{}",
+            "codeness-session_memory-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));

@@ -167,14 +167,14 @@ fn cli_mode(
     model: &str,
     kill_beta: bool,
 ) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     for (key, value) in envs {
         command.env(key, value);
     }
     command
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture")
         .env("ENABLE_TOOL_SEARCH", enabled)
         .env(
             "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
@@ -256,8 +256,8 @@ fn child_shares_root_tasks_and_skill_identity_but_keeps_its_own_cwd() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path());
     let child_dir = dir.path().join("child");
-    let skill_dir = dir.path().join(".claudex/skills/shared-identity");
-    let child_skill_dir = child_dir.join(".claudex/skills/shared-identity");
+    let skill_dir = dir.path().join(".codeness/skills/shared-identity");
+    let child_skill_dir = child_dir.join(".codeness/skills/shared-identity");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::create_dir_all(&child_skill_dir).unwrap();
     std::fs::write(
@@ -937,10 +937,10 @@ fn openai_compat_search_call_and_resume_follow_legacy_reference_encoding() {
                 "again",
             ],
         ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+            let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
                 .current_dir(dir.path())
-                .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-                .env("CLAUDEX_API_KEY", "fixture")
+                .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+                .env("CODENESS_API_KEY", "fixture")
                 .env("ENABLE_TOOL_SEARCH", "true")
                 .env("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "false")
                 .args([
@@ -985,7 +985,12 @@ fn openai_compat_search_call_and_resume_follow_legacy_reference_encoding() {
             for (_, body) in &requests {
                 let messages = body["messages"].as_array().unwrap();
                 assert_eq!(messages[0]["role"], "system");
-                assert!(messages[0]["content"].as_str().unwrap().contains("Claudex"));
+                assert!(
+                    messages[0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("CodeNess")
+                );
                 assert_eq!(messages[1]["role"], "user");
                 assert!(
                     messages[1]["content"][0]["text"]
@@ -1077,12 +1082,12 @@ fn gemini_vertex_bedrock_search_preserve_protocol_specific_reference_shapes() {
                 "again",
             ],
         ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+            let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
                 .current_dir(dir.path())
-                .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-                .env("CLAUDEX_API_KEY", "fixture")
-                .env("CLAUDEX_BEDROCK_BEARER_TOKEN", "fixture")
-                .env("CLAUDEX_VERTEX_ACCESS_TOKEN", "fixture")
+                .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+                .env("CODENESS_API_KEY", "fixture")
+                .env("CODENESS_BEDROCK_BEARER_TOKEN", "fixture")
+                .env("CODENESS_VERTEX_ACCESS_TOKEN", "fixture")
                 .env("ANTHROPIC_VERTEX_PROJECT_ID", "fixture-project")
                 .env("CLOUD_ML_REGION", "us-central1")
                 .env("AWS_REGION", "us-east-1")

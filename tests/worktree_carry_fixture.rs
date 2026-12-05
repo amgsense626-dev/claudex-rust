@@ -58,10 +58,10 @@
 //!
 //! ## Seam
 //!
-//! No lib target: the tests run `CARGO_BIN_EXE_claudex` against a temp git
+//! No lib target: the tests run `CARGO_BIN_EXE_codeness` against a temp git
 //! repository under the crate's own `target/` (this host denies
 //! `tempfile::tempdir()` there, see `tests/cli_lane_r80.rs:64-74`), with pinned
-//! `HOME` / `CLAUDEX_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` and a loopback Chat
+//! `HOME` / `CODENESS_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` and a loopback Chat
 //! Completions mock. No network, no GUI.
 
 use std::{
@@ -349,8 +349,8 @@ impl Fixture {
     fn init_repository(&self) {
         self.git(&["init"]);
         self.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
-        self.git(&["config", "user.email", "claudex@example.invalid"]);
-        self.git(&["config", "user.name", "Claudex"]);
+        self.git(&["config", "user.email", "codeness@example.invalid"]);
+        self.git(&["config", "user.name", "CodeNess"]);
         std::fs::write(self.repo().join("README"), "fixture").expect("README written");
         self.git(&["add", "README"]);
         self.git(&["commit", "-m", "initial"]);
@@ -426,12 +426,12 @@ impl Fixture {
     /// `NODE_ENV=test` (`rust/context.rs:32`), which would delete the git
     /// snapshot the follow-up assertions read.
     fn cli(&self, cwd: &Path, url: &str, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
         for name in [
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
-            "CLAUDEX_BASE_URL",
+            "CODENESS_BASE_URL",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "OPENAI_API_KEY",
             "DOGE_API_KEY",
@@ -451,11 +451,11 @@ impl Fixture {
         }
         command
             .current_dir(cwd)
-            .env("CLAUDEX_CONFIG_DIR", self.root.join("config"))
+            .env("CODENESS_CONFIG_DIR", self.root.join("config"))
             .env("CLAUDE_CONFIG_DIR", self.root.join("legacy-home"))
             .env("HOME", self.root.join("home"))
             .env("USERPROFILE", self.root.join("home"))
-            .env("CLAUDEX_API_KEY", "fixture-key")
+            .env("CODENESS_API_KEY", "fixture-key")
             .env("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1")
             .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
             .env("API_TIMEOUT_MS", "20000")
@@ -469,7 +469,7 @@ impl Fixture {
             ])
             .args(args)
             .output()
-            .expect("the claudex binary under test runs")
+            .expect("the codeness binary under test runs")
     }
 }
 

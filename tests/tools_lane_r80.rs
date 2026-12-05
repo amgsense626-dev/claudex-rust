@@ -1,5 +1,5 @@
 //! Lane r80 / TOOLS — Read/Write/Edit edit-semantics parity, driven through the
-//! real `claudex` binary against a loopback provider.
+//! real `codeness` binary against a loopback provider.
 //!
 //! ## Why black-box
 //!
@@ -32,7 +32,7 @@
 //!
 //! Every path is inside a temp dir created next to the manifest (see
 //! [`fixture_dir`] for why not `%TEMP%`), the child process is `env_clear`ed down
-//! to the Windows runtime essentials plus explicit `CLAUDEX_CONFIG_DIR` /
+//! to the Windows runtime essentials plus explicit `CODENESS_CONFIG_DIR` /
 //! `HOME` / `USERPROFILE` overrides, and no assertion reads or writes anything in
 //! this repository.
 
@@ -181,7 +181,7 @@ fn provider(
 /// needs. Inherited `HOME`/`CLAUDE_CONFIG_DIR` would let the operator's own
 /// settings and instructions leak into a fixture that asserts on tool behaviour.
 fn cli(root: &Path, url: &str, prompt: &str) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in [
         "PATH",
@@ -198,13 +198,13 @@ fn cli(root: &Path, url: &str, prompt: &str) -> Output {
     }
     command
         .current_dir(root)
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
         .env("LOCALAPPDATA", root.join("home"))
         .env("APPDATA", root.join("home"))
-        .env("CLAUDEX_API_KEY", "tools-lane-r80-fixture-key")
+        .env("CODENESS_API_KEY", "tools-lane-r80-fixture-key")
         .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
         .env("ENABLE_TOOL_SEARCH", "false")
         .env("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "false")
@@ -229,7 +229,7 @@ fn cli(root: &Path, url: &str, prompt: &str) -> Output {
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 fn success(output: &Output) {

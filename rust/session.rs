@@ -134,7 +134,7 @@ impl SessionStartInitialMessage {
 /// # Examples
 ///
 /// ```
-/// use claudex::session::is_uuid;
+/// use codeness::session::is_uuid;
 ///
 /// assert!(is_uuid("550e8400-e29b-41d4-a716-446655440000"));
 /// assert!(!is_uuid("not-a-uuid"));
@@ -183,7 +183,7 @@ pub fn is_uuid(id: &str) -> bool {
 /// # Examples
 ///
 /// ```
-/// use claudex::session::validate_session_id;
+/// use codeness::session::validate_session_id;
 ///
 /// assert!(validate_session_id("my-session-123").is_ok());
 /// assert!(validate_session_id("../etc/passwd").is_err());
@@ -2691,11 +2691,11 @@ pub fn memory_detection_env_for_session(
     //
     // DISCLOSED, for the wire owner: this is legacy-faithful but it is NOT the
     // tree the Rust binary writes. `~/.doge/session-memory/` is never created by
-    // claudex, so in a Rust-native session the `detectSessionFileType`
+    // codeness, so in a Rust-native session the `detectSessionFileType`
     // `/session-memory/` arm matches nothing and the count comes entirely from the
     // `auto_mem_path` arm below. Whether a Rust-native session's own memory files
     // should ALSO count as "session memory" is a product decision — widening
-    // `config_dir` to `~/.claudex` would emit a count legacy cannot produce for the
+    // `config_dir` to `~/.codeness` would emit a count legacy cannot produce for the
     // same work — so it is left as legacy's spelling and flagged in
     // `.lane/next-site.md` rather than decided here.
     let config_dir = legacy_config_home()
@@ -4799,11 +4799,11 @@ impl SessionLocator {
 /// At runtime this is [`legacy_config_home`] — `CLAUDE_CONFIG_DIR` when set,
 /// otherwise `~/.doge` — which is the same resolution legacy's
 /// `getProjectsDir()` uses (`src/utils/envUtils.ts:7-14`). Under `cfg(test)` the
-/// mirror is off unless `CLAUDEX_MIRROR_LEGACY_SESSION=1`: a unit test that
+/// mirror is off unless `CODENESS_MIRROR_LEGACY_SESSION=1`: a unit test that
 /// saves a session must not write into the developer's real `~/.doge`.
 fn default_legacy_mirror_home() -> Option<PathBuf> {
     #[cfg(test)]
-    if std::env::var_os("CLAUDEX_MIRROR_LEGACY_SESSION").is_none() {
+    if std::env::var_os("CODENESS_MIRROR_LEGACY_SESSION").is_none() {
         return None;
     }
     legacy_config_home().ok()
@@ -5071,7 +5071,7 @@ impl SessionStore {
                 }
                 Err(error) => {
                     eprintln!(
-                        "claudex: could not write the legacy session transcript for {}: {error:#}",
+                        "codeness: could not write the legacy session transcript for {}: {error:#}",
                         consistent.id
                     );
                 }
@@ -5137,7 +5137,7 @@ impl SessionStore {
         if let Err(error) = self.update_index_after_save(&consistent, &bytes, &path) {
             // The index is a cache; a failed update must never fail a save.
             eprintln!(
-                "claudex: could not update the session index after saving {}: {error:#}",
+                "codeness: could not update the session index after saving {}: {error:#}",
                 consistent.id
             );
         }
@@ -5342,7 +5342,7 @@ impl SessionStore {
             && can_write
             && let Err(error) = self.write_index_locked(&map)
         {
-            eprintln!("claudex: could not write the session index: {error:#}");
+            eprintln!("codeness: could not write the session index: {error:#}");
         }
         drop(index_lock);
         Ok((map, errors))
@@ -5398,7 +5398,7 @@ impl SessionStore {
         let repaired = self.rebuild_index_entry(&entry.id, size, mtime, Some(entry.clone()))?;
         if let Err(error) = self.store_index_entry(&repaired) {
             eprintln!(
-                "claudex: could not repair the session index entry for {}: {error:#}",
+                "codeness: could not repair the session index entry for {}: {error:#}",
                 entry.id
             );
         }
@@ -6083,7 +6083,7 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
 /// Legacy sees `EEXIST` on `mkdir` and treats the lock as held. Neither side
 /// can corrupt the other; both simply wait for the other's home to empty. It is
 /// latent because the homes are disjoint by design: the legacy fork uses
-/// `~/.doge` and the Rust CLI uses `~/.claudex` and never reads the old
+/// `~/.doge` and the Rust CLI uses `~/.codeness` and never reads the old
 /// credentials automatically (see `LEGACY_CONFIG_DIR_ENV` above and
 /// `CLAUDE.md`). Pointing `CLAUDE_CONFIG_DIR` at the other implementation's
 /// directory is the only way to hit it.
@@ -7074,7 +7074,7 @@ fn index_entry_matches(entry: &SessionIndexEntry, query: &str) -> bool {
 /// query's characters appear in order with gaps allowed ("slog" matches
 /// "session-log"). Substring matching runs first so exact hits stay cheap;
 /// the subsequence fallback tolerates skipped characters and abbreviations,
-/// which is what makes `claudex session search` useful when the user only
+/// which is what makes `codeness session search` useful when the user only
 /// remembers part of a session name.
 fn fuzzy_matches(haystack: &str, needle: &str) -> bool {
     let haystack = haystack.to_ascii_lowercase();
@@ -8047,7 +8047,7 @@ mod tests {
         let mut lines = Vec::new();
         for line in fs::read_to_string(&mirror).unwrap().lines() {
             let mut row: Value = serde_json::from_str(line).unwrap();
-            row.as_object_mut().unwrap().remove("claudexApiFormat");
+            row.as_object_mut().unwrap().remove("codenessApiFormat");
             if row["type"] == "assistant" {
                 row["message"]["content"][0] = json!({"type":"text","text":"private"});
             }
@@ -11181,7 +11181,7 @@ mod tests {
 /// Rust half of the `getTranscriptStats()` differential (lane r58-stats).
 ///
 /// Lives HERE and not in `tests/transcript_stats_fixture.rs` for the structural
-/// reason that fixture's header records: `rust/*` are modules of the `claudex`
+/// reason that fixture's header records: `rust/*` are modules of the `codeness`
 /// BINARY and `Cargo.toml` declares no `[lib]`, so an integration test cannot
 /// name `transcript_stats_from_jsonl`. The two halves join through
 /// `tests/golden/transcript_stats_oracle.jsonl`, whose numbers came from live
@@ -11290,7 +11290,7 @@ mod transcript_stats {
     #[test]
     fn rust_matches_the_captured_corpus() {
         let root = std::env::temp_dir().join(format!(
-            "claudex-transcript-stats-rust-{}",
+            "codeness-transcript-stats-rust-{}",
             std::process::id()
         ));
         let env = detection_env(&root);
@@ -12501,7 +12501,7 @@ mod restore_state_tests {
     /// on a document written before the fields existed.
     #[test]
     fn restored_state_carries_model_effort_and_thinking_through_a_save_and_reload() {
-        // `test_support::tempdir` honors `CLAUDEX_TEST_ROOT`; a bare
+        // `test_support::tempdir` honors `CODENESS_TEST_ROOT`; a bare
         // `tempfile::tempdir` writes to `%TEMP%`, which a sandboxed host can
         // deny (the rest of this module follows the same rule).
         let dir = crate::test_support::tempdir();
@@ -12844,7 +12844,7 @@ mod restore_state_tests {
     #[test]
     fn session_file_access_reads_a_real_transcript_and_a_real_memory_file() {
         let root =
-            std::env::temp_dir().join(format!("claudex-session-access-{}", std::process::id()));
+            std::env::temp_dir().join(format!("codeness-session-access-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let env = access_env(&root);
 
@@ -12888,7 +12888,7 @@ mod restore_state_tests {
     #[test]
     fn grep_and_glob_prefer_a_session_path_over_a_memory_shaped_pattern() {
         let root = std::env::temp_dir().join(format!(
-            "claudex-session-access-grep-{}",
+            "codeness-session-access-grep-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -12928,7 +12928,7 @@ mod restore_state_tests {
     #[test]
     fn memdir_access_emits_the_generic_and_per_tool_events() {
         let root = std::env::temp_dir().join(format!(
-            "claudex-session-access-memdir-{}",
+            "codeness-session-access-memdir-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -12975,7 +12975,7 @@ mod restore_state_tests {
     #[test]
     fn malformed_inputs_and_ordinary_files_emit_nothing() {
         let root = std::env::temp_dir().join(format!(
-            "claudex-session-access-invalid-{}",
+            "codeness-session-access-invalid-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);

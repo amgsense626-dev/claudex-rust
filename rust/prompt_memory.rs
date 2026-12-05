@@ -104,7 +104,7 @@ pub struct MemoryDirectories {
     pub source: PathBuf,
     /// Where this build actually writes memory. Equal to [`Self::source`]
     /// unless the source lands in the read-only legacy home, in which case
-    /// writes are redirected to the native `~/.claudex` tree.
+    /// writes are redirected to the native `~/.codeness` tree.
     pub write: PathBuf,
     /// True when [`Self::source`] sits inside the read-only legacy home, so the
     /// caller should warn that reads and writes use different trees.
@@ -128,7 +128,7 @@ pub fn resolve_memory_directories(
     let root = canonical_git_root(&paths.cwd);
     let slug = sanitize_path(&root.to_string_lossy());
     let native = paths
-        .claudex_home
+        .codeness_home
         .join("projects")
         .join(&slug)
         .join("memory");
@@ -201,7 +201,7 @@ pub fn team_mem_directory(directories: &MemoryDirectories) -> PathBuf {
 /// precedence [`resolve_memory_directories`] uses, or `None` when the guard
 /// stays inert.
 ///
-/// `CLAUDEX_TEAM_MEMORY_DIR` (`tools/team.rs`'s `TEAM_MEMORY_DIR_ENV`) is the
+/// `CODENESS_TEAM_MEMORY_DIR` (`tools/team.rs`'s `TEAM_MEMORY_DIR_ENV`) is the
 /// opt-in, standing in for the bundle-time `feature('TEAMMEM')` that compiles
 /// false in this restore. Three branches, all tested:
 ///
@@ -209,7 +209,7 @@ pub fn team_mem_directory(directories: &MemoryDirectories) -> PathBuf {
 /// * a valid absolute directory ⇒ that directory, honouring the operator's
 ///   literal path.
 /// * a bare truthy marker (`1|true|yes|on`, the spelling
-///   `CLAUDEX_CRON_ENABLED` uses) ⇒ the ported `getTeamMemPath()`, i.e. the
+///   `CODENESS_CRON_ENABLED` uses) ⇒ the ported `getTeamMemPath()`, i.e. the
 ///   project-scoped `<home>/projects/<slug>/memory/team`. That is safe as a
 ///   default exactly because it always ends in `projects/<slug>/memory/team` —
 ///   it can never widen to `$HOME` or a drive root, which is the over-broad
@@ -429,7 +429,7 @@ struct MemorySections {
     skip_index_how_to_save: Vec<String>,
 }
 
-const EXTRA_GUIDELINES_MARKER: &str = "__CLAUDEX_MEMORY_EXTRA_GUIDELINES__";
+const EXTRA_GUIDELINES_MARKER: &str = "__CODENESS_MEMORY_EXTRA_GUIDELINES__";
 
 pub fn build_memory_lines(
     display_name: &str,
@@ -460,8 +460,8 @@ pub fn build_memory_lines(
                 extra_guidelines.to_vec()
             } else {
                 vec![
-                    line.replace("__CLAUDEX_MEMORY_DISPLAY_NAME__", display_name)
-                        .replace("__CLAUDEX_MEMORY_DIRECTORY__", memory_directory),
+                    line.replace("__CODENESS_MEMORY_DISPLAY_NAME__", display_name)
+                        .replace("__CODENESS_MEMORY_DIRECTORY__", memory_directory),
                 ]
             }
         })
@@ -481,9 +481,9 @@ struct CombinedMemorySections {
 /// substituted value can never look like a placeholder and be rewritten a
 /// second time. The marker-directory golden fixture pins that.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-const AUTO_DIRECTORY_PLACEHOLDER: &str = "\u{0}__CLAUDEX_MEMORY_AUTO_DIRECTORY__\u{0}";
+const AUTO_DIRECTORY_PLACEHOLDER: &str = "\u{0}__CODENESS_MEMORY_AUTO_DIRECTORY__\u{0}";
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-const TEAM_DIRECTORY_PLACEHOLDER: &str = "\u{0}__CLAUDEX_MEMORY_TEAM_DIRECTORY__\u{0}";
+const TEAM_DIRECTORY_PLACEHOLDER: &str = "\u{0}__CODENESS_MEMORY_TEAM_DIRECTORY__\u{0}";
 
 /// Source `buildCombinedMemoryPrompt` (`src/memdir/teamMemPrompts.ts:22-100`):
 /// the closed four-type taxonomy with per-type `<scope>` guidance, emitted for
@@ -956,7 +956,7 @@ mod tests {
             .join(&slug)
             .join("memory");
         let native = paths
-            .claudex_home
+            .codeness_home
             .join("projects")
             .join(&slug)
             .join("memory");
@@ -1051,7 +1051,7 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        assert!(!paths.claudex_home.exists());
+        assert!(!paths.codeness_home.exists());
         assert!(!paths.legacy_home.exists());
     }
 
@@ -1187,7 +1187,7 @@ mod tests {
         assert!(
             loaded
                 .prompt
-                .contains(&paths.claudex_home.to_string_lossy().to_string())
+                .contains(&paths.codeness_home.to_string_lossy().to_string())
         );
         assert_eq!(
             loaded.index.unwrap().path,
@@ -1297,7 +1297,7 @@ mod tests {
     //
     // Every case resolves against a tempdir `SettingsPaths` and an injected
     // `MemoryEnvironment`/`PolicySources`/home, so the operator's real
-    // `~/.claudex`, `~/.doge` and `~/.claude` are never consulted.
+    // `~/.codeness`, `~/.doge` and `~/.claude` are never consulted.
 
     #[test]
     fn team_memory_dir_is_the_write_directory_plus_team() {
@@ -1327,7 +1327,7 @@ mod tests {
         assert_eq!(
             team_mem_directory(&directories),
             paths
-                .claudex_home
+                .codeness_home
                 .join("projects")
                 .join(&slug)
                 .join("memory")
@@ -1397,7 +1397,7 @@ mod tests {
             );
             assert_ne!(resolved, root.path(), "a marker never means $HOME");
             assert!(
-                resolved.starts_with(&paths.claudex_home),
+                resolved.starts_with(&paths.codeness_home),
                 "the marker root stays inside the fixture's native home, so the \
                  guard cannot widen onto the workspace or the drive: {resolved:?}"
             );
@@ -1454,7 +1454,7 @@ mod tests {
             .expect("the marker still resolves under an override");
         assert!(
             moved.starts_with(&root.path().join("cowork-mem"))
-                || moved.starts_with(&paths.claudex_home),
+                || moved.starts_with(&paths.codeness_home),
             "the team root follows the auto-memory root: {moved:?}"
         );
     }
@@ -1488,12 +1488,12 @@ mod tests {
         // Plant a file where the memory directory chain would be created:
         // create_dir_all then fails with "already exists, not a directory".
         let blocker = paths
-            .claudex_home
+            .codeness_home
             .join("projects")
             .join(crate::session::sanitize_path(
                 &canonical_git_root(&paths.cwd).to_string_lossy(),
             ));
-        fs::create_dir_all(paths.claudex_home.join("projects")).unwrap();
+        fs::create_dir_all(paths.codeness_home.join("projects")).unwrap();
         fs::write(&blocker, "not a dir").unwrap();
         let environment = MemoryEnvironment::default();
         let policy = PolicySources::default();
@@ -1650,15 +1650,15 @@ mod tests {
 
     #[test]
     fn combined_prompt_does_not_resubstitute_marker_text_inside_directories() {
-        let auto_dir = r"E:\agent\tmp\r153-laneE\__CLAUDEX_MEMORY_TEAM_DIRECTORY__\";
-        let team_dir = r"E:\agent\tmp\r153-laneE\__CLAUDEX_MEMORY_TEAM_DIRECTORY__\team\";
+        let auto_dir = r"E:\agent\tmp\r153-laneE\__CODENESS_MEMORY_TEAM_DIRECTORY__\";
+        let team_dir = r"E:\agent\tmp\r153-laneE\__CODENESS_MEMORY_TEAM_DIRECTORY__\team\";
         let prompt = build_combined_memory_prompt(auto_dir, team_dir, &[], false);
         assert_eq!(
             prompt,
             include_str!("prompts/team_memory_prompt_marker_directory.txt")
         );
         assert_eq!(
-            prompt.matches("__CLAUDEX_MEMORY_TEAM_DIRECTORY__").count(),
+            prompt.matches("__CODENESS_MEMORY_TEAM_DIRECTORY__").count(),
             4,
             "two auto occurrences plus two team occurrences, all verbatim input text"
         );

@@ -85,9 +85,9 @@ jobs:
       - name: Run command benchmarks
         run: |
           hyperfine --warmup 3 --runs 50 --export-json results/cmd-help.json `
-            'target/release/claudex.exe --help'
+            'target/release/codeness.exe --help'
           hyperfine --warmup 3 --runs 50 --export-json results/cmd-version.json `
-            'target/release/claudex.exe --version'
+            'target/release/codeness.exe --version'
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@v4

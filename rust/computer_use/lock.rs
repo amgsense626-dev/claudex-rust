@@ -15,8 +15,8 @@
 //! `getClaudeConfigHomeDir()` (`computerUseLock.ts:44-46` ->
 //! `envUtils.ts:7-14`, i.e. `CLAUDE_CONFIG_DIR` or `~/.doge`). The lock is a
 //! *write*, and the locked config-isolation contract says the Rust CLI writes
-//! `~/.claudex` and reads `~/.doge` read-only, so [`SystemLockEnv`] resolves
-//! `CLAUDEX_CONFIG_DIR` / `~/.claudex`. The filename is unchanged.
+//! `~/.codeness` and reads `~/.doge` read-only, so [`SystemLockEnv`] resolves
+//! `CODENESS_CONFIG_DIR` / `~/.codeness`. The filename is unchanged.
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -418,8 +418,8 @@ impl LockHandle {
 // Production environment
 // ---------------------------------------------------------------------------
 
-/// The real [`LockEnv`]: filesystem, live PID probe, `CLAUDEX_CONFIG_DIR` /
-/// `~/.claudex`, and a cleanup registry this handle owns — because there is no
+/// The real [`LockEnv`]: filesystem, live PID probe, `CODENESS_CONFIG_DIR` /
+/// `~/.codeness`, and a cleanup registry this handle owns — because there is no
 /// cross-lane shutdown registry to register with yet, so the owner of the
 /// process shutdown path drives [`SystemLockEnv::run_cleanup_functions`].
 pub struct SystemLockEnv {
@@ -479,7 +479,7 @@ impl SystemLockEnv {
 
 impl LockEnv for SystemLockEnv {
     fn config_home(&self) -> PathBuf {
-        claudex_config_home()
+        codeness_config_home()
     }
 
     fn session_id(&self) -> String {
@@ -536,11 +536,11 @@ impl LockEnv for SystemLockEnv {
     }
 }
 
-/// `$CLAUDEX_CONFIG_DIR`, else `~/.claudex`. Same resolution order the settings
+/// `$CODENESS_CONFIG_DIR`, else `~/.codeness`. Same resolution order the settings
 /// chain uses (`config.rs:382-387`), duplicated here rather than reached into a
 /// private helper of another lane.
-pub fn claudex_config_home() -> PathBuf {
-    if let Some(value) = std::env::var_os("CLAUDEX_CONFIG_DIR") {
+pub fn codeness_config_home() -> PathBuf {
+    if let Some(value) = std::env::var_os("CODENESS_CONFIG_DIR") {
         let path = PathBuf::from(value);
         if !path.as_os_str().is_empty() {
             return path;
@@ -548,7 +548,7 @@ pub fn claudex_config_home() -> PathBuf {
     }
     crate::config::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".claudex")
+        .join(".codeness")
 }
 
 // ---------------------------------------------------------------------------
@@ -559,7 +559,7 @@ pub fn claudex_config_home() -> PathBuf {
 
 /// Install the process-global handle. `main.rs` calls this once, after the
 /// session id is known, with a handle built over a [`SystemLockEnv`] (or over a
-/// test env when `CLAUDEX_CONFIG_DIR` points at a tempdir).
+/// test env when `CODENESS_CONFIG_DIR` points at a tempdir).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_process_handle(handle: LockHandle) {
     let mut slot = process_slot()
@@ -1283,9 +1283,9 @@ mod tests {
     }
 
     /// The process-wide environment lock from `test_support`. A module-local
-    /// mutex around `CLAUDEX_CONFIG_DIR` does not serialise against the other
+    /// mutex around `CODENESS_CONFIG_DIR` does not serialise against the other
     /// modules that mutate the same variable, which is how two config tests came
-    /// to fail under `cargo test --bin claudex` while passing alone.
+    /// to fail under `cargo test --bin codeness` while passing alone.
     fn process_guard() -> std::sync::MutexGuard<'static, ()> {
         crate::test_support::process_env_guard()
     }
@@ -1293,21 +1293,21 @@ mod tests {
     #[test]
     fn system_env_config_home_honours_the_isolation_env_var() {
         let dir = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let previous = std::env::var_os("CODENESS_CONFIG_DIR");
         let _guard = process_guard();
         // SAFETY: the guard above serialises every test in this binary that
-        // writes CLAUDEX_CONFIG_DIR, the snapshot is taken before the write and
+        // writes CODENESS_CONFIG_DIR, the snapshot is taken before the write and
         // restored on every exit path, and the value points at a tempdir so no
-        // test can reach the operator's real ~/.claudex.
+        // test can reach the operator's real ~/.codeness.
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", dir.path());
+            std::env::set_var("CODENESS_CONFIG_DIR", dir.path());
         }
-        let home = claudex_config_home();
+        let home = codeness_config_home();
         // SAFETY: restore the snapshot taken before the write.
         unsafe {
             match previous {
-                Some(value) => std::env::set_var("CLAUDEX_CONFIG_DIR", value),
-                None => std::env::remove_var("CLAUDEX_CONFIG_DIR"),
+                Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
+                None => std::env::remove_var("CODENESS_CONFIG_DIR"),
             }
         }
         assert_eq!(home, dir.path(), "the env var names the directory itself");
@@ -1357,12 +1357,12 @@ mod tests {
     #[test]
     fn system_handle_round_trip_writes_and_removes_a_real_file() {
         let dir = tempfile::tempdir().unwrap();
-        let previous = std::env::var_os("CLAUDEX_CONFIG_DIR");
+        let previous = std::env::var_os("CODENESS_CONFIG_DIR");
         let _guard = process_guard();
         // SAFETY: same reasoning as the config-home test — serialised by the
         // named guard, snapshotted and restored, and pinned to a tempdir.
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", dir.path());
+            std::env::set_var("CODENESS_CONFIG_DIR", dir.path());
         }
         let env = Arc::new(SystemLockEnv::new("rt-1"));
         let handle = LockHandle::new(env);
@@ -1380,8 +1380,8 @@ mod tests {
         // SAFETY: restore the snapshot.
         unsafe {
             match previous {
-                Some(value) => std::env::set_var("CLAUDEX_CONFIG_DIR", value),
-                None => std::env::remove_var("CLAUDEX_CONFIG_DIR"),
+                Some(value) => std::env::set_var("CODENESS_CONFIG_DIR", value),
+                None => std::env::remove_var("CODENESS_CONFIG_DIR"),
             }
         }
         assert!(released);

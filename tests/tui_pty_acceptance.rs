@@ -1,7 +1,7 @@
 //! r120 / lane tuipty — the assembled TUI, driven through a REAL pseudo-console.
 //!
 //! Every other TUI test in this tree is a unit test of a state machine. This
-//! file is the missing leg: it spawns the shipped `claudex` binary as a CHILD
+//! file is the missing leg: it spawns the shipped `codeness` binary as a CHILD
 //! of a Windows pseudo-console (`rust/pty.rs`), and asserts on what actually
 //! came back through the console pipes.
 //!
@@ -185,18 +185,17 @@ fn sample(bytes: &[u8]) -> String {
 }
 
 fn binary() -> PathBuf {
-    match std::env::var_os("CLAUDEX_PTY_TEST_BINARY") {
-        Some(path) => {
-            std::fs::canonicalize(path).expect("CLAUDEX_PTY_TEST_BINARY must be an existing binary")
-        }
-        None => PathBuf::from(env!("CARGO_BIN_EXE_claudex")),
+    match std::env::var_os("CODENESS_PTY_TEST_BINARY") {
+        Some(path) => std::fs::canonicalize(path)
+            .expect("CODENESS_PTY_TEST_BINARY must be an existing binary"),
+        None => PathBuf::from(env!("CARGO_BIN_EXE_codeness")),
     }
 }
 
 fn scratch(tag: &str) -> PathBuf {
     thread_local! {
         static RUN: tempfile::TempDir = {
-            let root = std::env::var_os("CLAUDEX_TEST_ROOT").map(PathBuf::from).unwrap_or_else(|| {
+            let root = std::env::var_os("CODENESS_TEST_ROOT").map(PathBuf::from).unwrap_or_else(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("lane-r120-tuipty")
             });
             std::fs::create_dir_all(&root).expect("create PTY fixture root");
@@ -265,7 +264,7 @@ fn command_line(args: &[&str]) -> String {
 /// Every credential variable is REMOVED rather than blanked, so a saved key in
 /// the operator's own environment can never be inherited by a test run; the
 /// config home and the home directory are both pointed at the scratch dir, so
-/// nothing reads the real `~/.claudex`. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
+/// nothing reads the real `~/.codeness`. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
 /// is the CLI's own switch for the same property.
 fn isolated_env(config_home: &Path, home: &Path) -> Option<Vec<u16>> {
     isolated_env_with(config_home, home, &[])
@@ -282,12 +281,12 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
                 && !key.eq_ignore_ascii_case("STY")
                 && !matches!(
                     key.as_str(),
-                    "CLAUDEX_API_KEY"
-                        | "CLAUDEX_CONFIG_DIR"
-                        | "CLAUDEX_API_FORMAT"
-                        | "CLAUDEX_MODEL"
-                        | "CLAUDEX_PROVIDER"
-                        | "CLAUDEX_BASE_URL"
+                    "CODENESS_API_KEY"
+                        | "CODENESS_CONFIG_DIR"
+                        | "CODENESS_API_FORMAT"
+                        | "CODENESS_MODEL"
+                        | "CODENESS_PROVIDER"
+                        | "CODENESS_BASE_URL"
                         | "ANTHROPIC_API_KEY"
                         | "ANTHROPIC_AUTH_TOKEN"
                         | "ANTHROPIC_BASE_URL"
@@ -323,7 +322,7 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
         })
         .collect();
     pairs.push((
-        "CLAUDEX_CONFIG_DIR".into(),
+        "CODENESS_CONFIG_DIR".into(),
         config_home.to_string_lossy().into_owned(),
     ));
     pairs.push((
@@ -439,7 +438,7 @@ fn resize_is_rejected_after_the_child_exits() {
 //    BLOCKED on this host — see the module docs.
 // ---------------------------------------------------------------------------
 
-/// `claudex --help` through the pseudo-console: exit code AND bytes.
+/// `codeness --help` through the pseudo-console: exit code AND bytes.
 ///
 /// The flag is the credential-free entry point by construction — `--help` is
 /// answered by clap inside `Options::try_parse_from` (`rust/main.rs`), before
@@ -463,7 +462,7 @@ fn version_arrives_through_the_console() {
     let text = screen_text(&bytes);
     let version = package_version();
     assert!(
-        text.contains(&version) && text.contains("(Claudex Legacy)"),
+        text.contains(&version) && text.contains("(CodeNess Legacy)"),
         "the version line must arrive (expected {version}); captured={}",
         sample(&bytes)
     );
@@ -483,7 +482,7 @@ fn package_version() -> String {
         .to_owned()
 }
 
-/// `claudex --help` through the pseudo-console: exit code AND bytes.
+/// `codeness --help` through the pseudo-console: exit code AND bytes.
 #[test]
 fn help_arrives_through_the_console() {
     let cwd = scratch("help-cwd");
@@ -527,9 +526,23 @@ fn fresh_start_without_api_or_model_opens_the_composer() {
         view.contains("I trust this folder")
     });
     session.write_input(b"\r").unwrap();
-    capture.wait(&mut session, "unconfigured composer", |view| {
+    let composer = capture.wait(&mut session, "unconfigured composer", |view| {
         composer_row(view, '❯', "")
     });
+    assert!(
+        composer.contains("No credential configured") && composer.contains("/login"),
+        "the first screen must name the credential fix; {composer}"
+    );
+    assert!(
+        !composer.contains("Let's get started."),
+        "a credential-free launch must not mount the onboarding wizard; {composer}"
+    );
+    let config_after_start =
+        std::fs::read_to_string(config.join("config.json")).expect("startup config");
+    assert!(
+        !config_after_start.contains("hasCompletedOnboarding"),
+        "a credential-free launch must not claim onboarding is complete: {config_after_start}"
+    );
     session.write_input(b"hi\r").unwrap();
     let login_hint = "Not logged in · Please run /login";
     capture.wait(&mut session, "turn-local credential prompt", |view| {
@@ -557,7 +570,7 @@ fn skills_dialog_pages_and_keeps_its_tail_after_resize_and_arrow_keys() {
 
     let (cwd, config) = trusted_tui_scratch("skills-viewport");
     std::fs::create_dir(cwd.join(".git")).unwrap();
-    let skills = cwd.join(".claudex/skills");
+    let skills = cwd.join(".codeness/skills");
     for index in 0..36 {
         let path = skills.join(format!("skill-{index:02}"));
         std::fs::create_dir_all(&path).unwrap();
@@ -705,9 +718,9 @@ fn ctrl_c_interrupts_a_running_slash_prompt_turn() {
         &[
             // A local fake credential, never a real key: the only endpoint it
             // can authorise is the explicit loopback URL below.
-            ("CLAUDEX_API_KEY", "sk-ant-fake-lane-r126"),
+            ("CODENESS_API_KEY", "sk-ant-fake-lane-r126"),
             ("ANTHROPIC_BASE_URL", provider.address.as_str()),
-            ("CLAUDEX_MAX_RETRIES", "0"),
+            ("CODENESS_MAX_RETRIES", "0"),
         ],
     );
     let binary = binary();
@@ -877,8 +890,8 @@ fn resume_picker_mounts_over_the_real_session_store() {
         &config,
         &cwd,
         &[
-            ("CLAUDEX_API_KEY", "sk-ant-fake-lane-r129"),
-            ("CLAUDEX_MAX_RETRIES", "0"),
+            ("CODENESS_API_KEY", "sk-ant-fake-lane-r129"),
+            ("CODENESS_MAX_RETRIES", "0"),
         ],
     );
     let binary = binary();
@@ -1016,8 +1029,8 @@ fn resume_picker_rename_persists_the_custom_title() {
         &config,
         &cwd,
         &[
-            ("CLAUDEX_API_KEY", "sk-ant-fake-lane-r130"),
-            ("CLAUDEX_MAX_RETRIES", "0"),
+            ("CODENESS_API_KEY", "sk-ant-fake-lane-r130"),
+            ("CODENESS_MAX_RETRIES", "0"),
         ],
     );
     let binary = binary();
@@ -1135,7 +1148,7 @@ fn resume_picker_rename_persists_the_custom_title() {
 // the subsystem, not merely a flag.
 // ---------------------------------------------------------------------------
 
-/// The isolated config home's user-scope MCP declaration (`~/.claudex/mcp.json`,
+/// The isolated config home's user-scope MCP declaration (`~/.codeness/mcp.json`,
 /// `mcp::startup_user_mcp_config_files`) plus, for the trusted leg, the project
 /// key the dialog writes. `marker` is written by the server's own command.
 fn trust_gate_fixture(tag: &str, trusted: bool) -> (PathBuf, PathBuf, PathBuf) {
@@ -1235,7 +1248,11 @@ fn trust_marker_probe_handles_a_spaced_absolute_path() {
 fn spawn_trust_gate_child(cwd: &Path, config: &Path, size: PtySize) -> PtySession {
     // A local fake credential, never a real key: no request is sent, but the
     // startup credential gate inside `Settings::load` runs before the dialog.
-    let env_block = isolated_env_with(config, cwd, &[("CLAUDEX_API_KEY", "sk-ant-fake-lane-r132")]);
+    let env_block = isolated_env_with(
+        config,
+        cwd,
+        &[("CODENESS_API_KEY", "sk-ant-fake-lane-r132")],
+    );
     let binary = binary();
     let binary_arg = binary.to_string_lossy();
     let command = command_line(&[
@@ -1592,8 +1609,8 @@ fn spawn_tui_at(
     size: PtySize,
 ) -> PtySession {
     let mut overrides = vec![
-        ("CLAUDEX_API_KEY", "sk-ant-fake-lane-r136"),
-        ("CLAUDEX_MAX_RETRIES", "0"),
+        ("CODENESS_API_KEY", "sk-ant-fake-lane-r136"),
+        ("CODENESS_MAX_RETRIES", "0"),
     ];
     overrides.extend_from_slice(extra_env);
     let env_block = isolated_env_with(config, home, &overrides);
@@ -2958,7 +2975,7 @@ fn plan_open_handoff_records_the_seeded_plan_path_through_the_pty() {
 
     // The negative control: this recorder writes a marker when launched, and
     // the ctrl+g leg proves the editor launcher runs exactly this shape. The
-    // plan-file seam must answer `CLAUDEX_PLAN_OPEN_RECORD` before it.
+    // plan-file seam must answer `CODENESS_PLAN_OPEN_RECORD` before it.
     std::fs::write(
         cwd.join("w7c-editor.cmd"),
         concat!(
@@ -2977,7 +2994,7 @@ fn plan_open_handoff_records_the_seeded_plan_path_through_the_pty() {
         &config,
         &["--resume", session_id],
         &[
-            ("CLAUDEX_PLAN_OPEN_RECORD", record_arg.as_str()),
+            ("CODENESS_PLAN_OPEN_RECORD", record_arg.as_str()),
             ("EDITOR", "w7c-editor.cmd"),
             ("VISUAL", "w7c-editor.cmd"),
         ],
@@ -3024,7 +3041,7 @@ fn plan_open_handoff_records_the_seeded_plan_path_through_the_pty() {
         pump_until(&mut session, &mut relay, Duration::from_secs(30), |bytes| {
             record_path.is_file() && screen_text(bytes).contains("Opened plan in editor:")
         }),
-        "`/plan open` never reached `CLAUDEX_PLAN_OPEN_RECORD` or reported the \
+        "`/plan open` never reached `CODENESS_PLAN_OPEN_RECORD` or reported the \
          handoff; record_exists={} relayed={}",
         record_path.is_file(),
         sample(&relay)
@@ -3085,7 +3102,7 @@ fn trust_manifest_root(config: &Path) {
 }
 
 /// The live `/` typeahead reads the ancestor-aware command catalog
-/// (`command_registry::discover_commands` walks `.claudex`/`.claude` up to the
+/// (`command_registry::discover_commands` walks `.codeness`/`.claude` up to the
 /// git boundary). The child runs in `workspace/child`, `HOME` is a sibling of
 /// `workspace` — the project walk stops *before* home — and the command exists
 /// only at `workspace/.claude/commands`.
@@ -4139,7 +4156,7 @@ fn open_transcript_for_mouse_copy(
         &config,
         &["--resume", id, "--base-url", base_url],
         &[
-            ("CLAUDEX_BASE_URL", base_url),
+            ("CODENESS_BASE_URL", base_url),
             ("ANTHROPIC_BASE_URL", base_url),
             ("CLAUDE_CODE_NO_FLICKER", "1"),
             ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
@@ -4148,7 +4165,7 @@ fn open_transcript_for_mouse_copy(
             ("SSH_CONNECTION", "isolated-copy-fixture"),
             ("TMUX", "isolated-copy-fixture"),
             ("PATH", path.to_str().unwrap()),
-            ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
+            ("CODENESS_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
         ],
         size,
     );
@@ -4241,7 +4258,7 @@ fn stats_ctrl_s_copies_the_selected_source_and_range_without_closing() {
             ("SSH_CONNECTION", "isolated-copy-fixture"),
             ("TMUX", "isolated-copy-fixture"),
             ("PATH", path.to_str().unwrap()),
-            ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
+            ("CODENESS_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
         ],
         size,
     );
@@ -4406,7 +4423,7 @@ fn saved_long_prompt_expands_and_copies_its_hidden_middle_in_the_reading_view() 
             ("SSH_CONNECTION", "isolated-copy-fixture"),
             ("TMUX", "isolated-copy-fixture"),
             ("PATH", path.to_str().unwrap()),
-            ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
+            ("CODENESS_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
         ],
         size,
     );
@@ -4499,7 +4516,7 @@ fn retention_setting_controls_interactive_command_and_prompt_history() {
             &config,
             &["--base-url", &provider.address],
             &[
-                ("CLAUDEX_BASE_URL", &provider.address),
+                ("CODENESS_BASE_URL", &provider.address),
                 ("ANTHROPIC_BASE_URL", &provider.address),
                 ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
             ],
@@ -4686,7 +4703,7 @@ fn session_find_keeps_offscreen_code_hit_copyable_verbatim_after_resize() {
         &config,
         &["--resume", id, "--base-url", &provider.address],
         &[
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("ANTHROPIC_BASE_URL", &provider.address),
             ("CLAUDE_CODE_NO_FLICKER", "1"),
             ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
@@ -4849,7 +4866,7 @@ fn session_find_starts_at_viewport_wraps_between_soft_wrapped_hits_and_preserves
         &config,
         &["--resume", id, "--base-url", &provider.address],
         &[
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("ANTHROPIC_BASE_URL", &provider.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ],
@@ -4996,7 +5013,7 @@ fn reading_view_keys_neither_edit_nor_submit_the_hidden_composer_draft() {
         &config,
         &["--resume", id, "--base-url", &provider.address],
         &[
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("ANTHROPIC_BASE_URL", &provider.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ],
@@ -5298,7 +5315,7 @@ fn responsive_conversation_renders_markdown_and_restores_the_active_history() {
         &config,
         &["--resume", original, "--base-url", &provider.address],
         &[
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("ANTHROPIC_BASE_URL", &provider.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ],
@@ -5403,7 +5420,7 @@ fn live_and_frozen_fenced_code_keep_markdown_context_after_tail_eviction() {
         &config,
         &["--session-id", id, "--base-url", &sse.address],
         &[
-            ("CLAUDEX_BASE_URL", &sse.address),
+            ("CODENESS_BASE_URL", &sse.address),
             ("ANTHROPIC_BASE_URL", &sse.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
             ("FORCE_COLOR", "0"),
@@ -5527,7 +5544,7 @@ fn resized_pinned_live_review_cancels_without_sending_the_busy_draft() {
         &config,
         &["--base-url", &stream.address, "--session-id", id],
         &[
-            ("CLAUDEX_BASE_URL", &stream.address),
+            ("CODENESS_BASE_URL", &stream.address),
             ("ANTHROPIC_BASE_URL", &stream.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ],
@@ -5721,7 +5738,7 @@ fn assert_live_review(tag: &str, size: PtySize) {
         &config,
         &["--base-url", &provider.address, "--session-id", id],
         &[
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("ANTHROPIC_BASE_URL", &provider.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ],
@@ -5853,7 +5870,7 @@ fn delayed_sse_text_is_visible_before_completion_and_saved_once() {
     let provider = DelayedSseProvider::start();
     let address = provider.address.clone();
     let env = [
-        ("CLAUDEX_BASE_URL", address.as_str()),
+        ("CODENESS_BASE_URL", address.as_str()),
         ("ANTHROPIC_BASE_URL", address.as_str()),
         ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
     ];
@@ -6093,7 +6110,7 @@ fn legacy_resume_preview_preserves_literal_xml_and_only_visible_main_chain_text(
         &config,
         &["--base-url", &provider.address],
         &[
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("ANTHROPIC_BASE_URL", &provider.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
             ("FORCE_COLOR", "0"),
@@ -6214,7 +6231,7 @@ fn native_resume_preview_preserves_literal_xml_roles_and_local_command_output() 
         &config,
         &["--base-url", &provider.address],
         &[
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("ANTHROPIC_BASE_URL", &provider.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
             ("FORCE_COLOR", "0"),
@@ -6349,7 +6366,7 @@ fn resumed_user_text_blocks_follow_canonical_turns_without_exposing_attachments(
         &config,
         &["--resume", id, "--base-url", &provider.address],
         &[
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("ANTHROPIC_BASE_URL", &provider.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
             ("FORCE_COLOR", "0"),
@@ -6678,7 +6695,7 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
         &config,
         &["--base-url", &provider.address, "--session-id", id],
         &[
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("ANTHROPIC_BASE_URL", &provider.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ],
@@ -6776,21 +6793,21 @@ fn status_uses_the_started_model_and_build_version() {
     settings["providers"] = serde_json::json!([{
         "id": "fixture", "name": "Fixture profile", "model": "fixture-model", "api_format": "anthropic",
         "base_url": "http://fixtureUser:pwdCanary@127.0.0.1:9/pathCanary?key=queryCanary",
-        "api_key_env": "CLAUDEX_TEST_CONFIG_REFERENCE"
+        "api_key_env": "CODENESS_TEST_CONFIG_REFERENCE"
     }]);
     std::fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
     let mut session = spawn_tui(
         &cwd,
         &config,
         &["--base-url", "http://127.0.0.1:9"],
-        &[("CLAUDEX_TEST_CONFIG_REFERENCE", "shortKeyCanary")],
+        &[("CODENESS_TEST_CONFIG_REFERENCE", "shortKeyCanary")],
     );
     let mut capture = ResizeCapture::new(PtySize::default_size());
     let welcome = capture.wait(&mut session, "initial composer", |view| {
-        view.contains(PROMPT_FOOTER) && view.contains("Claudex v")
+        view.contains(PROMPT_FOOTER) && view.contains("CodeNess v")
     });
     let build_version = welcome
-        .split_once("Claudex v")
+        .split_once("CodeNess v")
         .unwrap()
         .1
         .split_whitespace()
@@ -6913,7 +6930,7 @@ fn resizing_during_delayed_sse_preserves_the_question_answer_and_editable_draft(
         &["--base-url", &provider.address],
         &[
             ("ANTHROPIC_BASE_URL", &provider.address),
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ],
         initial,
@@ -6996,7 +7013,7 @@ fn a_draft_typed_during_streaming_stays_visible_and_returns_to_the_composer() {
         &["--base-url", &provider.address],
         &[
             ("ANTHROPIC_BASE_URL", &provider.address),
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ],
     );
@@ -7276,7 +7293,7 @@ fn multiline_fixture(tag: &str, address: &str) -> (PtySession, ResizeCapture, Pa
         &config,
         &["--base-url", address, "--session-id", id, "--tools", ""],
         &[
-            ("CLAUDEX_BASE_URL", address),
+            ("CODENESS_BASE_URL", address),
             ("ANTHROPIC_BASE_URL", address),
             ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ],
@@ -7548,7 +7565,7 @@ fn ask_user_question_digits_and_enter_return_the_answers_to_the_model() {
     ]);
     let address = provider.address.clone();
     let env = [
-        ("CLAUDEX_BASE_URL", address.as_str()),
+        ("CODENESS_BASE_URL", address.as_str()),
         ("ANTHROPIC_BASE_URL", address.as_str()),
         ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
     ];
@@ -7725,7 +7742,7 @@ fn mcp_elicitation_form_paints_errors_and_escapes_to_cancel() {
     ]);
     let address = provider.address.clone();
     let env = [
-        ("CLAUDEX_BASE_URL", address.as_str()),
+        ("CODENESS_BASE_URL", address.as_str()),
         ("ANTHROPIC_BASE_URL", address.as_str()),
         ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
     ];
@@ -7891,7 +7908,7 @@ fn plan_description_is_submitted_immediately_through_the_pty() {
         &[],
         &[
             ("ANTHROPIC_BASE_URL", endpoint.as_str()),
-            ("CLAUDEX_BASE_URL", endpoint.as_str()),
+            ("CODENESS_BASE_URL", endpoint.as_str()),
         ],
     );
     let mut relay = Vec::new();
@@ -7961,7 +7978,7 @@ fn plan_description_is_submitted_immediately_through_the_pty() {
 fn prompt_row_holds(screen: &str, text: &str) -> bool {
     screen
         .lines()
-        .any(|line| line.contains("claudex>") && line.contains(text) && !line.contains("/plan"))
+        .any(|line| line.contains("codeness>") && line.contains(text) && !line.contains("/plan"))
 }
 
 #[test]
@@ -7996,7 +8013,7 @@ fn resizing_a_manually_scrolled_transcript_keeps_the_same_passage() {
         &config,
         &["--resume", id, "--base-url", &provider.address],
         &[
-            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CODENESS_BASE_URL", &provider.address),
             ("ANTHROPIC_BASE_URL", &provider.address),
         ],
         size,

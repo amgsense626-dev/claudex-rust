@@ -1,4 +1,4 @@
-//! Wire-protocol verification for the Claudex Rust CLI.
+//! Wire-protocol verification for the CodeNess Rust CLI.
 //!
 //! This file used to hold 42 `#[test]`s that never referenced the implementation: each
 //! built a literal `json!` document and asserted that literal back to itself, so no change
@@ -6,7 +6,7 @@
 //! binary against a local mock Messages endpoint and assert on the bytes it puts on the
 //! wire plus the result it prints.
 //!
-//! Why a mock and not `use claudex::…`: `Cargo.toml` declares a `[[bin]]` and no `[lib]`,
+//! Why a mock and not `use codeness::…`: `Cargo.toml` declares a `[[bin]]` and no `[lib]`,
 //! so an integration target in `tests/` cannot import the crate. The only honest seams
 //! from out here are argv, stdin, stdout, exit status, and the request body.
 //!
@@ -283,7 +283,7 @@ fn cli(
 }
 
 /// [`cli`] with extra environment variables, for the tests that exercise a knob
-/// (`CLAUDEX_MAX_RETRIES`) rather than a flag.
+/// (`CODENESS_MAX_RETRIES`) rather than a flag.
 fn cli_with(
     work_dir: &std::path::Path,
     config_dir: &std::path::Path,
@@ -291,12 +291,12 @@ fn cli_with(
     extra_env: &[(&str, &str)],
     args: &[&str],
 ) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work_dir)
-        // A private config dir keeps the run off the operator's real ~/.claudex.
-        .env("CLAUDEX_CONFIG_DIR", config_dir)
-        .env("CLAUDEX_API_KEY", "lane3-fixture-key")
+        // A private config dir keeps the run off the operator's real ~/.codeness.
+        .env("CODENESS_CONFIG_DIR", config_dir)
+        .env("CODENESS_API_KEY", "lane3-fixture-key")
         // The prompt-cache gate flips the `system` shape (see the tests below), and the
         // parent environment of a test run may or may not set it. Pin it explicitly so
         // these assertions do not depend on who launched cargo.
@@ -309,17 +309,17 @@ fn cli_with(
         // is removed rather than set because it takes precedence over the native name
         // (`rust/api.rs:1571-1588`), so leaving it in place would silently win.
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         // Containment under BOTH names. `applyPersistedCustomApiEndpointEnv`
         // (src/utils/managedEnv.ts:204-214) DELETES `ANTHROPIC_BASE_URL` from the
         // process env before provider resolution, so this file's original guard is
         // not enough on its own: a run that loses it falls through to
         // api.anthropic.com and sends the fixture prompt to the real service.
-        // `CLAUDEX_BASE_URL` is a separate resolver input
+        // `CODENESS_BASE_URL` is a separate resolver input
         // (`rust/config.rs:430-435`) and is not in the delete trio
         // (`PERSISTED_PROVIDER_ENV_VARS`, `rust/config.rs:1738`), so it survives.
         // Set before the existing call because `.env` consumes a `String`.
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .args([
             "--api-format",
@@ -336,7 +336,7 @@ fn cli_with(
     command
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 /// `--tools ""` is the documented "no tools at all" switch (see `--help`), so a test that
@@ -618,15 +618,15 @@ fn system_param_shape_follows_the_prompt_cache_gate() {
     // so the claim is evidence rather than a note. See gap_system_param_is_always_a_block_array.
     let config2 = tempfile::tempdir().unwrap();
     let (url2, rx2, handle2) = mock(vec![Reply::json(ok_message("pong").to_string())]);
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work.path())
-        .env("CLAUDEX_CONFIG_DIR", config2.path())
-        .env("CLAUDEX_API_KEY", "lane3-fixture-key")
+        .env("CODENESS_CONFIG_DIR", config2.path())
+        .env("CODENESS_API_KEY", "lane3-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "1")
         .env_remove("NODE_ENV")
         // See the note at the `cli` helper: `ANTHROPIC_BASE_URL` alone is not
         // containment once the settings.env delete leg is faithful.
-        .env("CLAUDEX_BASE_URL", &url2)
+        .env("CODENESS_BASE_URL", &url2)
         .env("ANTHROPIC_BASE_URL", &url2)
         .args([
             "--api-format",
@@ -640,7 +640,7 @@ fn system_param_shape_follows_the_prompt_cache_gate() {
             "ping",
         ])
         .output()
-        .expect("the claudex binary runs");
+        .expect("the codeness binary runs");
     assert!(
         output.status.success(),
         "{}",
@@ -719,14 +719,14 @@ fn primary_requests_stream_for_every_output_format() {
         "data: {\"type\":\"message_stop\"}\n\n",
     );
     let (url2, rx2, handle2) = mock(vec![Reply::sse(stream_body)]);
-    let streamed = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let streamed = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work.path())
-        .env("CLAUDEX_CONFIG_DIR", config.path())
-        .env("CLAUDEX_API_KEY", "lane3-fixture-key")
+        .env("CODENESS_CONFIG_DIR", config.path())
+        .env("CODENESS_API_KEY", "lane3-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         // See the note at the `cli` helper.
-        .env("CLAUDEX_BASE_URL", &url2)
+        .env("CODENESS_BASE_URL", &url2)
         .env("ANTHROPIC_BASE_URL", &url2)
         .args([
             "--api-format",
@@ -741,7 +741,7 @@ fn primary_requests_stream_for_every_output_format() {
             "ping",
         ])
         .output()
-        .expect("the claudex binary runs");
+        .expect("the codeness binary runs");
     let requests = take(rx2);
     handle2.join().unwrap();
     assert!(
@@ -979,7 +979,7 @@ fn a_client_error_status_is_not_retried_and_surfaces_in_the_result() {
         work.path(),
         config.path(),
         &url,
-        &[("CLAUDEX_MAX_RETRIES", "3")],
+        &[("CODENESS_MAX_RETRIES", "3")],
         &["-p", "ping"],
     );
     // Order matters: the CLI has already exited by here, so stopping the endpoint cannot
@@ -1022,7 +1022,7 @@ fn an_explicit_no_retry_directive_overrides_a_retryable_status() {
         work.path(),
         config.path(),
         &url,
-        &[("CLAUDEX_MAX_RETRIES", "3")],
+        &[("CODENESS_MAX_RETRIES", "3")],
         &["-p", "ping"],
     );
     drop(stop);
@@ -1053,7 +1053,7 @@ fn a_retryable_status_with_a_retry_after_directive_is_retried_once() {
         work.path(),
         config.path(),
         &url,
-        &[("CLAUDEX_MAX_RETRIES", "2")],
+        &[("CODENESS_MAX_RETRIES", "2")],
         &["-p", "ping"],
     );
     drop(stop);
@@ -1082,13 +1082,13 @@ fn cli_openai(
     base_url: &str,
     args: &[&str],
 ) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work_dir)
-        .env("CLAUDEX_CONFIG_DIR", config_dir)
-        .env("CLAUDEX_API_KEY", "lane3-fixture-key")
+        .env("CODENESS_CONFIG_DIR", config_dir)
+        .env("CODENESS_API_KEY", "lane3-fixture-key")
         .env_remove("NODE_ENV")
         // See the note at the `cli` helper.
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .args([
             "--api-format",
@@ -1103,7 +1103,7 @@ fn cli_openai(
         ])
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 /// Chat Completions has no top-level `system` parameter and no `input_schema`, so the two
@@ -1434,14 +1434,14 @@ fn gap_system_param_is_a_block_array_even_with_caching_disabled() {
     let work = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let (url, rx, handle) = mock(vec![Reply::json(ok_message("pong").to_string())]);
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(work.path())
-        .env("CLAUDEX_CONFIG_DIR", config.path())
-        .env("CLAUDEX_API_KEY", "lane3-fixture-key")
+        .env("CODENESS_CONFIG_DIR", config.path())
+        .env("CODENESS_API_KEY", "lane3-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "1")
         .env_remove("NODE_ENV")
         // See the note at the `cli` helper.
-        .env("CLAUDEX_BASE_URL", &url)
+        .env("CODENESS_BASE_URL", &url)
         .env("ANTHROPIC_BASE_URL", &url)
         .args([
             "--api-format",
@@ -1455,7 +1455,7 @@ fn gap_system_param_is_a_block_array_even_with_caching_disabled() {
             "ping",
         ])
         .output()
-        .expect("the claudex binary runs");
+        .expect("the codeness binary runs");
     let requests = take(rx);
     handle.join().unwrap();
     assert!(

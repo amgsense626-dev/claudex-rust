@@ -1144,9 +1144,9 @@ mod tests {
         let on_disk = fs::read_to_string(&path).unwrap();
         assert!(!on_disk.contains("legacy-secret"), "{on_disk}");
         let envelope: Value = serde_json::from_str(&on_disk).unwrap();
-        assert_eq!(envelope["claudexCredential"]["version"], 1);
+        assert_eq!(envelope["codenessCredential"]["version"], 1);
         assert_eq!(
-            envelope["claudexCredential"]["protection"],
+            envelope["codenessCredential"]["protection"],
             "dpapi-current-user"
         );
         assert_eq!(
@@ -1180,7 +1180,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), oversized);
 
         let wrong_envelope = json!({
-            "claudexCredential": {
+            "codenessCredential": {
                 "version": 1,
                 "protection": "plaintext",
                 "payload": "AAAA"

@@ -1915,8 +1915,8 @@ pub fn is_auto_compact_enabled_for_process() -> bool {
         .ok()
         .map(|paths| {
             let defaults = crate::config::default_global_config();
-            let file = paths.claudex_home.join("config.json");
-            let backup = paths.claudex_home.join("backups");
+            let file = paths.codeness_home.join("config.json");
+            let backup = paths.codeness_home.join("backups");
             crate::config::load_global_config(&file, &defaults, &backup, 0).config
         })
         .and_then(|val| val.get("autoCompactEnabled").and_then(Value::as_bool));
@@ -6822,14 +6822,14 @@ mod process_wrappers_tests {
     fn process_auto_compact_reads_both_disable_names_and_the_config() {
         let _serial = crate::test_support::process_env_guard();
         let _env = EnvRestore::capture(&[
-            "CLAUDEX_CONFIG_DIR",
+            "CODENESS_CONFIG_DIR",
             "DISABLE_COMPACT",
             "DISABLE_AUTO_COMPACT",
         ]);
         let home = tempfile::tempdir().unwrap();
         // SAFETY: process-global mutation serialized by `process_env_guard`.
         unsafe {
-            std::env::set_var("CLAUDEX_CONFIG_DIR", home.path());
+            std::env::set_var("CODENESS_CONFIG_DIR", home.path());
             std::env::remove_var("DISABLE_COMPACT");
             std::env::remove_var("DISABLE_AUTO_COMPACT");
         }

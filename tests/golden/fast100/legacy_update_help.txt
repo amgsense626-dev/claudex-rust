@@ -1,4 +1,4 @@
-Usage: claudex-legacy update|upgrade [options]
+Usage: codeness-legacy update|upgrade [options]
 
 Check for updates and install if available
 

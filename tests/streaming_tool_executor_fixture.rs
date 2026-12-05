@@ -4,7 +4,7 @@
 //! starts a `tool_use` block as it streams, runs concurrency-safe calls beside
 //! each other, keeps exclusive calls alone, yields progress immediately, and
 //! emits completed results in arrival order (breaking only at an in-flight
-//! exclusive call). This fixture drives the shipped `claudex` binary against a
+//! exclusive call). This fixture drives the shipped `codeness` binary against a
 //! loopback Messages endpoint and asserts the observable half of that contract:
 //!
 //! * both calls really execute (the Read sees the file, the Bash write lands on
@@ -29,7 +29,7 @@
 //! in `rust/streaming_tool_executor.rs`'s test module, which drives actual
 //! `LocalTools` calls through a discard.
 //!
-//! Loopback only, fake credentials only: both `CLAUDEX_BASE_URL` and
+//! Loopback only, fake credentials only: both `CODENESS_BASE_URL` and
 //! `ANTHROPIC_BASE_URL` point at the mock, the same shape as
 //! `tests/e2e_r123_tool_roundtrip.rs` (whose HTTP helpers this file copies —
 //! `Cargo.toml` has no `[lib]`, so integration targets cannot share code).
@@ -304,16 +304,16 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn base_command(work: &Path, config: &Path, base_url: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work)
-        .env("CLAUDEX_CONFIG_DIR", config)
-        .env("CLAUDEX_API_KEY", "r142-streamtool-fixture-key")
+        .env("CODENESS_CONFIG_DIR", config)
+        .env("CODENESS_API_KEY", "r142-streamtool-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_MAX_RETRIES", "0")
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .args([
             "--api-format",
@@ -332,7 +332,7 @@ fn cli(work: &Path, config: &Path, base_url: &str, args: &[&str]) -> std::proces
     base_command(work, config, base_url)
         .args(args)
         .output()
-        .expect("the claudex binary runs")
+        .expect("the codeness binary runs")
 }
 
 /// Every JSON line the stream-json writer emitted, parsed.
@@ -839,7 +839,7 @@ fn a_safe_call_starts_while_the_provider_stream_is_still_open() {
     });
 
     let output = base_command(&work, &config, &api_url)
-        .env("CLAUDEX_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS", "0")
+        .env("CODENESS_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS", "0")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
         .args([
@@ -851,7 +851,7 @@ fn a_safe_call_starts_while_the_provider_stream_is_still_open() {
             "Read,WebFetch,Bash",
         ])
         .output()
-        .expect("the claudex binary runs");
+        .expect("the codeness binary runs");
     let (requests, probe_before_stop) = server_rx
         .recv_timeout(Duration::from_secs(120))
         .expect("the mock never finished");
@@ -1041,7 +1041,7 @@ mod windows_interrupt {
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
             .spawn()
-            .expect("the claudex binary spawns");
+            .expect("the codeness binary spawns");
 
         first_rx
             .recv_timeout(Duration::from_secs(60))

@@ -2,7 +2,7 @@ use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use std::time::{Duration, Instant};
 
 // Mock the perf module types for the benchmark
-// In real usage, these would be from the claudex crate
+// In real usage, these would be from the codeness crate
 mod perf_mock {
     use std::collections::VecDeque;
     use std::sync::Arc;

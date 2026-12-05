@@ -7,5 +7,5 @@
 {"case":"vertex-full","expected_lines":["API provider: Google Vertex AI","Vertex base URL: https://vertex.example.test","GCP project: project-123","Default region: us-central1","GCP auth skipped"]}
 {"case":"foundry-full","expected_lines":["API provider: Microsoft Foundry","Microsoft Foundry base URL: https://foundry.example.test","Microsoft Foundry resource: resource-abc","Microsoft Foundry auth skipped"]}
 {"case":"proxy-and-mtls","expected_lines":["Auth token: CLAUDE_CODE_OAUTH_TOKEN","API base URL: https://api.example.test","Proxy: http://proxy.example.test:8080","Additional CA cert(s): target/auth-status-text-oracle/extra-ca.pem","mTLS client cert: target/auth-status-text-oracle/client-cert.pem","mTLS client key: target/auth-status-text-oracle/client-key.pem"]}
-{"case":"proxy-without-credentials","expected_lines":["Proxy: http://proxy.example.test:8080","Not logged in. Run claude auth login to authenticate."]}
-{"case":"unauthenticated","expected_lines":["Not logged in. Run claude auth login to authenticate."]}
+{"case":"proxy-without-credentials","expected_lines":["Proxy: http://proxy.example.test:8080","Not logged in. Run 'codeness auth login' to authenticate."]}
+{"case":"unauthenticated","expected_lines":["Not logged in. Run 'codeness auth login' to authenticate."]}

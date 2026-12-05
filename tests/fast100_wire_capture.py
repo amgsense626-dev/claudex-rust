@@ -20,7 +20,7 @@ being mistaken for a product regression, while still making "no request" loud.
 Usage
 -----
     python tests/fast100_wire_capture.py \
-        --bin /c/Users/Administrator/Desktop/claudex-standalone-20261116/claudex.exe
+        --bin /c/Users/Administrator/Desktop/codeness-standalone-20261116/codeness.exe
 
     # keep raw bodies too (large, default dir is target/fast100-wire)
     python tests/fast100_wire_capture.py --bin ... --raw-dir target/fast100-wire
@@ -177,14 +177,14 @@ def run_scenario(
         # `applyPersistedCustomApiEndpointEnv` (src/utils/managedEnv.ts:204-214)
         # deletes ANTHROPIC_BASE_URL before provider resolution, so all three
         # spellings are set — same containment the Rust API suite uses
-        # (tests/api_protocol_verification.rs:312-323). Without CLAUDEX_BASE_URL
+        # (tests/api_protocol_verification.rs:312-323). Without CODENESS_BASE_URL
         # the request goes to the real api.anthropic.com.
         "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
-        "CLAUDEX_BASE_URL": f"http://127.0.0.1:{port}",
+        "CODENESS_BASE_URL": f"http://127.0.0.1:{port}",
         "OPENAI_BASE_URL": f"http://127.0.0.1:{port}",
         "ANTHROPIC_API_KEY": "test-key",
-        "CLAUDEX_API_KEY": "test-key",
-        "CLAUDEX_MAX_RETRIES": "0",
+        "CODENESS_API_KEY": "test-key",
+        "CODENESS_MAX_RETRIES": "0",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
@@ -277,7 +277,7 @@ SCENARIOS = [
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--bin", type=Path, required=True, help="claudex binary to drive")
+    parser.add_argument("--bin", type=Path, required=True, help="codeness binary to drive")
     parser.add_argument("--out", type=Path, default=GOLDEN_DIR / "rust_wire_summary.json")
     parser.add_argument("--raw-dir", type=Path, default=None, help="also write raw request bodies here")
     parser.add_argument("--timeout", type=int, default=90)

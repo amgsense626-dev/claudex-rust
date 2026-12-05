@@ -8,7 +8,7 @@
 //! a_marker_only_legacy_transcript_imports_…,
 //! two_interruptions_in_a_row_…}`). What is pinned here is the observable
 //! round trip: a real session file (native JSON or legacy JSONL) is written
-//! under a temp config home, `claudex --resume/--continue` is launched against
+//! under a temp config home, `codeness --resume/--continue` is launched against
 //! a loopback Messages endpoint, and both the request body and the native
 //! session file the run writes back are asserted.
 //!
@@ -184,18 +184,18 @@ fn ok_message() -> Value {
 }
 
 fn run_resume(fixture: &Fixture, base_url: &str, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(fixture.work())
-        .env("CLAUDEX_CONFIG_DIR", fixture.config())
+        .env("CODENESS_CONFIG_DIR", fixture.config())
         .env("CLAUDE_CONFIG_DIR", fixture.legacy_home())
-        .env("CLAUDEX_API_KEY", "interrupt-fixture-key")
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_API_KEY", "interrupt-fixture-key")
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         .env("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         .args([
             "--api-format",
             "anthropic",
@@ -208,7 +208,7 @@ fn run_resume(fixture: &Fixture, base_url: &str, args: &[&str]) -> Output {
         ])
         .args(args)
         .args(["-p", "next"]);
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 /// The native session shape `SessionStore` reads

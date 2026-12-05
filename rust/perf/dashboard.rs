@@ -47,7 +47,7 @@ impl Dashboard {
         )?;
         writeln!(
             writer,
-            "║               CLAUDEX PERFORMANCE MONITORING DASHBOARD                        ║"
+            "║               CODENESS PERFORMANCE MONITORING DASHBOARD                        ║"
         )?;
         writeln!(
             writer,
@@ -290,7 +290,7 @@ mod tests {
         dashboard.render_to(&mut output, &store).unwrap();
         let rendered = String::from_utf8(output).unwrap();
 
-        assert!(rendered.contains("CLAUDEX PERFORMANCE MONITORING DASHBOARD"));
+        assert!(rendered.contains("CODENESS PERFORMANCE MONITORING DASHBOARD"));
     }
 
     #[test]

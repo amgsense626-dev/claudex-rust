@@ -6,10 +6,10 @@ const os = require('node:os')
 const path = require('node:path')
 const { EventEmitter } = require('node:events')
 const { spawn } = require('node:child_process')
-const { resolveBinary, launch } = require('../bin/claudex.cjs')
+const { resolveBinary, launch } = require('../bin/codeness.cjs')
 
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claudex-launcher-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codeness-launcher-'))
   t.after(() => fs.rmSync(root, { recursive: true })) // exact mkdtemp-owned directory
   fs.mkdirSync(path.join(root, 'target/release'), { recursive: true })
   const write = name => fs.writeFileSync(path.join(root, 'target/release', name), '')
@@ -28,18 +28,18 @@ function child() {
 
 test('native platform preference is Windows-only, not cwd-relative', t => {
   const f = fixture(t)
-  f.write('claudex'); f.write('claudex.exe')
-  assert.equal(resolveBinary(f.root, 'win32'), path.join(f.root, 'target/release/claudex.exe'))
+  f.write('codeness'); f.write('codeness.exe')
+  assert.equal(resolveBinary(f.root, 'win32'), path.join(f.root, 'target/release/codeness.exe'))
   assert.throws(() => resolveBinary(f.root, 'linux'), /Windows-only/)
   assert.throws(() => resolveBinary(f.root, 'darwin'), /Windows-only/)
 })
 test('an explicit native artifact keeps build outputs outside the checkout', t => {
   const f = fixture(t), p = host(), c = child()
-  const external = path.join(f.root, 'external', 'claudex.exe')
+  const external = path.join(f.root, 'external', 'codeness.exe')
   fs.mkdirSync(path.dirname(external), { recursive: true })
   fs.writeFileSync(external, '')
-  assert.equal(resolveBinary(f.root, 'win32', { CLAUDEX_BINARY: external }), external)
-  launch(f.root, ['--version'], Object.assign(p, { env: { CLAUDEX_BINARY: external } }), (file, args) => {
+  assert.equal(resolveBinary(f.root, 'win32', { CODENESS_BINARY: external }), external)
+  launch(f.root, ['--version'], Object.assign(p, { env: { CODENESS_BINARY: external } }), (file, args) => {
     assert.equal(file, external)
     assert.deepEqual(args, ['--version'])
     return c
@@ -47,18 +47,29 @@ test('an explicit native artifact keeps build outputs outside the checkout', t =
   c.emit('exit', 0, null)
   assert.equal(p.exitCode, 0)
 })
+test('legacy CLAUDEX binary variables remain accepted during migration', t => {
+  const f = fixture(t)
+  const external = path.join(f.root, 'external', 'codeness.exe')
+  fs.mkdirSync(path.dirname(external), { recursive: true })
+  fs.writeFileSync(external, '')
+  assert.equal(resolveBinary(f.root, 'win32', { CLAUDEX_BINARY: external }), external)
+  assert.equal(
+    resolveBinary(f.root, 'win32', { CLAUDEX_NATIVE_BINARY: external }),
+    external,
+  )
+})
 test('missing artifact reports a build instruction and nonzero status', t => {
   const f = fixture(t), p = host()
   launch(f.root, [], p, () => { throw Error('should not spawn') })
   assert.equal(p.exitCode, 1)
-  assert.match(p.error, /cargo build --release --bin claudex/)
+  assert.match(p.error, /cargo build --release --bin codeness/)
 })
 test('forwards exact arguments, inherited streams, signals and exit code', t => {
   const f = fixture(t), p = host(), c = child()
-  f.write('claudex.exe')
+  f.write('codeness.exe')
   const args = ['-p', 'a b', '"quoted"', '&not-a-shell']
   launch(f.root, args, p, (file, actualArgs, options) => {
-    assert.equal(file, path.join(f.root, 'target/release/claudex.exe'))
+    assert.equal(file, path.join(f.root, 'target/release/codeness.exe'))
     assert.deepEqual(actualArgs, args)
     assert.deepEqual(options, { stdio: 'inherit', shell: false })
     return c
@@ -70,12 +81,12 @@ test('forwards exact arguments, inherited streams, signals and exit code', t => 
 })
 test('without an explicit argument list the published bin forwards process.argv.slice(2)', t => {
   const f = fixture(t), p = host(), c = child()
-  f.write('claudex.exe')
+  f.write('codeness.exe')
   const saved = process.argv
   t.after(() => { process.argv = saved })
-  process.argv = ['node', '/package/bin/claudex.cjs', '--version', '-p', 'a b']
+  process.argv = ['node', '/package/bin/codeness.cjs', '--version', '-p', 'a b']
   launch(f.root, undefined, p, (file, actualArgs) => {
-    assert.equal(file, path.join(f.root, 'target/release/claudex.exe'))
+    assert.equal(file, path.join(f.root, 'target/release/codeness.exe'))
     assert.deepEqual(actualArgs, ['--version', '-p', 'a b'])
     return c
   })
@@ -84,7 +95,7 @@ test('without an explicit argument list the published bin forwards process.argv.
 })
 test('spawn errors surface and remove signal handlers', t => {
   const f = fixture(t), p = host(), c = child()
-  f.write('claudex.exe')
+  f.write('codeness.exe')
   launch(f.root, [], p, () => c)
   c.emit('error', Error('bad executable'))
   assert.equal(p.exitCode, 1)
@@ -100,7 +111,7 @@ test('spawn errors surface and remove signal handlers', t => {
 for (const [signal, expected] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
   test(`signal-terminated child maps ${signal} to ${expected}`, t => {
     const f = fixture(t), p = host(), c = child()
-    f.write('claudex.exe')
+    f.write('codeness.exe')
     launch(f.root, [], p, () => c)
     c.emit('exit', null, signal)
     assert.equal(p.exitCode, expected)
@@ -113,7 +124,7 @@ for (const [signal, expected] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 
 // for on hosts where climbing the process tree to the launcher is not portable.
 test('a real child killed by signal forwards 128 + signum', async t => {
   const f = fixture(t), p = host()
-  f.write('claudex.exe')
+  f.write('codeness.exe')
   const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
   t.after(() => { try { c.kill('SIGKILL') } catch { /* already gone */ } })
   const spawned = new Promise(resolve => c.once('spawn', resolve))
@@ -132,7 +143,7 @@ test('a real child killed by signal forwards 128 + signum', async t => {
 // parent never targets a process that is already gone.
 test('a real child normal exit code is forwarded verbatim', async t => {
   const f = fixture(t), p = host()
-  f.write('claudex.exe')
+  f.write('codeness.exe')
   const c = spawn(process.execPath, ['-e', 'process.exit(7)'], { stdio: 'ignore' })
   const exited = new Promise(resolve => c.once('exit', (code, signal) => resolve({ code, signal })))
   launch(f.root, [], p, () => c)
@@ -145,25 +156,25 @@ test('a real child normal exit code is forwarded verbatim', async t => {
 })
 
 // Windows install roots routinely contain spaces and non-ASCII
-// (`C:\Program Files\聊天 工具\claudex`), and a same-named `claudex`,
-// `claudex.cmd` or `claudex.bat` earlier on PATH is a real hijack vector.
+// (`C:\Program Files\聊天 工具\codeness`), and a same-named `codeness`,
+// `codeness.cmd` or `codeness.bat` earlier on PATH is a real hijack vector.
 // Resolution must stay an absolute, explicitly `.exe`-suffixed path inside the
 // package root: no PATH or PATHEXT lookup, no `shell: true` re-quoting of
 // arguments that already contain spaces.
 test('spaces, non-ASCII and PATH/PATHEXT shadows never change the launched binary', t => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'claudex-launcher-'))
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'codeness-launcher-'))
   t.after(() => fs.rmSync(base, { recursive: true }))
-  const root = path.join(base, 'Program Files', '聊天 工具', 'claudex')
+  const root = path.join(base, 'Program Files', '聊天 工具', 'codeness')
   const release = path.join(root, 'target', 'release')
   fs.mkdirSync(release, { recursive: true })
-  const exe = path.join(release, 'claudex.exe')
+  const exe = path.join(release, 'codeness.exe')
   fs.writeFileSync(exe, '')
-  for (const shadow of ['claudex', 'claudex.cmd', 'claudex.bat', 'claudex.COM']) {
+  for (const shadow of ['codeness', 'codeness.cmd', 'codeness.bat', 'codeness.COM']) {
     fs.writeFileSync(path.join(release, shadow), '')
   }
   const decoyDir = path.join(base, 'decoy path')
   fs.mkdirSync(decoyDir)
-  fs.writeFileSync(path.join(decoyDir, 'claudex.exe'), '')
+  fs.writeFileSync(path.join(decoyDir, 'codeness.exe'), '')
 
   const savedPath = process.env.PATH, savedPathext = process.env.PATHEXT
   t.after(() => {
@@ -200,16 +211,16 @@ test('spaces, non-ASCII and PATH/PATHEXT shadows never change the launched binar
 // The native binary is a hard link to `node.exe`, so the forwarded argv is
 // echoed back by a real Windows process rather than a mock.
 test('the shipped bin boots from a spaced non-ASCII root, CRLF shebang included', async t => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'claudex-launcher-'))
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'codeness-launcher-'))
   t.after(() => fs.rmSync(base, { recursive: true }))
-  const root = path.join(base, 'Program Files', '中文 目录', 'claudex')
-  const bin = path.join(root, 'bin', 'claudex.cjs')
+  const root = path.join(base, 'Program Files', '中文 目录', 'codeness')
+  const bin = path.join(root, 'bin', 'codeness.cjs')
   fs.mkdirSync(path.dirname(bin), { recursive: true })
   fs.mkdirSync(path.join(root, 'target', 'release'), { recursive: true })
-  fs.writeFileSync(bin, fs.readFileSync(path.join(__dirname, '..', 'bin', 'claudex.cjs'), 'utf8').replace(/\r?\n/g, '\r\n'))
+  fs.writeFileSync(bin, fs.readFileSync(path.join(__dirname, '..', 'bin', 'codeness.cjs'), 'utf8').replace(/\r?\n/g, '\r\n'))
   assert.ok(fs.readFileSync(bin, 'utf8').startsWith('#!/usr/bin/env node\r\n'), 'fixture must exercise a CRLF shebang')
 
-  const exe = path.join(root, 'target', 'release', 'claudex.exe')
+  const exe = path.join(root, 'target', 'release', 'codeness.exe')
   // Only ever unlinked, never written through: the link shares `node.exe`'s
   // inode and writing to it would corrupt the host runtime.
   try { fs.linkSync(process.execPath, exe) } catch { fs.copyFileSync(process.execPath, exe) }
@@ -233,19 +244,19 @@ test('the shipped bin boots from a spaced non-ASCII root, CRLF shebang included'
   const missing = await run([bin, '--version'])
   assert.equal(missing.code, 1, 'a missing native binary must never exit 0')
   assert.match(missing.err, /native Windows release binary is missing/)
-  assert.match(missing.err, /cargo build --release --bin claudex/)
+  assert.match(missing.err, /cargo build --release --bin codeness/)
 })
 
 // `npm pack` tars the worktree file, not the LF blob git stores, so a checkout
 // under `core.autocrlf=true` published `#!/usr/bin/env node\r` (68 CRs in
-// `bin/claudex.cjs`) and every installed package inherited it. Pin the bytes on
+// `bin/codeness.cjs`) and every installed package inherited it. Pin the bytes on
 // disk and the attribute that keeps them that way, rather than trusting a
 // later `git checkout` to re-smudge them correctly.
 test('the shipped launcher is LF-only and pinned by .gitattributes', () => {
   const repo = path.join(__dirname, '..')
-  const bytes = fs.readFileSync(path.join(repo, 'bin', 'claudex.cjs'))
+  const bytes = fs.readFileSync(path.join(repo, 'bin', 'codeness.cjs'))
   const cr = [...bytes].filter(byte => byte === 0x0d).length
-  assert.equal(cr, 0, 'bin/claudex.cjs must contain no CR byte; npm pack ships the worktree file')
+  assert.equal(cr, 0, 'bin/codeness.cjs must contain no CR byte; npm pack ships the worktree file')
   assert.equal(bytes.subarray(0, 20).toString('latin1'), '#!/usr/bin/env node\n', 'the packed shebang must end with a bare LF')
   const attrs = fs.readFileSync(path.join(repo, '.gitattributes'), 'utf8')
   assert.match(attrs, /^\*\.cjs text eol=lf$/m, '*.cjs must be normalized to LF, not left to core.autocrlf')
@@ -253,20 +264,20 @@ test('the shipped launcher is LF-only and pinned by .gitattributes', () => {
 })
 
 // Node 24 raises a SYNCHRONOUS `EFTYPE` when the artifact exists but is not a
-// runnable image (an empty or truncated `claudex.exe` from a broken download);
+// runnable image (an empty or truncated `codeness.exe` from a broken download);
 // the async `error` event never fires, so the old single catch printed a bare
-// `claudex: spawn EFTYPE`. Users must get the same copy and exit code as every
+// `codeness: spawn EFTYPE`. Users must get the same copy and exit code as every
 // other start failure, with the code and artifact path still visible.
 test('a synchronous spawn failure speaks the could-not-start copy, exit 1', t => {
   const f = fixture(t), p = host()
-  f.write('claudex.exe')
+  f.write('codeness.exe')
   const failure = Object.assign(new Error('spawn EFTYPE'), { code: 'EFTYPE', errno: -4028, syscall: 'spawn' })
   assert.equal(launch(f.root, ['--version'], p, () => { throw failure }), undefined, 'no child handle may leak')
   assert.equal(p.exitCode, 1)
   assert.match(p.error, /could not start native binary/)
   assert.match(p.error, /EFTYPE/, 'the real code must not be swallowed')
-  assert.ok(p.error.includes(path.join(f.root, 'target/release/claudex.exe')), 'the failing artifact must be named')
-  assert.doesNotMatch(p.error, /^claudex: spawn EFTYPE\n$/, 'a raw Node message is not a user-facing error')
+  assert.ok(p.error.includes(path.join(f.root, 'target/release/codeness.exe')), 'the failing artifact must be named')
+  assert.doesNotMatch(p.error, /^codeness: spawn EFTYPE\n$/, 'a raw Node message is not a user-facing error')
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     assert.equal(p.listenerCount(signal), 0, `${signal} handler registered for a child that never started`)
   }
@@ -275,13 +286,13 @@ test('a synchronous spawn failure speaks the could-not-start copy, exit 1', t =>
 // The same fault through the real `spawn`: no mock, no injected thrower. This is
 // the case the previous round hit — Node 24 EFTYPEs before any `error` listener
 // can attach — and it must never surface as an uncaught exception trace.
-test('an empty real claudex.exe reports the fatal start message', t => {
+test('an empty real codeness.exe reports the fatal start message', t => {
   if (process.platform !== 'win32') return t.skip('EFTYPE is a Windows CreateProcess failure')
   const f = fixture(t), p = host()
-  f.write('claudex.exe') // zero-byte image
+  f.write('codeness.exe') // zero-byte image
   launch(f.root, ['--version'], p)
   assert.equal(p.exitCode, 1)
   assert.match(p.error, /could not start native binary: .*EFTYPE/)
-  assert.ok(p.error.includes(path.join(f.root, 'target/release/claudex.exe')), 'the failing artifact must be named')
+  assert.ok(p.error.includes(path.join(f.root, 'target/release/codeness.exe')), 'the failing artifact must be named')
 })
 

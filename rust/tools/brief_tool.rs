@@ -22,7 +22,7 @@
 //! is `feature('KAIROS') || feature('KAIROS_BRIEF')` AND entitled/opted-in,
 //! and the flags are off here. `definitions()` therefore does not carry it,
 //! but this module is dispatch-capable and advertised behind [`brief_enabled`]
-//! (`CLAUDEX_BRIEF_ENABLED` + `CLAUDE_CODE_BRIEF`) — the same opt-in shape
+//! (`CODENESS_BRIEF_ENABLED` + `CLAUDE_CODE_BRIEF`) — the same opt-in shape
 //! `cron` uses. The `Brief` alias resolves at call time matching
 //! `toolMatchesName` (`canonical_tool_name`), not in the tool table.
 
@@ -45,8 +45,8 @@ pub const KAIROS_BRIEF_REFRESH_MS: u64 = 5 * 60 * 1000;
 
 /// This port's opt-in stand-in for `feature('KAIROS')`/`feature('KAIROS_BRIEF')`:
 /// the restored build compiles both bundle features off, so `isBriefEnabled()`
-/// is always false here. `isEnvTruthy`, same rules as `CLAUDEX_CRON_ENABLED`.
-pub const BRIEF_ENABLED_ENV: &str = "CLAUDEX_BRIEF_ENABLED";
+/// is always false here. `isEnvTruthy`, same rules as `CODENESS_CRON_ENABLED`.
+pub const BRIEF_ENABLED_ENV: &str = "CODENESS_BRIEF_ENABLED";
 
 /// The entitlement flag `commands.rs` already reads for `/brief`:
 /// `isBriefEntitled()`'s environment branch (`BriefTool.ts:88-100`), whose

@@ -9,7 +9,7 @@
 //! keep the remaining structural fact and the new async wiring pinned.
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so a `tests/` file cannot
-//! `use claudex::attachments::…` to drive a renderer. What it CAN do — and what
+//! `use codeness::attachments::…` to drive a renderer. What it CAN do — and what
 //! an in-module test cannot — is scan the tree. The behavioural half lives in
 //! `rust/attachments.rs`:
 //!

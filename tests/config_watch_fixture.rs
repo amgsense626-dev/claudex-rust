@@ -15,7 +15,7 @@
 //!
 //! The test itself runs as a spawned unit test (`cargo test --test
 //! config_watch_fixture` bins this file)? NO — `Cargo.toml` has no `[lib]`,
-//! it is a `[[bin]]` crate, so `tests/` files cannot link `claudex::config`.
+//! it is a `[[bin]]` crate, so `tests/` files cannot link `codeness::config`.
 //! Instead this file reproduces the exact `config_watch_mtime_snapshot` logic
 //! as a standalone fixture and asserts the mtime-change contract: given a
 //! snapshot before an edit and a snapshot after, `changed` is true iff any

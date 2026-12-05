@@ -9,9 +9,9 @@
 //! ## Why every test here drives the real binary
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so an integration test
-//! cannot `use claudex::mcp::…` — the same structural fact
+//! cannot `use codeness::mcp::…` — the same structural fact
 //! `tests/transcript_stats_fixture.rs:11` and `tests/mcp_large_output_fixture.rs:7`
-//! record. Everything below therefore goes through `CARGO_BIN_EXE_claudex`,
+//! record. Everything below therefore goes through `CARGO_BIN_EXE_codeness`,
 //! asserting on exit status, stderr and the `mcp list` stdout that renders the
 //! registry's advertised names. That is also the stronger assertion for the two
 //! divergences this file pins:
@@ -45,7 +45,7 @@ fn fixture_script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_stdio_fixture.py")
 }
 
-/// The `mcp__*` names `claudex mcp list <config>` prints, one per advertised
+/// The `mcp__*` names `codeness mcp list <config>` prints, one per advertised
 /// tool, in the order the registry hands them out.
 struct ConfigRun {
     status: Option<i32>,
@@ -90,10 +90,10 @@ fn run_config_with_args(
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("mcp.json");
     std::fs::write(&path, document.to_string()).expect("write mcp.json");
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(flags)
         .args(["mcp", verb, path.to_str().expect("utf-8 path")])
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .output()
         .expect("mcp subcommand runs");
     (
@@ -340,9 +340,9 @@ fn duplicate_server_keys_in_one_document_are_last_wins() {
         }}"#,
     )
     .expect("write");
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "get", path.to_str().unwrap(), "dup"])
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .output()
         .expect("mcp get runs");
     assert!(
@@ -669,9 +669,9 @@ fn mcp_get_renders_a_surviving_server() {
         json!({"mcpServers": {"alpha": {"command": "python", "args": ["-c", "pass"]}}}).to_string(),
     )
     .expect("write");
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "get", path.to_str().unwrap(), "alpha"])
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .output()
         .expect("mcp get runs");
     assert!(
@@ -684,9 +684,9 @@ fn mcp_get_renders_a_surviving_server() {
     assert!(text.contains("python"), "{text}");
 
     // An unknown name is an error, not a silent empty render.
-    let missing = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let missing = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "get", path.to_str().unwrap(), "absent"])
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .output()
         .expect("mcp get runs");
     assert!(!missing.status.success(), "an absent name must be an error");

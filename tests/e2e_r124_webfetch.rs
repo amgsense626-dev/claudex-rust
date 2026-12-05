@@ -11,11 +11,11 @@
 //!    plaintext loopback server could never be reached;
 //! 3. consequently no loopback fixture existed.
 //!
-//! This file drives the real binary (`env!("CARGO_BIN_EXE_claudex")`) against
+//! This file drives the real binary (`env!("CARGO_BIN_EXE_codeness")`) against
 //! both a Messages mock and a page server on ephemeral `127.0.0.1` ports. The
 //! positive fixture writes `{"skipWebFetchPreflight": true}` into the child's
 //! settings file and sets the Rust-only plaintext seam
-//! (`CLAUDEX_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS=0`), then asserts on the SECOND
+//! (`CODENESS_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS=0`), then asserts on the SECOND
 //! Messages request — the one carrying the `tool_result`.
 //!
 //! Hermeticity: fake credentials only; every server is loopback; `HTTPS_PROXY`
@@ -347,20 +347,20 @@ fn cli(
     if let Some(settings) = settings {
         std::fs::write(config.join("settings.json"), settings).unwrap();
     }
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work)
-        .env("CLAUDEX_CONFIG_DIR", config)
+        .env("CODENESS_CONFIG_DIR", config)
         .env("CLAUDE_CONFIG_DIR", legacy_config)
-        .env("CLAUDEX_API_KEY", "r124-e2e-fixture-key")
+        .env("CODENESS_API_KEY", "r124-e2e-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_MAX_RETRIES", "0")
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         // Rust-only plaintext-loopback seam (not a legacy setting).
-        .env("CLAUDEX_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS", "0")
+        .env("CODENESS_WEB_FETCH_UPGRADE_HTTP_TO_HTTPS", "0")
         // A preflight regression must fail on loopback, never on the internet.
         .env("HTTPS_PROXY", proxy)
         .env("https_proxy", proxy)
@@ -383,7 +383,7 @@ fn cli(
             "-p",
             prompt,
         ]);
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 fn assistant(content: Value, stop_reason: &str) -> Value {
@@ -492,7 +492,7 @@ fn webfetch_fetches_plaintext_loopback_with_the_preflight_skipped() {
     );
     assert!(
         page.header("user-agent")
-            .is_some_and(|value| value.starts_with("claudex/")),
+            .is_some_and(|value| value.starts_with("codeness/")),
         "the real WebFetch client sent the request, got {:?}",
         page.header("user-agent")
     );

@@ -952,8 +952,8 @@ fn build_teammate_command(
         false,
         &std::env::current_exe()
             .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "claudex".to_owned()),
-        Some("claudex"),
+            .unwrap_or_else(|_| "codeness".to_owned()),
+        Some("codeness"),
     );
     let identity = build_teammate_identity_args(
         teammate_id,

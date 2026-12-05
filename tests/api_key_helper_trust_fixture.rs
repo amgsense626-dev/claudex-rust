@@ -14,9 +14,9 @@
 //!
 //! Containment matches `tests/api_key_helper_fixture.rs` for the reasons that
 //! file records, with one extra that is load-bearing here: the persisted trust
-//! store is `config.json` INSIDE `$CLAUDEX_CONFIG_DIR`, so a temp config dir is
+//! store is `config.json` INSIDE `$CODENESS_CONFIG_DIR`, so a temp config dir is
 //! what makes "never trusted" and "trusted" two assertable states without
-//! touching the operator's `~/.claudex`.
+//! touching the operator's `~/.codeness`.
 //!
 //! The mock endpoint is duplicated from that file rather than shared because
 //! neither may edit the other's harness, and a third module would need a `mod`
@@ -192,7 +192,7 @@ impl Trust {
 
     /// Accept trust for this exact directory the way the dialog's persistence
     /// does: `projects["<forward-slashed path>"].hasTrustDialogAccepted = true`
-    /// in `$CLAUDEX_CONFIG_DIR/config.json` (`rust/config.rs:5081-5114`,
+    /// in `$CODENESS_CONFIG_DIR/config.json` (`rust/config.rs:5081-5114`,
     /// `main.rs:5363-5381`).
     fn accept_trust(&self) {
         let key = self
@@ -244,19 +244,19 @@ impl Trust {
         mut rx: mpsc::Receiver<Captured>,
         args: &[&str],
     ) -> Outcome {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
         let output = command
             .current_dir(self.work.path())
-            .env("CLAUDEX_CONFIG_DIR", self.home.path())
+            .env("CODENESS_CONFIG_DIR", self.home.path())
             .env("CLAUDE_CONFIG_DIR", self.home.path().join("no-legacy-home"))
-            .env("CLAUDEX_BASE_URL", base_url)
+            .env("CODENESS_BASE_URL", base_url)
             .env("ANTHROPIC_BASE_URL", base_url)
             .env("DISABLE_PROMPT_CACHING", "0")
-            .env("CLAUDEX_MAX_RETRIES", "0")
+            .env("CODENESS_MAX_RETRIES", "0")
             .env_remove("NODE_ENV")
             .env_remove("CI")
             .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
-            .env_remove("CLAUDEX_API_KEY")
+            .env_remove("CODENESS_API_KEY")
             .env_remove("DOGE_API_KEY")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("ANTHROPIC_AUTH_TOKEN")
@@ -276,7 +276,7 @@ impl Trust {
             ])
             .args(args)
             .output()
-            .expect("the claudex binary runs");
+            .expect("the codeness binary runs");
         let code = output.status.code();
         let said = format!(
             "{}{}",
@@ -347,7 +347,7 @@ fn a_project_scope_helper_does_not_run_in_a_never_trusted_directory() {
     // — indistinguishable from "no helper configured", which is the brief's rule.
     assert!(
         outcome.cli_said.contains(
-            "set CLAUDEX_API_KEY, a provider API key, or an Anthropic OAuth bearer token"
+            "set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth bearer token"
         ),
         "a gated helper must end in the ordinary missing-credential failure; got {}",
         outcome.cli_said
@@ -622,7 +622,7 @@ fn provider_route_does_not_execute_the_helper() {
     assert!(
         outcome
             .cli_said
-            .contains("set CLAUDEX_API_KEY or the provider credential"),
+            .contains("set CODENESS_API_KEY or the provider credential"),
         "an explicit provider route lost its own missing-credential message; got {}",
         outcome.cli_said
     );
@@ -806,7 +806,7 @@ fn corrupt_arm_violations(label: &str, outcome: &Outcome) -> Vec<String> {
     }
     if !outcome
         .cli_said
-        .contains("set CLAUDEX_API_KEY, a provider API key, or an Anthropic OAuth bearer token")
+        .contains("set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth bearer token")
     {
         problems.push(format!(
             "({label}): a corrupt arm must end in the ordinary missing-credential \
@@ -852,7 +852,7 @@ fn report_violations(problems: &[String]) {
     );
 }
 
-/// Arm: the NATIVE user file (`$CLAUDEX_CONFIG_DIR/settings.json`) is corrupt.
+/// Arm: the NATIVE user file (`$CODENESS_CONFIG_DIR/settings.json`) is corrupt.
 #[test]
 fn a_corrupt_native_user_settings_file_neither_runs_nor_reports_its_helper() {
     let mut problems = Vec::new();

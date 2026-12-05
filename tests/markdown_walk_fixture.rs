@@ -3,7 +3,7 @@
 //! ## What this file drives, and why in two ways
 //!
 //! `Cargo.toml` declares a `[[bin]]` and no `[lib]`, so an integration test
-//! cannot `use claudex::markdown_config::…`. The ancestor walk and the
+//! cannot `use codeness::markdown_config::…`. The ancestor walk and the
 //! frontmatter normalisers are therefore exercised by mounting the shipped
 //! module verbatim (`#[path = "../rust/markdown_config.rs"]`) — not a copy —
 //! over a real temp home/cwd/ancestor tree. The two loaders that consume it are
@@ -14,7 +14,7 @@
 //!   `SDKControlInitializeResponse.commands` from the complete interactive
 //!   command catalog (`rust/main.rs` `SystemInitFacts::collect`); headless `-p`
 //!   intentionally advertises only `HEADLESS_SLASH_COMMANDS`.
-//! - agents — `claudex agents`, the listing `rust/agents.rs::print_agents`
+//! - agents — `codeness agents`, the listing `rust/agents.rs::print_agents`
 //!   renders from `load_agents_from`.
 //!
 //! No mocked file lists: every path asserted below is a file written into the
@@ -31,7 +31,7 @@
 //!     .claude/agents/above-agent.md   must NOT be walked to
 //!     repo/                           git boundary (contains .git/)
 //!       .claude/commands/repo.md
-//!       .claudex/commands/repo-rust.md
+//!       .codeness/commands/repo-rust.md
 //!       .claude/commands/dup.md       shallow duplicate, must LOSE to the deeper one
 //!       .claude/agents/repo-agent.md
 //!       .claude/agents/dup-agent.md   shallow duplicate, WINS the agent tie (legacy last-wins)
@@ -177,7 +177,7 @@ impl WalkTree {
             &command("Repo command"),
         );
         tree.write(
-            "home/work/repo/.claudex/commands/repo-rust.md",
+            "home/work/repo/.codeness/commands/repo-rust.md",
             &command("Rust generation command"),
         );
         tree.write(
@@ -247,18 +247,18 @@ impl WalkTree {
         std::fs::write(path, body).unwrap();
     }
 
-    fn claudex(&self, cwd: &Path) -> Command {
-        claudex(
+    fn codeness(&self, cwd: &Path) -> Command {
+        codeness(
             &self.home,
             &self.path("home/.doge"),
-            &self.path("home/.claudex"),
+            &self.path("home/.codeness"),
             cwd,
         )
     }
 }
 
-fn claudex(home: &Path, legacy_home: &Path, rust_home: &Path, cwd: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+fn codeness(home: &Path, legacy_home: &Path, rust_home: &Path, cwd: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for key in ["PATH", "PATHEXT", "SystemRoot", "WINDIR", "ComSpec"] {
         if let Some(value) = std::env::var_os(key) {
@@ -276,7 +276,7 @@ fn claudex(home: &Path, legacy_home: &Path, rust_home: &Path, cwd: &Path) -> Com
         .env("TEMP", &temp)
         .env("TMP", &temp)
         .env("CLAUDE_CONFIG_DIR", legacy_home)
-        .env("CLAUDEX_CONFIG_DIR", rust_home)
+        .env("CODENESS_CONFIG_DIR", rust_home)
         .env("CLAUDE_CODE_DISABLE_POLICY_SKILLS", "1")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -298,7 +298,7 @@ struct CatalogCommand {
 /// The control frame is the only input and EOF ends the session without a turn.
 fn command_catalog(command: &mut Command) -> Vec<CatalogCommand> {
     let mut child = command
-        .env("CLAUDEX_API_KEY", "markdown-walk-fixture")
+        .env("CODENESS_API_KEY", "markdown-walk-fixture")
         .args([
             "--api-format",
             "openai",
@@ -424,10 +424,10 @@ fn project_walk_is_deepest_first_and_stops_at_the_git_root() {
         "home is the user root, never a project directory: {dirs:?}"
     );
 
-    // The port's `.claudex` generation is grouped with its ancestor, after the
+    // The port's `.codeness` generation is grouped with its ancestor, after the
     // legacy `.claude` directory of the same directory and before the parent.
     let groups = project_subdir_groups(
-        &[".claudex", ".claude"],
+        &[".codeness", ".claude"],
         "commands",
         &tree.deeper,
         Some(&tree.home),
@@ -437,10 +437,10 @@ fn project_walk_is_deepest_first_and_stops_at_the_git_root() {
     assert_eq!(
         groups[2],
         vec![
-            tree.path("home/work/repo/.claudex/commands"),
+            tree.path("home/work/repo/.codeness/commands"),
             tree.path("home/work/repo/.claude/commands"),
         ],
-        "one ancestor's generations stay together, `.claudex` first"
+        "one ancestor's generations stay together, `.codeness` first"
     );
 }
 
@@ -597,7 +597,7 @@ fn descriptions_match_the_legacy_extractor() {
 #[test]
 fn ancestor_commands_reach_the_shipped_slash_listing() {
     let tree = WalkTree::new();
-    let commands = command_catalog(&mut tree.claudex(&tree.deeper));
+    let commands = command_catalog(&mut tree.codeness(&tree.deeper));
     for (name, description) in [
         ("deep", "Deep command"),
         ("ancestor", "Ancestor command"),
@@ -636,7 +636,7 @@ fn ancestor_commands_reach_the_shipped_slash_listing() {
         "the user root is enabled by default and must load home-only: {commands:?}"
     );
     let project_only = command_catalog(
-        tree.claudex(&tree.deeper)
+        tree.codeness(&tree.deeper)
             .args(["--setting-sources", "project"]),
     );
     assert!(
@@ -653,7 +653,7 @@ fn ancestor_commands_reach_the_shipped_slash_listing() {
 fn ancestor_agents_reach_the_shipped_agents_listing() {
     let tree = WalkTree::new();
     let output = tree
-        .claudex(&tree.deeper)
+        .codeness(&tree.deeper)
         .args(["agents", "--setting-sources", "project"])
         .output()
         .unwrap();
@@ -696,7 +696,7 @@ fn roots_inputs<'a>(
 ) -> MarkdownRootInputs<'a> {
     MarkdownRootInputs {
         subdir,
-        generations: &[".claudex", ".claude"],
+        generations: &[".codeness", ".claude"],
         cwd,
         home: Some(home),
         legacy_home: Some(legacy_home),
@@ -739,7 +739,7 @@ fn managed_and_user_roots_follow_the_legacy_combine_order() {
                 MarkdownSource::Managed,
                 managed.join(".claude").join("commands"),
             ),
-            // This port's `.claudex` home wins the user tie, matching the
+            // This port's `.codeness` home wins the user tie, matching the
             // project-level generation order and `skills::skill_roots_for`.
             (MarkdownSource::User, rust_home.join("commands")),
             (
@@ -749,8 +749,11 @@ fn managed_and_user_roots_follow_the_legacy_combine_order() {
             // Legacy's single authoritative user root.
             (MarkdownSource::User, legacy_home.join("commands")),
             // The home generations keep the project walk's generation order:
-            // `.claudex` before `.claude`.
-            (MarkdownSource::User, home.join(".claudex").join("commands"),),
+            // `.codeness` before `.claude`.
+            (
+                MarkdownSource::User,
+                home.join(".codeness").join("commands"),
+            ),
             (MarkdownSource::User, home.join(".claude").join("commands")),
         ]
     );
@@ -850,7 +853,7 @@ fn user_and_managed_command_roots_reach_the_shipped_listing() {
     // (legacy `managedPath.ts:8-13`), and that is the only way a test can point
     // the admin-owned managed root at a temp directory.
     let fixture_cli = || {
-        let mut cli = claudex(&home, &legacy_home, &rust_home, &repo);
+        let mut cli = codeness(&home, &legacy_home, &rust_home, &repo);
         cli.env("USER_TYPE", "ant")
             .env("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
         cli
@@ -901,7 +904,7 @@ fn hardlinked_duplicate_command_loads_once_from_the_first_root() {
     std::fs::hard_link(&shared, &project_copy).unwrap();
     assert_eq!(file_identity(&shared), file_identity(&project_copy));
 
-    let commands = command_catalog(&mut claudex(&home, &legacy_home, &rust_home, &repo));
+    let commands = command_catalog(&mut codeness(&home, &legacy_home, &rust_home, &repo));
     let shared_rows: Vec<_> = commands
         .iter()
         .filter(|entry| entry.name == "team:shared")
@@ -932,7 +935,7 @@ fn hardlinked_duplicate_agent_is_listed_once() {
     std::fs::create_dir_all(project_copy.parent().unwrap()).unwrap();
     std::fs::hard_link(&shared, &project_copy).unwrap();
 
-    let output = claudex(&home, &legacy_home, &rust_home, &repo)
+    let output = codeness(&home, &legacy_home, &rust_home, &repo)
         .arg("agents")
         .output()
         .unwrap();
@@ -963,7 +966,7 @@ fn linked_worktree_reads_the_main_repository_fallback() {
     );
     write_file(
         &main,
-        ".claudex/commands/main-rust.md",
+        ".codeness/commands/main-rust.md",
         &command("Main Rust fallback"),
     );
     write_file(
@@ -977,29 +980,30 @@ fn linked_worktree_reads_the_main_repository_fallback() {
 
     // The walk stops at the worktree root, so only the fallback can reach the
     // main repository (`markdownConfigLoader.ts:307-335`). The legacy twin
-    // reads only `.claude`; the port's two-generation form adds `.claudex` too.
+    // reads only `.claude`; the port's two-generation form adds `.codeness` too.
     let dirs = get_project_dirs_up_to_home_in("commands", &worktree, Some(&home), Some(&worktree));
     assert!(
         dirs.contains(&main.join(".claude/commands")),
         "the main `.claude/commands` fallback is missing: {dirs:?}"
     );
     let port_dirs = markdown_config::project_dirs_with_subdir(
-        &[".claudex", ".claude"],
+        &[".codeness", ".claude"],
         "commands",
         &worktree,
         Some(&home),
         Some(&worktree),
     );
     assert!(
-        port_dirs.contains(&main.join(".claudex/commands")),
-        "the main `.claudex/commands` fallback is missing: {port_dirs:?}"
+        port_dirs.contains(&main.join(".codeness/commands")),
+        "the main `.codeness/commands` fallback is missing: {port_dirs:?}"
     );
     assert!(
         port_dirs.contains(&main.join(".claude/commands")),
         "the main `.claude/commands` fallback is missing: {port_dirs:?}"
     );
 
-    let fixture_cli = |cwd: &Path| claudex(&home, &home.join(".doge"), &home.join(".claudex"), cwd);
+    let fixture_cli =
+        |cwd: &Path| codeness(&home, &home.join(".doge"), &home.join(".codeness"), cwd);
     let commands = command_catalog(&mut fixture_cli(&worktree));
     assert!(
         catalog_command(&commands, "main-only").is_some(),

@@ -102,7 +102,8 @@ fn has_reasoning(turn: &ProviderTurn) -> bool {
         .is_some_and(|n| n > 0)
 }
 
-/// One attempt per user prompt to turn a reasoning-only response into an answer.
+/// One attempt per user prompt to turn a reasoning-only response into
+/// continued work or a final answer.
 #[derive(Default)]
 pub(crate) enum FinalAnswerRecovery {
     #[default]
@@ -119,9 +120,17 @@ impl FinalAnswerRecovery {
         has_completed_tools: bool,
     ) {
         if matches!(self, Self::Requested) {
-            // A reasoning-only response can precede the first action. Keep
-            // the original tool selection until this prompt has a tool receipt.
-            let instruction = if has_completed_tools {
+            // A tool receipt does not mean the task is finished: a model can
+            // read a file, stop without text, and still owe the edit. Keep the
+            // normal tool pool so this recovery can continue the task. The
+            // synthetic structured-output tool is the one exception: under
+            // --json-schema only that call may terminate the run.
+            let structured_output = has_completed_tools
+                && options
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "StructuredOutput");
+            let instruction = if structured_output {
                 options.tools.retain(|tool| tool.name == "StructuredOutput");
                 if options.tools.is_empty()
                     || !matches!(
@@ -133,6 +142,9 @@ impl FinalAnswerRecovery {
                 }
                 FINAL_ANSWER_REQUEST
             } else {
+                if has_completed_tools {
+                    options.tool_choice = None;
+                }
                 CONTINUE_TASK_REQUEST
             };
             history.push(RichMessage::meta_user(instruction));
@@ -171,11 +183,8 @@ impl FinalAnswerRecovery {
         }
         let completed = turn.status == TurnStatus::Completed
             && matches!(turn.stop_reason.as_deref(), Some("end_turn") | None);
-        let output_limited = matches!(&turn.status, TurnStatus::Incomplete(reason) if crate::api::is_output_limit_stop(reason));
         let empty_continuation = continuation_pending && completed;
-        if !(completed || output_limited)
-            || !(requested || has_reasoning(turn) || empty_continuation)
-        {
+        if !completed || !(requested || has_reasoning(turn) || empty_continuation) {
             return Ok(false);
         }
         if !matches!(self, Self::Available) {
@@ -293,9 +302,10 @@ mod tests {
             hidden.status = TurnStatus::Incomplete(reason.into());
             let mut recovery = FinalAnswerRecovery::default();
             assert!(
-                recovery
+                !recovery
                     .observe(&hidden, &RichOptions::default(), false)
-                    .unwrap()
+                    .unwrap(),
+                "an output-limit cut is resumed by the continuation path, not converted into a final-answer request"
             );
         }
         let drain = completed(Vec::new(), stop);
@@ -384,6 +394,41 @@ mod tests {
             }
             assert!(!retry.allows_call("Unadvertised", &options));
         }
+    }
+
+    #[test]
+    fn recovery_after_a_tool_result_keeps_the_normal_tool_pool() {
+        let retry = FinalAnswerRecovery::Requested;
+        let tools: Vec<_> = ["Read", "Write", "Edit"]
+            .map(|name| {
+                crate::tools::ToolDefinition::new(name, "", serde_json::json!({"type":"object"}))
+            })
+            .into();
+        let mut options = RichOptions {
+            tools: tools.clone(),
+            tool_choice: Some("Read".into()),
+            ..RichOptions::default()
+        };
+        let mut history = vec![RichMessage::user("fix the bug")];
+        retry.prepare(&mut history, &mut options, true);
+        assert_eq!(
+            options.tools, tools,
+            "a completed read must not strip the edit tools the task still needs"
+        );
+        assert_eq!(
+            options.tool_choice, None,
+            "the previous forced choice must not pin the recovery to the same tool"
+        );
+        assert!(matches!(
+            history.last(),
+            Some(message)
+                if message.is_meta == Some(true)
+                    && matches!(
+                        &message.content[..],
+                        [ContentBlock::Text(text)]
+                            if text == CONTINUE_TASK_REQUEST
+                    )
+        ));
     }
 
     #[test]

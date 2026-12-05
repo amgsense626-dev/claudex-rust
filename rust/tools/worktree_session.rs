@@ -2368,7 +2368,7 @@ mod tests {
         // The test-local `enter` passes `None` for the hook runner, i.e.
         // `hasWorktreeCreateHook() === false`, so this assertion describes the
         // port's git arm and not whatever this host has in
-        // `~/.claudex/settings.json`.
+        // `~/.codeness/settings.json`.
         let error = enter(&mut workspace, &mut session, &json!({}), "x").unwrap_err();
         let text = error.to_string();
         assert_eq!(
@@ -2679,7 +2679,7 @@ mod tests {
     /// The production `enter` resolves the `WorktreeCreate` hooks from the
     /// process settings chain (`src/utils/worktree.ts:715`), so a test that
     /// means "take the git arm" must say so instead of inheriting whatever this
-    /// host has in `~/.claudex/settings.json`. Passing `None` is the exact
+    /// host has in `~/.codeness/settings.json`. Passing `None` is the exact
     /// no-hook shape `createWorktreeForSession` branches on, so every assertion
     /// below still describes the production git arm.
     fn enter(
@@ -4177,11 +4177,11 @@ mod tests {
 
     /// Holder for the binary-wide process-environment lock plus the two config
     /// homes it pins. Restores both variables on drop, so a panic inside one of
-    /// the tests below cannot leak `CLAUDEX_CONFIG_DIR` into another test in
+    /// the tests below cannot leak `CODENESS_CONFIG_DIR` into another test in
     /// this binary — the same rule `test_support::process_env_guard` documents.
     ///
     /// Pinning both homes is what makes the settings half of
-    /// [`configured_worktree_hooks_for`] hermetic: `claudex_home/settings.json`
+    /// [`configured_worktree_hooks_for`] hermetic: `codeness_home/settings.json`
     /// is the user source, `legacy_home/settings.json` (`~/.doge`) is the chain
     /// every legacy read also sees (`rust/config.rs:3061-3081`).
     struct PinnedHomes {
@@ -4199,7 +4199,7 @@ mod tests {
             let cwd = crate::test_support::CwdGuard::hold();
             let mut previous = Vec::new();
             for (key, value) in [
-                ("CLAUDEX_CONFIG_DIR", config_home),
+                ("CODENESS_CONFIG_DIR", config_home),
                 ("CLAUDE_CONFIG_DIR", legacy_home),
             ] {
                 previous.push((key, std::env::var_os(key)));

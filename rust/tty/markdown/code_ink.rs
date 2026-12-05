@@ -11,10 +11,43 @@ pub(super) struct CodeInk<'a> {
     rust: bool,
 }
 
+/// The canonical spelling of the first info word when the chat renderer knows
+/// it. Unknown languages return `None`, so the label can stay absent instead
+/// of advertising a language the UI cannot name consistently. `md` is labelable
+/// even though this highlighter has no Markdown palette.
+pub(super) const LANGUAGES: &[&str] = &[
+    "rust",
+    "rs",
+    "javascript",
+    "js",
+    "typescript",
+    "ts",
+    "tsx",
+    "jsx",
+    "python",
+    "py",
+    "json",
+    // A plain-text fence still earns the same one-row label as a highlighted
+    // language; the body is rendered verbatim.
+    "text",
+    "html",
+    "htm",
+    "svg",
+    "xml",
+    // Markdown has no syntax palette here, but the label still names it.
+    "md",
+    "markdown",
+];
+
+pub(super) fn canonical_language(info: &str) -> Option<&'static str> {
+    let lang = info.split_whitespace().next()?.to_ascii_lowercase();
+    LANGUAGES.iter().copied().find(|known| *known == lang)
+}
+
 impl<'a> CodeInk<'a> {
     pub(super) fn new(info: &str, theme: &'a Theme) -> Option<Self> {
-        let lang = info.split_whitespace().next()?.to_ascii_lowercase();
-        let (comment, keywords): (_, &[_]) = match lang.as_str() {
+        let lang = canonical_language(info)?;
+        let (comment, keywords): (_, &[_]) = match lang {
             "rust" | "rs" => (
                 Some("//"),
                 &[
@@ -74,7 +107,7 @@ impl<'a> CodeInk<'a> {
             comment,
             keywords,
             theme,
-            rust: matches!(lang.as_str(), "rust" | "rs"),
+            rust: matches!(lang, "rust" | "rs"),
         })
     }
 

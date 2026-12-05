@@ -249,7 +249,7 @@ pub(crate) fn wave_state(session_id: Option<&str>) -> Result<crate::commands::Sl
     )?;
     state.non_interactive = crate::commands::slash_non_interactive();
     // A test installs a throwaway configuration home so that dispatching a
-    // writing or deleting command cannot touch the developer's real ~/.claudex.
+    // writing or deleting command cannot touch the developer's real ~/.codeness.
     if let Some(home) = crate::commands::slash_config_home() {
         state = state.with_config_home(&home);
     }
@@ -398,7 +398,7 @@ fn dispatch_with_roots(
             std::env::current_dir()?.display().to_string(),
         )),
         "version" => Ok(Action::Message(format!(
-            "Claudex {}",
+            "CodeNess {}",
             env!("CARGO_PKG_VERSION")
         ))),
         "model" if parsed.arguments.trim().is_empty() => Ok(Action::Message(
@@ -965,7 +965,7 @@ fn dispatch_dynamic(
         return Ok(Action::Skill(invocation));
     }
     let mut directories = vec![
-        project.join(".claudex/plugins"),
+        project.join(".codeness/plugins"),
         project.join(".claude/plugins"),
     ];
     let existing_directories = directories.clone();
@@ -1209,13 +1209,13 @@ mod tests {
     #[test]
     fn every_surface_resolves_the_same_skill_from_the_same_roots() {
         let project = tempfile::tempdir().unwrap();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let ctx = crate::skills::SkillRootContext {
             project: Some(project.path()),
-            claudex_home: Some(claudex.path()),
+            codeness_home: Some(codeness.path()),
             config_home: Some(config.path()),
             home: Some(home.path()),
             managed_dir: Some(managed.path()),
@@ -1303,7 +1303,7 @@ mod tests {
         );
         let roots = crate::skills::skill_roots_for(&crate::skills::SkillRootContext {
             project: Some(project.path()),
-            claudex_home: None,
+            codeness_home: None,
             config_home: None,
             home: None,
             managed_dir: None,
@@ -1372,7 +1372,7 @@ mod tests {
         assert_eq!(dispatch("/clear", None).unwrap(), Action::Clear);
         assert_eq!(
             dispatch("/version", None).unwrap(),
-            Action::Message(format!("Claudex {}", env!("CARGO_PKG_VERSION")))
+            Action::Message(format!("CodeNess {}", env!("CARGO_PKG_VERSION")))
         );
         assert_eq!(
             dispatch("/pwd", None).unwrap(),
@@ -1651,7 +1651,7 @@ mod tests {
     #[test]
     fn namespaced_plugin_command_dispatches_with_arguments() {
         let root = tempfile::tempdir().unwrap();
-        let plugin = root.path().join(".claudex/plugins/demo");
+        let plugin = root.path().join(".codeness/plugins/demo");
         let commands = plugin.join("commands");
         std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
         std::fs::create_dir_all(&commands).unwrap();
@@ -2052,14 +2052,14 @@ mod tests {
     #[test]
     fn color_dispatch_appends_the_session_jsonl_line() {
         let _env = crate::test_support::process_env_guard();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let session_id = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
         let previous = crate::commands::install_slash_runtime(crate::commands::SlashRuntime {
             session_id: Some(session_id.to_owned()),
             model: None,
             non_interactive: false,
             disable_slash_commands: false,
-            config_home_override: Some(claudex.path().to_path_buf()),
+            config_home_override: Some(codeness.path().to_path_buf()),
             chrome_flag: None,
             session_bypass_permissions: false,
         });
@@ -2080,7 +2080,7 @@ mod tests {
         );
 
         let transcript = crate::session::legacy_project_dir(
-            &claudex.path().join("data"),
+            &codeness.path().join("data"),
             &std::env::current_dir().unwrap(),
         )
         .join(format!("{session_id}.jsonl"));
@@ -2198,7 +2198,7 @@ mod tests {
         let Action::Message(stats) = stats else {
             panic!("expected /stats to return a message");
         };
-        assert!(stats.contains("Claudex usage statistics"), "{stats}");
+        assert!(stats.contains("CodeNess usage statistics"), "{stats}");
 
         let feedback = dispatch("/feedback tool crashed", None).unwrap();
         let Action::Message(feedback) = feedback else {
@@ -2314,7 +2314,7 @@ mod tests {
                     assert!(
                         text.contains("non-interactive")
                             || text.contains("side-question runner")
-                            || text.contains("CLAUDEX_ULTRAPLAN_ENABLED")
+                            || text.contains("CODENESS_ULTRAPLAN_ENABLED")
                             || text.contains("remote session"),
                         "{input} refused without explaining: {text}"
                     );
@@ -2487,11 +2487,11 @@ mod tests {
         };
         assert!(git(&["init", "-q"]).status.success());
         assert!(
-            git(&["config", "user.email", "claudex@example.test"])
+            git(&["config", "user.email", "codeness@example.test"])
                 .status
                 .success()
         );
-        assert!(git(&["config", "user.name", "Claudex"]).status.success());
+        assert!(git(&["config", "user.name", "CodeNess"]).status.success());
         std::fs::write(root.path().join("tracked.txt"), "before\n").unwrap();
         assert!(git(&["add", "tracked.txt"]).status.success());
         assert!(git(&["commit", "-qm", "initial commit"]).status.success());
@@ -2844,13 +2844,13 @@ mod tests {
     #[test]
     fn wave_commands_read_the_runtime_installed_for_the_interactive_loop() {
         let _env = crate::test_support::process_env_guard();
-        let claudex = tempfile::tempdir().unwrap();
+        let codeness = tempfile::tempdir().unwrap();
         let previous = crate::commands::install_slash_runtime(crate::commands::SlashRuntime {
             session_id: Some("runtime-session".to_owned()),
             model: Some("claude-opus-4-6".to_owned()),
             non_interactive: false,
             disable_slash_commands: false,
-            config_home_override: Some(claudex.path().to_path_buf()),
+            config_home_override: Some(codeness.path().to_path_buf()),
             chrome_flag: None,
             session_bypass_permissions: false,
         });
@@ -2870,7 +2870,7 @@ mod tests {
         );
         assert_eq!(
             from_runtime.config_home,
-            claudex.path().to_path_buf(),
+            codeness.path().to_path_buf(),
             "the installed configuration home must win over the real one"
         );
         assert_eq!(

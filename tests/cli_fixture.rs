@@ -72,10 +72,10 @@ fn fixture(replies: Vec<String>) -> (String, mpsc::Receiver<Vec<Value>>, thread:
 }
 
 fn cli(dir: &std::path::Path, url: &str, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         // The apiverify lane made legacy's streaming→non-streaming fallback
         // default-on. These process fixtures use one-reply mocks, so a failed
         // stream would be re-issued into a server with no second answer and
@@ -133,9 +133,9 @@ fn export_command_renders_current_directory_session() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .args(["export", "--session", "exportable", "--stdout"])
         .output()
         .unwrap();
@@ -159,19 +159,19 @@ fn export_command_renders_current_directory_session() {
 /// `--help` first. This is the one assertion that guards the
 /// `disable_help_flag = true` attribute on `Command::Mcp` — remove that
 /// attribute and this test fails with clap's
-/// `Usage: claudex[.exe] mcp [ARGS]...`, which is the shape it replaced.
+/// `Usage: codeness[.exe] mcp [ARGS]...`, which is the shape it replaced.
 /// Red-proven, not assumed.
 ///
 /// Config is pinned to a scratch dir because a sibling test this session wrote
-/// to the real `~/.claudex/config.json` by resolving config from the ambient
+/// to the real `~/.codeness/config.json` by resolving config from the ambient
 /// home, and nothing here should touch it either way.
 #[test]
 fn mcp_help_flag_reaches_the_ported_verb_table() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+        let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
             .args(args)
             .output()
             .unwrap();
@@ -186,7 +186,7 @@ fn mcp_help_flag_reaches_the_ported_verb_table() {
     let short = run(&["mcp", "-h"]);
     let word = run(&["mcp", "help"]);
     assert!(
-        flag.contains("Usage: claudex mcp [options] [command]"),
+        flag.contains("Usage: codeness mcp [options] [command]"),
         "the commander-shaped header must survive: {flag:?}"
     );
     assert!(
@@ -205,9 +205,9 @@ fn mcp_help_flag_reaches_the_ported_verb_table() {
 fn chrome_flags_parse_and_long_help_names_the_integration() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_claudex"))
+        Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
             .args(args)
             .output()
             .unwrap()
@@ -266,9 +266,9 @@ fn session_messages_command_filters_system_and_paginates() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .args([
             "session", "messages", "messages", "--limit", "1", "--offset", "1",
         ])
@@ -284,9 +284,9 @@ fn session_messages_command_filters_system_and_paginates() {
     assert_eq!(values[0]["content"], "answer");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("internal"));
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .args([
             "session",
             "messages",
@@ -394,9 +394,9 @@ fn session_rename_updates_rust_native_metadata() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .args(["session", "rename", "renameable", "Login cleanup"])
         .output()
         .unwrap();
@@ -444,9 +444,9 @@ fn session_list_exposes_metadata_without_transcript_contents() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .args(["session", "list"])
         .output()
         .unwrap();
@@ -499,9 +499,9 @@ fn session_list_filters_by_directory_and_paginates_metadata() {
         .unwrap();
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .args([
             "session",
             "list",
@@ -560,9 +560,9 @@ fn session_tag_and_rewind_update_rust_native_history() {
         ["session", "tag", "history", "work"],
         ["session", "rewind", "history", "2"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+        let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", &config)
+            .env("CODENESS_CONFIG_DIR", &config)
             .args(args)
             .output()
             .unwrap();
@@ -594,16 +594,16 @@ fn provider_command_manages_non_secret_rust_profiles() {
                 "name": "Primary",
                 "api_format": "anthropic",
                 "model": "model-a",
-                "api_key_env": "CLAUDEX_TEST_KEY"
+                "api_key_env": "CODENESS_TEST_KEY"
             }]
         })
         .to_string(),
     )
     .unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_claudex"))
+        Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", &config)
+            .env("CODENESS_CONFIG_DIR", &config)
             .args(args)
             .output()
             .unwrap()
@@ -706,9 +706,9 @@ fn status_command_reports_rust_session_without_secrets() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .args(["status"])
         .output()
         .unwrap();
@@ -727,9 +727,9 @@ fn status_command_reports_rust_session_without_secrets() {
 #[test]
 fn permissions_command_reports_safe_policy_summary() {
     let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["permissions"])
         .output()
         .unwrap();
@@ -768,9 +768,9 @@ fn context_command_reports_structural_session_usage() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", &config)
+        .env("CODENESS_CONFIG_DIR", &config)
         .args(["context"])
         .output()
         .unwrap();
@@ -1056,13 +1056,13 @@ fn allowed_tools_grants_without_restricting_unlike_tools() {
     assert_eq!(restricted_tools[0]["function"]["name"], "Write");
 }
 
-/// `claudex plugin list <dir>` is NOT a legacy surface: `pluginCmd.list`
+/// `codeness plugin list <dir>` is NOT a legacy surface: `pluginCmd.list`
 /// declares no positional (`src/main.tsx:4165`), and legacy was measured
 /// rejecting one four ways — `list /tmp`, `list .`, `list --json /tmp`,
 /// `marketplace list /tmp` all print
 /// `error: too many arguments for 'list'. Expected 0 arguments but got 1.`
 /// with rc 1, and its `plugin list --help` advertises only
-/// `Usage: claudex-legacy plugin list [options]`. The port used to accept a
+/// `Usage: codeness-legacy plugin list [options]`. The port used to accept a
 /// directory here, which was an undocumented invention rather than a ported
 /// feature; the verb-salvage pass made arity real and this test was the only
 /// thing standing between that change and legacy parity.
@@ -1083,7 +1083,7 @@ fn plugin_list_reports_manifest_metadata_without_activation() {
         json!({"name":"fixture-plugin","version":"1.2.3"}).to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["plugin", "list", dir.path().to_str().unwrap()])
         .output()
         .unwrap();
@@ -1124,7 +1124,7 @@ fn plugin_validate_reports_manifest_json_without_activation() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["plugin", "validate", plugin.to_str().unwrap()])
         .output()
         .unwrap();
@@ -1156,9 +1156,9 @@ fn plugin_list_without_directory_scans_rust_config_plugins_and_supports_json() {
         json!({"name":"reviewer","version":"2.0.0"}).to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "list", "--json"])
         .output()
         .unwrap();
@@ -1193,8 +1193,8 @@ fn plugin_list_available_reads_configured_marketplace_manifest() {
         json!({"local": {"installLocation": marketplace}}).to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "list", "--available", "--json"])
         .output()
         .unwrap();
@@ -1252,8 +1252,8 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "install", "demo@local-marketplace"])
         .output()
         .unwrap();
@@ -1272,8 +1272,8 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
             .is_file()
     );
 
-    let enabled = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let enabled = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "enable", "demo@local-marketplace"])
         .output()
         .unwrap();
@@ -1286,8 +1286,8 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
         true
     );
 
-    let disabled = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let disabled = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "disable", "demo@local-marketplace"])
         .output()
         .unwrap();
@@ -1299,8 +1299,8 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
         false
     );
 
-    let unregistered = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let unregistered = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args([
             "plugin",
             "uninstall",
@@ -1326,8 +1326,8 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
     // (`src/main.tsx:4226`); the install record and the orphan mark still run
     // (`pluginCliCommands.ts:159` -> uninstallPluginOp(..., deleteDataDir)).
     // Re-enabling an uninstalled plugin fails, exactly as legacy does.
-    let reenabled = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let reenabled = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "enable", "demo@local-marketplace"])
         .output()
         .unwrap();
@@ -1344,8 +1344,8 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
         installed.join(".orphaned_at").is_file(),
         "a keep-data uninstall still stamps the version directory orphaned"
     );
-    let removed = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let removed = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "uninstall", "demo@local-marketplace"])
         .output()
         .unwrap();
@@ -1372,7 +1372,7 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
 
 #[test]
 fn ssh_headless_rejects_interactive_mode_before_network() {
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["ssh", "example.test", "/tmp/project"])
         .output()
         .unwrap();
@@ -1384,7 +1384,7 @@ fn ssh_headless_rejects_interactive_mode_before_network() {
 
 #[test]
 fn open_rejects_unsupported_direct_connect_urls_before_network() {
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["open", "ftp://example.test", "-p", "hello"])
         .output()
         .unwrap();
@@ -1411,9 +1411,9 @@ fn marketplace_list_reads_rust_config_and_supports_json_output() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "marketplace", "list", "--json"])
         .output()
         .unwrap();
@@ -1454,8 +1454,8 @@ fn marketplace_remove_updates_config_and_preserves_external_sources() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "marketplace", "remove", "cached"])
         .output()
         .unwrap();
@@ -1496,9 +1496,9 @@ fn marketplace_update_pulls_git_cache_and_records_timestamp() {
     run_git(&source, &["init"]);
     run_git(
         &source,
-        &["config", "user.email", "claudex@example.invalid"],
+        &["config", "user.email", "codeness@example.invalid"],
     );
-    run_git(&source, &["config", "user.name", "Claudex"]);
+    run_git(&source, &["config", "user.name", "CodeNess"]);
     std::fs::write(source.join("marketplace.json"), r#"{"version":1}"#).unwrap();
     run_git(&source, &["add", "marketplace.json"]);
     run_git(&source, &["commit", "-m", "initial"]);
@@ -1530,8 +1530,8 @@ fn marketplace_update_pulls_git_cache_and_records_timestamp() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "marketplace", "update", "demo"])
         .output()
         .unwrap();
@@ -1585,8 +1585,8 @@ fn marketplace_update_downloads_url_cache_atomically() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "marketplace", "update", "web"])
         .output()
         .unwrap();
@@ -1612,8 +1612,8 @@ fn marketplace_add_registers_local_directory_without_copying_it() {
         r#"{"name":"local-demo","plugins":[]}"#,
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "marketplace", "add", local.to_str().unwrap()])
         .output()
         .unwrap();
@@ -1653,8 +1653,8 @@ fn marketplace_add_downloads_remote_url_into_rust_cache() {
         )
         .unwrap();
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args([
             "plugin",
             "marketplace",
@@ -1686,7 +1686,7 @@ fn mcp_stdio_list_and_tool_execution_are_public() {
         json!({"mcpServers":{"test":{"command":"python","args":[fixture_script]}}}).to_string(),
     )
     .unwrap();
-    let listed = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let listed = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "list", config.to_str().unwrap()])
         .output()
         .unwrap();
@@ -1745,7 +1745,7 @@ fn mcp_stdio_prompts_and_resources_discovery_is_read_only() {
     )
     .unwrap();
 
-    let prompts = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let prompts = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "prompts", config.to_str().unwrap()])
         .output()
         .unwrap();
@@ -1758,7 +1758,7 @@ fn mcp_stdio_prompts_and_resources_discovery_is_read_only() {
     assert_eq!(prompts_json[0]["server"], "test");
     assert_eq!(prompts_json[0]["prompts"][0]["name"], "fixture_prompt");
 
-    let resources = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let resources = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "resources", config.to_str().unwrap()])
         .output()
         .unwrap();
@@ -1774,7 +1774,7 @@ fn mcp_stdio_prompts_and_resources_discovery_is_read_only() {
         "file:///fixture.txt"
     );
 
-    let prompt = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let prompt = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args([
             "mcp",
             "prompt",
@@ -1796,7 +1796,7 @@ fn mcp_stdio_prompts_and_resources_discovery_is_read_only() {
         "fixture_prompt"
     );
 
-    let resource = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let resource = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args([
             "mcp",
             "resource",
@@ -1824,7 +1824,7 @@ fn mcp_stdio_add_and_remove_update_explicit_config() {
     let config = dir.path().join("mcp.json");
     let fixture_script =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_stdio_fixture.py");
-    let added = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let added = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
         .args([
             "mcp",
@@ -1850,7 +1850,7 @@ fn mcp_stdio_add_and_remove_update_explicit_config() {
         fixture_script.to_string_lossy().to_string()
     );
 
-    let removed = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let removed = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
         .args(["mcp", "remove", config.to_str().unwrap(), "fixture"])
         .output()
@@ -1884,7 +1884,7 @@ fn mcp_get_reports_metadata_without_secret_values() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "get", config.to_str().unwrap(), "fixture"])
         .output()
         .unwrap();
@@ -1917,10 +1917,10 @@ fn mcp_tool_error_flag_reaches_provider() {
         json!({"content":[{"type":"tool_use","id":"mcp-error","name":"mcp__test__fixture_echo","input":{"value":"bad"}}],"stop_reason":"tool_use"}).to_string(),
         json!({"content":[{"type":"text","text":"handled"}],"stop_reason":"end_turn"}).to_string(),
     ]);
-    let result = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let result = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_API_KEY", "fixture-key")
         .args([
             "--api-format",
             "anthropic",
@@ -1970,7 +1970,7 @@ fn mcp_server_that_never_replies_exits_with_timeout() {
     )
     .unwrap();
     let started = std::time::Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .env("MCP_TIMEOUT", "3000")
         .args(["mcp", "list", config.to_str().unwrap()])
         .output()
@@ -1993,7 +1993,7 @@ fn mcp_server_that_ignores_shutdown_still_exits() {
     )
     .unwrap();
     let started = std::time::Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["mcp", "list", config.to_str().unwrap()])
         .output()
         .unwrap();
@@ -2170,8 +2170,8 @@ fn migration_keeps_source_and_rejects_ignored_flags() {
         "{\"type\":\"user\",\"sessionId\":\"imported\",\"message\":{\"content\":\"hello\"}}\n";
     std::fs::write(&legacy, content).unwrap();
     let migrate = || {
-        Command::new(env!("CARGO_BIN_EXE_claudex"))
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        Command::new(env!("CARGO_BIN_EXE_codeness"))
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
             .args(["--migrate-session", legacy.to_str().unwrap()])
             .output()
             .unwrap()
@@ -2189,8 +2189,8 @@ fn migration_keeps_source_and_rejects_ignored_flags() {
         !migrate().status.success(),
         "migration should never overwrite its target"
     );
-    let conflicting = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+    let conflicting = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args([
             "--migrate-session",
             legacy.to_str().unwrap(),
@@ -2254,14 +2254,14 @@ fn incompatible_session_options_fail_before_provider_setup() {
         vec!["--migrate-session", "old.jsonl", "--fork-session"],
         vec!["-p", "--rewind-to", "0", "hello"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
-            .env("CLAUDEX_CONFIG_DIR", dir.path())
+        let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+            .env("CODENESS_CONFIG_DIR", dir.path())
             .args(args)
             .output()
             .unwrap();
         assert!(!output.status.success());
         // Legacy prints validation failures as `Error: {text}` with exit 1
-        // (`src/main.tsx:1824-1865`); the `claudex:` prefix belongs to other
+        // (`src/main.tsx:1824-1865`); the `codeness:` prefix belongs to other
         // run errors only (main.rs:61-69).
         assert!(
             String::from_utf8_lossy(&output.stderr).starts_with("Error: "),
@@ -2275,11 +2275,11 @@ fn incompatible_session_options_fail_before_provider_setup() {
 fn agents_create_edit_and_delete_round_trip_through_agent_files() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config");
-    let binary = env!("CARGO_BIN_EXE_claudex");
+    let binary = env!("CARGO_BIN_EXE_codeness");
     let run = |args: &[&str]| {
         Command::new(binary)
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", &config)
+            .env("CODENESS_CONFIG_DIR", &config)
             .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy"))
             .args(args)
             .output()
@@ -2468,9 +2468,9 @@ fn agents_command_lists_project_definitions_and_shadowed_builtins() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["agents", "--setting-sources", "project"])
         .output()
         .unwrap();
@@ -2492,9 +2492,9 @@ fn agents_command_lists_project_definitions_and_shadowed_builtins() {
 #[test]
 fn auto_mode_defaults_and_config_are_read_only_and_json_compatible() {
     let dir = tempfile::tempdir().unwrap();
-    let defaults = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let defaults = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["auto-mode", "defaults"])
         .output()
         .unwrap();
@@ -2513,9 +2513,9 @@ fn auto_mode_defaults_and_config_are_read_only_and_json_compatible() {
         r#"{"autoMode":{"allow":["custom allow"],"environment":[]}}"#,
     )
     .unwrap();
-    let config = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let config = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["auto-mode", "config"])
         .output()
         .unwrap();
@@ -2525,9 +2525,9 @@ fn auto_mode_defaults_and_config_are_read_only_and_json_compatible() {
     assert_eq!(config_json["soft_deny"].as_array().unwrap().len(), 5);
     assert_eq!(config_json["environment"].as_array().unwrap().len(), 3);
 
-    let critique = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let critique = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["auto-mode", "critique"])
         .output()
         .unwrap();
@@ -2542,7 +2542,7 @@ fn validation_failures_print_the_legacy_error_line_and_exit_one() {
     // any provider or configuration work. Both messages below are the
     // verbatim legacy texts; the first is byte-exact including the
     // single-dash `output-format=` spelling and the trailing period.
-    let stream = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let stream = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["--input-format", "stream-json", "--output-format", "text"])
         .output()
         .unwrap();
@@ -2552,7 +2552,7 @@ fn validation_failures_print_the_legacy_error_line_and_exit_one() {
         "Error: --input-format=stream-json requires output-format=stream-json.\n"
     );
 
-    let provider = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let provider = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .args(["--provider", "bogus", "-p", "hello"])
         .output()
         .unwrap();
@@ -2573,9 +2573,9 @@ fn auto_mode_config_reads_project_local_settings_until_the_source_is_filtered() 
     )
     .unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_claudex"))
+        Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
             .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-doge"))
             .args(args)
             .output()
@@ -2625,9 +2625,9 @@ fn agents_command_respects_the_process_wide_setting_sources_flag() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_claudex"))
+        Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
             .env("CLAUDE_CONFIG_DIR", dir.path().join("legacy-doge"))
             .args(args)
             .output()
@@ -2663,25 +2663,25 @@ fn agents_command_respects_the_process_wide_setting_sources_flag() {
 }
 
 // ---------------------------------------------------------------------------
-// `claudex auth <verb>` on the real binary
+// `codeness auth <verb>` on the real binary
 //
 // Everything in this block asserts bytes on a NAMED STREAM plus an exit code,
 // which is the part the in-process grammar tests in `rust/auth.rs` structurally
 // cannot see: those call `parse_auth_args` directly, so they pass whether or not
 // clap intercepts `--help` first and whether or not `command()` writes where
 // legacy writes. The expected texts come from legacy's own output with the
-// program token substituted (`claudex-legacy` -> `claudex`) — the one allowed
+// program token substituted (`codeness-legacy` -> `codeness`) — the one allowed
 // byte delta — and the lengths are legacy's recorded counts minus the 7 bytes
 // that substitution costs, so a listing that is merely similar fails.
 // ---------------------------------------------------------------------------
 
 /// Run the binary with config pinned to a scratch dir so nothing here can read
-/// or write a developer's real `~/.claudex`, and with `NODE_ENV` cleared so the
+/// or write a developer's real `~/.codeness`, and with `NODE_ENV` cleared so the
 /// inherited test value cannot change what a spawned CLI considers its context.
 fn auth_run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+    Command::new(env!("CARGO_BIN_EXE_codeness"))
         .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
         .env_remove("NODE_ENV")
         .args(args)
         .output()
@@ -2702,7 +2702,7 @@ fn auth_assert(dir: &std::path::Path, args: &[&str], expect_stream: &str, rc: i3
     assert_eq!(
         out.status.code(),
         Some(rc),
-        "`claudex {label}` exited {:?}\nstdout={stdout:?}\nstderr={stderr:?}",
+        "`codeness {label}` exited {:?}\nstdout={stdout:?}\nstderr={stderr:?}",
         out.status.code()
     );
     let (wanted, other, other_name) = match expect_stream {
@@ -2712,23 +2712,23 @@ fn auth_assert(dir: &std::path::Path, args: &[&str], expect_stream: &str, rc: i3
     };
     assert_eq!(
         wanted, text,
-        "`claudex {label}` wrote the wrong bytes to {expect_stream}"
+        "`codeness {label}` wrote the wrong bytes to {expect_stream}"
     );
     assert_eq!(
         wanted.len(),
         text.len(),
-        "`claudex {label}` wrote {} bytes to {expect_stream}, expected {}",
+        "`codeness {label}` wrote {} bytes to {expect_stream}, expected {}",
         wanted.len(),
         text.len()
     );
     assert!(
         other.is_empty(),
-        "`claudex {label}` also wrote to {other_name}: {other:?}"
+        "`codeness {label}` also wrote to {other_name}: {other:?}"
     );
 }
 
 const AUTH_PARENT_HELP: &str = concat!(
-    "Usage: claudex auth [options] [command]\n",
+    "Usage: codeness auth [options] [command]\n",
     "\n",
     "Manage authentication\n",
     "\n",
@@ -2743,7 +2743,7 @@ const AUTH_PARENT_HELP: &str = concat!(
 );
 
 const AUTH_STATUS_HELP: &str = concat!(
-    "Usage: claudex auth status [options]\n",
+    "Usage: codeness auth status [options]\n",
     "\n",
     "Show authentication status\n",
     "\n",
@@ -2754,7 +2754,7 @@ const AUTH_STATUS_HELP: &str = concat!(
 );
 
 const AUTH_LOGIN_HELP: &str = concat!(
-    "Usage: claudex auth login [options]\n",
+    "Usage: codeness auth login [options]\n",
     "\n",
     "Sign in to your Anthropic account\n",
     "\n",
@@ -2768,7 +2768,7 @@ const AUTH_LOGIN_HELP: &str = concat!(
 );
 
 const AUTH_LOGOUT_HELP: &str = concat!(
-    "Usage: claudex auth logout [options]\n",
+    "Usage: codeness auth logout [options]\n",
     "\n",
     "Log out from your Anthropic account\n",
     "\n",
@@ -2778,7 +2778,7 @@ const AUTH_LOGOUT_HELP: &str = concat!(
 
 /// The legacy-recorded sizes, restated as the substitution arithmetic so the
 /// 7-byte delta is an assertion and not a comment: 338/204/400/130 on
-/// `claudex-legacy`, 331/197/393/123 on `claudex`.
+/// `codeness-legacy`, 331/197/393/123 on `codeness`.
 #[test]
 fn auth_help_golden_sizes_are_legacy_minus_the_program_token() {
     assert_eq!(AUTH_PARENT_HELP.len(), 338 - 7);
@@ -2790,7 +2790,7 @@ fn auth_help_golden_sizes_are_legacy_minus_the_program_token() {
 /// `--help`, `-h` and the `help` verb all reach the ported table instead of
 /// clap. Delete `#[command(disable_help_flag = true)]` from `Command::Auth` and
 /// the first two spellings fail here with clap's
-/// `Usage: claudex auth [ARGS]...` — the in-process parser tests stay green
+/// `Usage: codeness auth [ARGS]...` — the in-process parser tests stay green
 /// either way, which is exactly why this file exists.
 #[test]
 fn auth_help_flag_reaches_the_ported_verb_table() {
@@ -3319,23 +3319,23 @@ fn hidden_login_flags_are_not_suggested() {
     );
 }
 
-/// `claudex skills` is a Rust extension with no legacy counterpart (legacy
+/// `codeness skills` is a Rust extension with no legacy counterpart (legacy
 /// treats the bare word as a PROMPT), so its help is rendered by
 /// `commands::skills_command` rather than by clap. Measured before the fix:
-/// `--help` and `-h` printed clap's generic `Usage: claudex.exe skills
+/// `--help` and `-h` printed clap's generic `Usage: codeness.exe skills
 /// [ARGS]...` while only the non-flag `help` spelling reached the real text —
 /// the same one-attribute trap `mcp`, `auth` and `plugin` each hit.
 #[test]
 fn skills_help_describes_the_extension_on_every_spelling() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_claudex"))
+        std::process::Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
             .env_remove("NODE_ENV")
             .args(args)
             .output()
-            .expect("the claudex binary runs")
+            .expect("the codeness binary runs")
     };
     let mut texts: Vec<String> = Vec::new();
     for spelling in ["--help", "-h", "help"] {
@@ -3348,7 +3348,7 @@ fn skills_help_describes_the_extension_on_every_spelling() {
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
             stdout.starts_with(
-                "Usage: claudex skills
+                "Usage: codeness skills
 "
             ),
             "`skills {spelling}` printed: {stdout:?}"
@@ -3443,16 +3443,16 @@ fn skills_help_describes_the_extension_on_every_spelling() {
 fn permission_prompt_tool_is_parsed_after_its_consumer_landed() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_claudex"))
+        Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-            .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
             .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
             .env_remove("NODE_ENV")
-            .env_remove("CLAUDEX_API_KEY")
+            .env_remove("CODENESS_API_KEY")
             .args(args)
             .output()
-            .expect("the claudex binary runs")
+            .expect("the codeness binary runs")
     };
     for args in [
         ["--permission-prompt-tool", "nosuchtool", "-p", "hi"],
@@ -3476,18 +3476,18 @@ fn permission_prompt_tool_is_parsed_after_its_consumer_landed() {
 fn four_unported_legacy_flags_fail_in_the_parser_not_silently() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_claudex"))
+        Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
             // Containment, not behaviour: if a regression makes one of these
             // flags parse, the run must not reach a real provider. A dead
             // loopback port turns that accident into a local failure.
-            .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+            .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
             .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
             .env_remove("NODE_ENV")
             .args(args)
             .output()
-            .expect("the claudex binary runs")
+            .expect("the codeness binary runs")
     };
 
     // PORTED half of the split. A row must name (flag, a value its legacy
@@ -3615,15 +3615,15 @@ fn four_unported_legacy_flags_fail_in_the_parser_not_silently() {
 fn sdk_url_stays_hidden_and_help_still_wins_over_the_park() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_claudex"))
+        Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-            .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
             .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
             .env_remove("NODE_ENV")
             .args(args)
             .output()
-            .expect("the claudex binary runs")
+            .expect("the codeness binary runs")
     };
 
     let help = run(&["--help"]);
@@ -3666,17 +3666,17 @@ fn sdk_url_stays_hidden_and_help_still_wins_over_the_park() {
 fn prefill_flag_parses_and_reaches_its_own_declaration() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_claudex"))
+        Command::new(env!("CARGO_BIN_EXE_codeness"))
             .current_dir(dir.path())
-            .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
+            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
             // Same containment as the guard test: a parse regression must not
             // reach a real provider even if the run gets further than expected.
-            .env("CLAUDEX_BASE_URL", "http://127.0.0.1:9")
+            .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
             .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
             .env_remove("NODE_ENV")
             .args(args)
             .output()
-            .expect("the claudex binary runs")
+            .expect("the codeness binary runs")
     };
 
     for args in [

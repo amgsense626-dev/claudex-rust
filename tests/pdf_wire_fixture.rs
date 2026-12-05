@@ -7,7 +7,7 @@
 //! cannot prove that claim: they call `finish_pdf_pages`/`read_image_result`
 //! directly, so a result that never reaches `ToolResult::content_blocks` (or a
 //! `compat` adapter that flattens blocks back to a string) still passes them.
-//! These tests spawn the real `claudex` binary against a mock Messages endpoint
+//! These tests spawn the real `codeness` binary against a mock Messages endpoint
 //! and inspect the `tool_result` / user-message blocks it actually puts on the
 //! wire — the same seam `tests/read_image_fixture.rs` uses.
 //!
@@ -145,13 +145,13 @@ fn compile_stub(name: &str, source_text: &str) -> PathBuf {
     // R110: the whole `target/` tree carries a Low mandatory label
     // (OICI, NoWriteUp), so an exe built under it runs Low integrity
     // and cannot write its page JPEGs into the Medium `%TEMP%`
-    // `claudex-tool-results` dir the production code targets — every
+    // `codeness-tool-results` dir the production code targets — every
     // `fs::copy` died with os error 5. Copy the built stub into a
     // fresh `%TEMP%` dir (no Low label, so it runs Medium) and
     // return that dir for `PATH`. The built exe stays under
     // `target/` for the scratch build above; only the copy runs.
     let relocated = std::env::temp_dir()
-        .join("claudex-stub")
+        .join("codeness-stub")
         .join(format!("{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&relocated);
     fs::create_dir_all(&relocated).expect("create relocated stub dir");
@@ -413,10 +413,10 @@ fn cli(
     base_url: &str,
     extra_env: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work_dir)
-        .env("CLAUDEX_CONFIG_DIR", config_dir)
+        .env("CODENESS_CONFIG_DIR", config_dir)
         // `getToolResultsDir()` (`toolResultStorage.ts:97-106`) is built from
         // the LEGACY home (`CLAUDE_CONFIG_DIR`, else `~/.doge`). Pin that home
         // to the test scratch so a PDF extraction side effect lands in the
@@ -426,19 +426,19 @@ fn cli(
         // read-only legacy home"); the fixture asserts no prompt text.
         .env("CLAUDE_CONFIG_DIR", config_dir)
         .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
-        .env("CLAUDEX_API_KEY", "r92-pdfq-fixture-key")
+        .env("CODENESS_API_KEY", "r92-pdfq-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         // `rust/context.rs:31-33` suppresses meta context under NODE_ENV=test.
         .env_remove("NODE_ENV")
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
-        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("CODENESS_MAX_RETRIES", "0")
         // Contain under BOTH names: legacy deletes ANTHROPIC_BASE_URL, so one
         // alone can fall through to the real service.
-        .env("CLAUDEX_BASE_URL", base_url)
+        .env("CODENESS_BASE_URL", base_url)
         .env("ANTHROPIC_BASE_URL", base_url)
         // `read_pdf_document_model` reads these; removing them proves the
         // default (supported) path rather than inheriting a haiku selection.
-        .env_remove("CLAUDEX_MODEL")
+        .env_remove("CODENESS_MODEL")
         .env_remove("ANTHROPIC_MODEL")
         .env_remove("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS")
         .args([
@@ -459,7 +459,7 @@ fn cli(
     for (name, value) in extra_env {
         command.env(name, value);
     }
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 fn tool_result(body: &Value) -> Value {
@@ -1642,7 +1642,7 @@ fn unsupported_model_extracts_pages_before_refusing_the_whole_document() {
             ("PATH", path.to_str().expect("PATH is UTF-8")),
             ("PDFQ_WIRE_STUB_SOURCE", &source_text),
             ("PDFQ_WIRE_STUB_PAGES", "1"),
-            ("CLAUDEX_MODEL", "claude-3-haiku-20240307"),
+            ("CODENESS_MODEL", "claude-3-haiku-20240307"),
         ],
     );
     let requests = rx

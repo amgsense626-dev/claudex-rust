@@ -6374,7 +6374,7 @@ pub struct KnownMarketplace {
 /// need it — a process whose `PATH` has no git must be provable to fail with
 /// the *git-missing* message rather than whatever a half-configured clone
 /// produces, and a test cannot remove git from the host's `PATH`.
-pub const PLUGIN_GIT_EXE_ENV: &str = "CLAUDEX_PLUGIN_GIT_EXE";
+pub const PLUGIN_GIT_EXE_ENV: &str = "CODENESS_PLUGIN_GIT_EXE";
 
 /// `GIT_NO_PROMPT_ENV` (`marketplaceManager.ts:510-513`): a fetch must fail
 /// rather than block on a credential prompt that no one is there to answer.
@@ -7042,7 +7042,7 @@ fn unique_fetch_dir(temp_root: &Path, kind: &str) -> Result<PathBuf> {
 /// scratch directory under the plugin cache.
 ///
 /// This is the single resolver both install entry points share —
-/// [`install_plugin`] and `claudex plugin install`'s
+/// [`install_plugin`] and `codeness plugin install`'s
 /// `commands.rs::materialize_plugin_source` — so a source kind can never be
 /// remote in one and local in the other. Legacy splits the same work between
 /// `cachePlugin` (`pluginLoader.ts:918-965`) for remote sources and
@@ -7097,7 +7097,7 @@ pub fn materialize_plugin_source_with_git(
 /// reader must agree on it. The duplication this used to guard against — a
 /// second, older copy of the plugins root inside `commands.rs`
 /// (`marketplace_config_path`, commands.rs:2467) — is gone: that function now
-/// calls [`known_marketplaces_path`] here, so `claudex plugin install` and
+/// calls [`known_marketplaces_path`] here, so `codeness plugin install` and
 /// activation cannot disagree about where the marketplace list and the
 /// installation records are.
 ///
@@ -9214,7 +9214,7 @@ pub fn config_path(config_root: &Path) -> PathBuf {
 ///
 /// This is on the startup path — `active_plugin_dirs` runs at `main.rs:213`,
 /// before provider resolution — and a hand-edited or half-written
-/// `~/.claudex/config.json` used to abort the whole CLI here: `claudex -p`
+/// `~/.codeness/config.json` used to abort the whole CLI here: `codeness -p`
 /// exited 1 with `invalid configuration JSON …` and stayed bricked until the
 /// user repaired the file by hand. Legacy's `getConfig`
 /// (`src/utils/config.ts:1470-1621`) never throws for a malformed file: it
@@ -9324,10 +9324,10 @@ pub fn set_all_plugins_enabled(config_root: &Path, enabled: bool) -> Result<Vec<
 /// `CLAUDE_CODE_PLUGIN_CACHE_DIR` and the cowork switch move it the same way
 /// they move it in the TypeScript.
 pub fn active_plugin_dirs(options: &crate::cli_args::Options) -> Result<Vec<PathBuf>> {
-    let config_root = std::env::var_os("CLAUDEX_CONFIG_DIR")
+    let config_root = std::env::var_os("CODENESS_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| crate::config::home_dir().map(|path| path.join(".claudex")))
-        .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?;
+        .or_else(|| crate::config::home_dir().map(|path| path.join(".codeness")))
+        .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")?;
     active_plugin_dirs_from(options, &config_root)
 }
 
@@ -9364,7 +9364,7 @@ fn active_plugin_dirs_from(
                 );
             }
             eprintln!(
-                "claudex: could not load installed plugin state ({}); continuing with none. {error}",
+                "codeness: could not load installed plugin state ({}); continuing with none. {error}",
                 path.display()
             );
             InstalledPlugins::default()
@@ -9767,7 +9767,7 @@ impl PluginDirEnv {
 
     /// `getPluginsDirectory` (`pluginDirectories.ts:53-63`), fallible form.
     ///
-    /// `config_root` is the caller's config home (`~/.claudex` for the Rust
+    /// `config_root` is the caller's config home (`~/.codeness` for the Rust
     /// CLI — the legacy `~/.doge` is never adopted automatically). A
     /// `CLAUDE_CODE_PLUGIN_CACHE_DIR` override replaces the whole path, so the
     /// cowork/`config_root` choice stops mattering while it is set, exactly as
@@ -16458,7 +16458,7 @@ mod tests {
             },
         );
         save_installed_plugins(config_root, &installed).unwrap();
-        let options = crate::cli_args::Options::try_parse_from(["claudex"]).unwrap();
+        let options = crate::cli_args::Options::try_parse_from(["codeness"]).unwrap();
         let directories = active_plugin_dirs_from(&options, config_root).unwrap();
         let relocated = config_root.join("plugins/cache/local/demo/unknown");
         assert_eq!(directories, vec![relocated.clone()]);
@@ -16513,7 +16513,7 @@ mod tests {
             },
         );
         save_installed_plugins(root.path(), &installed).unwrap();
-        let options = crate::cli_args::Options::try_parse_from(["claudex"]).unwrap();
+        let options = crate::cli_args::Options::try_parse_from(["codeness"]).unwrap();
         let directories = active_plugin_dirs_from(&options, root.path()).unwrap();
         assert_eq!(directories, vec![current]);
         assert!(
@@ -16530,7 +16530,7 @@ mod tests {
             r#"{"enabledPlugins":{"gone@tools":true}}"#,
         )
         .unwrap();
-        let options = crate::cli_args::Options::try_parse_from(["claudex"]).unwrap();
+        let options = crate::cli_args::Options::try_parse_from(["codeness"]).unwrap();
         let error = active_plugin_dirs_from(&options, root.path()).unwrap_err();
         let message = error.to_string();
         assert!(
@@ -17448,7 +17448,7 @@ mod tests {
         assert!(text.contains("materialize_plugin_source"), "{text}");
 
         // The fetch path is reachable, and its precondition is stated by name.
-        // `CLAUDEX_PLUGIN_GIT_EXE` is pointed at a path that does not exist so
+        // `CODENESS_PLUGIN_GIT_EXE` is pointed at a path that does not exist so
         // the outcome does not depend on whether this host has git installed.
         //
         // The resolver takes the executable as a parameter instead of reading
@@ -17632,7 +17632,7 @@ mod tests {
             },
         );
         save_installed_plugins(root.path(), &installed).unwrap();
-        let options = crate::cli_args::Options::try_parse_from(["claudex"]).unwrap();
+        let options = crate::cli_args::Options::try_parse_from(["codeness"]).unwrap();
         // `not-an-id` would previously abort activation with a parse error and
         // `alpha@builtin` with "missing from …"; both are inert in legacy.
         let directories = active_plugin_dirs_from(&options, root.path()).unwrap();
@@ -18974,7 +18974,7 @@ mod tests {
     /// temp dir so a test never sees the operator's home or managed directory.
     fn hermetic_settings_paths(root: &Path) -> crate::config::SettingsPaths {
         crate::config::SettingsPaths::from_parts(
-            root.join("claudex"),
+            root.join("codeness"),
             root.join("doge"),
             root,
             root.join("managed"),

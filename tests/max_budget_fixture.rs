@@ -218,17 +218,17 @@ fn server(replies: Vec<String>) -> (String, mpsc::Receiver<Value>) {
 }
 
 fn cli(dir: &std::path::Path, url: &str, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(dir)
         // Hermetic: no user settings, no CLAUDE.md discovery, and no inherited
         // provider/env state. NODE_ENV is removed because the port suppresses
         // meta context under `test`, which changes the -p wire shape.
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
+        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+        .env("CODENESS_API_KEY", "fixture")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
         .env_remove("NODE_ENV")
-        .env_remove("CLAUDEX_BASE_URL")
+        .env_remove("CODENESS_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST")
         .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
@@ -243,7 +243,7 @@ fn cli(dir: &std::path::Path, url: &str, args: &[&str]) -> Output {
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 fn stdout_string(output: &Output) -> String {

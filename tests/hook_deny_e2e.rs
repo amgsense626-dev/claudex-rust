@@ -1,9 +1,9 @@
 //! L4 — a `PreToolUse` hook `deny` wins over a settings ask rule, end to end
-//! through the real `claudex` binary.
+//! through the real `codeness` binary.
 //!
 //! ## What is driven
 //!
-//! * a temp project whose `$CLAUDEX_CONFIG_DIR/settings.json` carries BOTH
+//! * a temp project whose `$CODENESS_CONFIG_DIR/settings.json` carries BOTH
 //!   `permissions.allow: ["Write"]` + `permissions.ask: ["Write"]` and a
 //!   `PreToolUse` hook matching `Write` that answers
 //!   `{"permissionDecision":"deny","permissionDecisionReason":…}`;
@@ -34,7 +34,7 @@
 //!
 //! Nothing here touches the network beyond the loopback mock, a GUI, a browser
 //! or an editor; `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
-//! `CLAUDEX_CONFIG_DIR` and `CLAUDE_CONFIG_DIR` all point inside the scratch
+//! `CODENESS_CONFIG_DIR` and `CLAUDE_CONFIG_DIR` all point inside the scratch
 //! directory.
 
 use serde_json::{Value, json};
@@ -72,17 +72,17 @@ fn tests_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
 }
 
-/// The shipped binary. `CARGO_BIN_EXE_claudex` is resolved by cargo to
-/// `target/debug/claudex.exe` (and built as a prerequisite of this test), so a
+/// The shipped binary. `CARGO_BIN_EXE_codeness` is resolved by cargo to
+/// `target/debug/codeness.exe` (and built as a prerequisite of this test), so a
 /// plain `cargo test --test hook_deny_e2e` drives the same artifact the user
-/// gets. `CLAUDEX_BIN` overrides it for a packaged build.
+/// gets. `CODENESS_BIN` overrides it for a packaged build.
 fn binary() -> PathBuf {
-    let path = std::env::var_os("CLAUDEX_BIN")
+    let path = std::env::var_os("CODENESS_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_claudex")));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_codeness")));
     assert!(
         path.is_file(),
-        "the shipped claudex binary is missing at {}; build it with the cargo mutex first",
+        "the shipped codeness binary is missing at {}; build it with the cargo mutex first",
         path.display()
     );
     path
@@ -315,9 +315,9 @@ fn run_cli(root: &Path, provider_url: &str, with_hook: bool) -> Run {
         .env("USERPROFILE", &home)
         .env("APPDATA", &home)
         .env("LOCALAPPDATA", &home)
-        .env("CLAUDEX_CONFIG_DIR", root.join("config"))
+        .env("CODENESS_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
-        .env("CLAUDEX_API_KEY", "fixture-key")
+        .env("CODENESS_API_KEY", "fixture-key")
         .env("API_TIMEOUT_MS", "20000")
         .env("CLAUDE_CODE_MAX_RETRIES", "0")
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
@@ -339,10 +339,10 @@ fn run_cli(root: &Path, provider_url: &str, with_hook: bool) -> Run {
             "--",
             "write the file",
         ]);
-    let mut child = command.spawn().expect("spawn claudex");
+    let mut child = command.spawn().expect("spawn codeness");
     let deadline = Instant::now() + Duration::from_secs(60);
     let code = loop {
-        match child.try_wait().expect("wait claudex") {
+        match child.try_wait().expect("wait codeness") {
             Some(status) => break status.code(),
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
             None => {

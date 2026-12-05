@@ -471,7 +471,7 @@ pub(crate) fn tier_for_builtin_id(reference: &str) -> Option<ModelTier> {
 }
 
 /// Defaults the retired `ANTHROPIC_DEFAULT_*` variables replaced. Kept for the
-/// explicit `CLAUDEX_LEGACY_MODEL_MIGRATION` boundary only.
+/// explicit `CODENESS_LEGACY_MODEL_MIGRATION` boundary only.
 pub(crate) fn legacy_default_ids(kind: ProviderKind) -> (&'static str, &'static str, &'static str) {
     match kind {
         ProviderKind::Bedrock => (

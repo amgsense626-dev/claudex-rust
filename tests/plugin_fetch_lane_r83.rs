@@ -15,7 +15,7 @@
 //!
 //! ## The oracle used here, and what it is not
 //!
-//! These are **end-to-end** tests against the real `claudex` binary. A
+//! These are **end-to-end** tests against the real `codeness` binary. A
 //! `github` source can only reach github.com over the network, so the
 //! successful-fetch cases use a `url` source — the only git spelling
 //! `PluginSourceSchema` has (`schemas.ts:1107-1119`) — pointed at a **file://**
@@ -24,7 +24,7 @@
 //! `github` arm uses after URL synthesis; the synthesis itself is asserted by
 //! unit tests in `plugins.rs`, not here.
 //!
-//! Nothing here touches `~/.claudex`, `~/.doge`, the network, or the real
+//! Nothing here touches `~/.codeness`, `~/.doge`, the network, or the real
 //! `%USERPROFILE%`. Roots live under `CARGO_TARGET_TMPDIR`, because this host's
 //! sandbox denies the OS temp dir for a cwd-scoped process.
 //!
@@ -53,10 +53,10 @@ fn root(name: &str) -> PathBuf {
 
 /// Run the real binary with an isolated config home.
 fn run(config_home: &Path, cwd: &Path, argv: &[&str], path_override: Option<&Path>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(cwd)
-        .env("CLAUDEX_CONFIG_DIR", config_home)
+        .env("CODENESS_CONFIG_DIR", config_home)
         .env("CLAUDE_CONFIG_DIR", config_home.join("legacy-absent"))
         // Inherited session env changes output shape (see the recorded session
         // env distortion); neither of these may decide a result here.
@@ -66,12 +66,12 @@ fn run(config_home: &Path, cwd: &Path, argv: &[&str], path_override: Option<&Pat
         .env_remove("CLAUDE_CODE_PLUGIN_CACHE_DIR")
         .env_remove("CLAUDE_CODE_USE_COWORK_PLUGINS")
         .env_remove("CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE")
-        .env_remove("CLAUDEX_PLUGIN_GIT_EXE")
+        .env_remove("CODENESS_PLUGIN_GIT_EXE")
         .args(argv);
     if let Some(path) = path_override {
         command.env("PATH", path);
     }
-    command.output().expect("the claudex binary runs")
+    command.output().expect("the codeness binary runs")
 }
 
 fn stdout(output: &Output) -> String {

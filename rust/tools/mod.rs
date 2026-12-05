@@ -2616,7 +2616,7 @@ pub fn definitions_advertised_for_gated_with_tool_search(
 /// `.loop/handoff/lane18-tool-pool-model.md`), but a caller that wants the
 /// "which names could this session have at all" answer should use this rather
 /// than the advertised set.
-// Measured, not assumed (r72-deadcode), under both `cargo check --bin claudex`
+// Measured, not assumed (r72-deadcode), under both `cargo check --bin codeness`
 // and `cargo check --tests`: 0 callers anywhere. The reason this used to carry
 // — "consumed by the CLI layer per handoff" — was false; no such call site
 // exists. It is the process-environment wrapper around
@@ -3126,8 +3126,8 @@ pub struct LocalTools {
     last_skill: Option<SkillInvocation>,
     /// `<home>` for the file-backed session state: the task list (`tasks/`),
     /// teams (`teams/`) and `Config`. `None` resolves it on first use from
-    /// `CLAUDEX_CONFIG_DIR` or `~/.claudex`. Legacy uses
-    /// `CLAUDE_CONFIG_DIR`/`~/.doge`; Claudex never reads that state
+    /// `CODENESS_CONFIG_DIR` or `~/.codeness`. Legacy uses
+    /// `CLAUDE_CONFIG_DIR`/`~/.doge`; CodeNess never reads that state
     /// implicitly, so an old task list is not picked up by accident.
     config_home: Option<PathBuf>,
     /// Session id, which is the task-list id a standalone session falls back to.
@@ -3574,7 +3574,7 @@ impl LocalTools {
     /// large-output installer resolves in `main.rs`.
     ///
     /// `cfg!(test)` answers `None` for an unbound directory: `cargo test --bin
-    /// claudex` must never create files under the user's real home. Every unit
+    /// codeness` must never create files under the user's real home. Every unit
     /// test that wants the offload binds a temp directory; integration tests
     /// compile this crate without `cfg(test)` and exercise the production path.
     fn tool_results_directory(&self) -> Option<PathBuf> {
@@ -3949,12 +3949,12 @@ impl LocalTools {
         }
     }
 
-    /// Where `Config` persists its keys. `CLAUDEX_CONFIG_TOOL_FILE` wins, then
+    /// Where `Config` persists its keys. `CODENESS_CONFIG_TOOL_FILE` wins, then
     /// `<config home>/config-tool.json` — including an home set through
     /// [`LocalTools::set_config_home`], so a test that isolates the session state
     /// also isolates the settings writes.
     pub fn config_store(&self) -> Result<ConfigStore> {
-        if let Ok(explicit) = std::env::var("CLAUDEX_CONFIG_TOOL_FILE") {
+        if let Ok(explicit) = std::env::var("CODENESS_CONFIG_TOOL_FILE") {
             if !explicit.trim().is_empty() {
                 return Ok(ConfigStore::at(PathBuf::from(explicit)));
             }
@@ -4798,18 +4798,18 @@ impl LocalTools {
     }
 }
 
-/// The home for Claudex's own file-backed session state:
-/// `CLAUDEX_CONFIG_DIR`, else `~/.claudex`.
+/// The home for CodeNess's own file-backed session state:
+/// `CODENESS_CONFIG_DIR`, else `~/.codeness`.
 ///
 /// Deliberately *not* the legacy `CLAUDE_CONFIG_DIR`/`~/.doge`: the Rust CLI
 /// keeps its task lists, teams and `Config` keys separate from the TypeScript
 /// fork's, so an old `~/.doge/tasks` is never picked up implicitly.
 fn default_config_home() -> Result<PathBuf> {
-    match std::env::var_os("CLAUDEX_CONFIG_DIR") {
+    match std::env::var_os("CODENESS_CONFIG_DIR") {
         Some(value) if !value.is_empty() => Ok(PathBuf::from(value)),
         _ => crate::config::home_dir()
-            .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")
-            .map(|home| home.join(".claudex")),
+            .context("cannot locate the home directory; set CODENESS_CONFIG_DIR")
+            .map(|home| home.join(".codeness")),
     }
 }
 
@@ -6355,7 +6355,7 @@ mod tests {
             for (name, want) in LEGACY_DESCRIPTION_SHA256 {
                 let definition = definition(name, false);
                 if name == "Skill" {
-                    // Claudex advertises its skill selection and opt-out rules.
+                    // CodeNess advertises its skill selection and opt-out rules.
                     assert_eq!(definition.description, skill::SKILL_DESCRIPTION);
                     continue;
                 }
@@ -8630,14 +8630,14 @@ mod tests {
         let probe = tools.execute(&call(
             "shell-id",
             "Bash",
-            json!({"command":"echo cwd-probe > claudex-cwd-probe.txt"}),
+            json!({"command":"echo cwd-probe > codeness-cwd-probe.txt"}),
         ));
         assert!(!probe.is_error, "{}", probe.content);
         // The shell arm returns empty text; `maybe_persist_large_tool_result`
         // then applies legacy's empty-content marker (`toolResultStorage.ts:283-295`).
         assert_eq!(probe.content, "(Bash completed with no output)");
         assert_eq!(
-            std::fs::read_to_string(root.path().join("claudex-cwd-probe.txt"))
+            std::fs::read_to_string(root.path().join("codeness-cwd-probe.txt"))
                 .unwrap()
                 .trim(),
             "cwd-probe",
@@ -8875,7 +8875,7 @@ mod tests {
     #[test]
     fn forked_skill_dispatch_uses_the_injected_runner_without_parent_injection() {
         let (dir, mut tools) = tools();
-        let root = dir.path().join(".claudex").join("skills");
+        let root = dir.path().join(".codeness").join("skills");
         let skill = root.join("forked");
         fs::create_dir_all(&skill).unwrap();
         fs::write(
@@ -10422,7 +10422,7 @@ mod tests {
         rows
     }
 
-    /// Compare the native descriptions with the legacy capture and the Claudex Skill prompt.
+    /// Compare the native descriptions with the legacy capture and the CodeNess Skill prompt.
     ///
     /// This is the definition-side twin of `tests/tool_description_fixture.rs`:
     /// that fixture proves the bytes reach the request body, this one proves the
