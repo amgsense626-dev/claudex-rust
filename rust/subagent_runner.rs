@@ -5746,12 +5746,12 @@ mod tests {
                 "usage": {"input_tokens": 1, "output_tokens": 1}
             }),
         ]);
-        // Serial sleeps would be 200 + 150 + 100 = 450 ms; concurrent is ~200 ms.
-        // The gap is wide enough to survive CI jitter on a loaded box.
+        // Serial sleeps would be 500 + 350 + 250 = 1100 ms; concurrent is
+        // ~500 ms. The gap survives CI jitter without assuming a fixed budget.
         let host = Arc::new(SleepingHost::new(&[
-            ("toolu_a", Duration::from_millis(200)),
-            ("toolu_b", Duration::from_millis(150)),
-            ("toolu_c", Duration::from_millis(100)),
+            ("toolu_a", Duration::from_millis(500)),
+            ("toolu_b", Duration::from_millis(350)),
+            ("toolu_c", Duration::from_millis(250)),
         ]));
         let runner = SubagentRunnerImpl::new(
             settings_for(base_url, dir.path().to_path_buf()),
@@ -5801,11 +5801,11 @@ mod tests {
             3,
             "all three reads executed on the parallel seam"
         );
-        // Concurrency, not just correctness: serial sleeps would be 450 ms; the
-        // bound is well under that but above the ~200 ms concurrent floor plus
-        // client overhead.
+        // Concurrency, not just correctness: serial sleeps would be 1100 ms;
+        // 900 ms leaves room for the ~500 ms concurrent floor plus CI overhead
+        // while still proving the batch overlapped.
         assert!(
-            elapsed < Duration::from_millis(400),
+            elapsed < Duration::from_millis(900),
             "the batch must overlap, not serialize; took {elapsed:?}"
         );
     }

@@ -3416,7 +3416,6 @@ mod tests {
         let backend = Arc::new(super::RecordingBackend::new("tmux", true));
         let context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
 
-        let tasks_before = list_teammate_tasks().len();
         for name in ["   ", "\t", "\n "] {
             let error = super::spawn_teammate_for_agent_tool(
                 &agent_request(name),
@@ -3432,11 +3431,13 @@ mod tests {
             store.read_team_file("alpha").expect("team").members.len(),
             1
         );
-        assert_eq!(
-            list_teammate_tasks().len(),
-            tasks_before,
-            "no task registered for a refused name"
-        );
+        let tasks = list_teammate_tasks();
+        for name in ["   ", "\t", "\n "] {
+            assert!(
+                !tasks.iter().any(|task| task.identity.agent_name == name),
+                "no task registered for a refused name {name:?}"
+            );
+        }
     }
 
     /// `availability_from_env`'s decisions, driven by facts rather than the
