@@ -4794,6 +4794,31 @@ impl ApiClient {
             .or_else(|| self.cached_output_limit(model))
     }
 
+    /// The window a gateway published for this model, when it published one.
+    ///
+    /// A deployment that lists `context_window` but no `max_output_tokens`
+    /// (common for OpenAI-compatible gateways) otherwise stays on the 8k
+    /// compat fallback, so a 1M-token deployment still truncates every long
+    /// answer at 8192. [`Self::output_token_limit_for`] uses this as a
+    /// conservative upper bound when there is no published output cap.
+    fn cached_context_window(&self, model: &str) -> Option<u64> {
+        crate::deployment_limits::load_cached(
+            &self.settings.config_dir,
+            &self.deployment_origin(),
+            model,
+        )
+        .and_then(|limits| limits.context_window)
+        .filter(|window| *window > 0)
+    }
+
+    /// The output allowance implied by a published window when the deployment
+    /// did not state one: a quarter of the window, floored at 1k and capped at
+    /// the compat default's upper bound. A 128k+ window therefore gets 32k
+    /// instead of 8k, while a 32k window keeps legacy's 8k.
+    fn derived_output_limit(window: u64) -> u32 {
+        u32::try_from((window / 4).clamp(1_024, 32_768)).unwrap_or(32_768)
+    }
+
     fn output_limit_cache_path(&self, model: &str) -> std::path::PathBuf {
         let identity = format!(
             "{}\0{}\0{}",
@@ -4849,16 +4874,24 @@ impl ApiClient {
             // so the smaller Claude default would truncate a long response.
             let official = self.official_output_limit(model);
             let limit = official.or_else(|| self.cached_output_limit(model));
+            let window_limit = if limit.is_none() {
+                self.cached_context_window(model)
+                    .map(Self::derived_output_limit)
+            } else {
+                None
+            };
             let requested = self.configured_compat_output_limit().unwrap_or_else(|| {
                 official.unwrap_or_else(|| {
-                    if limit.is_some() {
+                    if limit.is_some() || window_limit.is_some() {
                         Self::compat_default_output_limit(model, effort)
                     } else {
                         COMPAT_OUTPUT_DEFAULT
                     }
                 })
             });
-            return limit.map_or(requested, |upper| requested.min(upper));
+            return limit
+                .or(window_limit)
+                .map_or(requested, |upper| requested.min(upper));
         }
         let cap = self.settings.max_tokens_for_model(model);
         if self.kind == ProviderKind::Gemini {
@@ -16449,6 +16482,87 @@ mod tests {
         assert_eq!(
             ApiClient::new(settings).unwrap().output_token_limit(&high),
             1024
+        );
+    }
+
+    /// A gateway that publishes a window but omits an output cap is common
+    /// (OpenAI-compatible `/models` rows often stop at `context_length`). The
+    /// compat fallback used to ignore the window entirely, leaving every such
+    /// deployment at 8192 output tokens even when it advertised 1M of context.
+    /// The derived allowance must raise that, stay conservative on smaller
+    /// windows, and yield to a real published cap or an explicit operator limit.
+    #[test]
+    fn a_published_window_raises_the_unknown_gateway_output_allowance() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_CODE_EXTRA_BODY", ""),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let mut settings =
+            local_client(ApiFormat::Openai, "http://127.0.0.1:7/v1".into()).settings_snapshot();
+        settings.config_dir = home.path().to_owned();
+        settings.model = "tenant/opaque-id".into();
+        settings.max_tokens = None;
+        let client = ApiClient::new(settings.clone()).unwrap();
+        let origin = client.deployment_origin();
+        let store = |limits: crate::deployment_limits::DeploymentLimits| {
+            crate::deployment_limits::store(
+                &settings.config_dir,
+                &origin,
+                &settings.model,
+                &limits,
+            )
+            .unwrap();
+        };
+        let automatic = RichOptions::default();
+        let high = RichOptions {
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+
+        store(crate::deployment_limits::DeploymentLimits {
+            context_window: Some(1_000_000),
+            max_output: None,
+        });
+        let widened = ApiClient::new(settings.clone()).unwrap();
+        assert_eq!(widened.output_token_limit(&automatic), 32_000);
+        assert_eq!(
+            widened.output_token_limit(&high),
+            32_768,
+            "the derived ceiling, not the 64k high-effort catalogue limit, bounds an unpublished cap"
+        );
+
+        store(crate::deployment_limits::DeploymentLimits {
+            context_window: Some(64_000),
+            max_output: None,
+        });
+        assert_eq!(
+            ApiClient::new(settings.clone())
+                .unwrap()
+                .output_token_limit(&automatic),
+            16_000
+        );
+
+        // A published output cap remains authoritative over the window guess.
+        store(crate::deployment_limits::DeploymentLimits {
+            context_window: Some(1_000_000),
+            max_output: Some(4_096),
+        });
+        assert_eq!(
+            ApiClient::new(settings.clone())
+                .unwrap()
+                .output_token_limit(&automatic),
+            4_096
+        );
+
+        // An operator ceiling wins over both.
+        settings.max_tokens = Some(2_048);
+        assert_eq!(
+            ApiClient::new(settings)
+                .unwrap()
+                .output_token_limit(&automatic),
+            2_048
         );
     }
 
