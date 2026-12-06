@@ -16,6 +16,10 @@ concurrency:
 
 env:
   RUST_BACKTRACE: 1
+  # The 10k-test binary includes process-global hook, shell, and filesystem
+  # fixtures. Two lanes keep them overlapped without serializing the suite;
+  # the remaining serial-only groups run in their dedicated jobs.
+  RUST_TEST_THREADS: 2
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: target
 

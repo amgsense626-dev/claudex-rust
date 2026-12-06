@@ -16,6 +16,9 @@ concurrency:
 
 env:
   RUST_BACKTRACE: 1
+  # Match the CI test lane's reduced concurrency so coverage and the blocking
+  # suite observe the same fixture behavior.
+  RUST_TEST_THREADS: 2
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: target
 
