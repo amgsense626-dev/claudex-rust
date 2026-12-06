@@ -7,10 +7,10 @@
   "private": false,
   "repository": {
     "type": "git",
-    "url": "https://github.com/amgsense626-dev/claudex-rust.git"
+    "url": "https://github.com/amgsense626-dev/codeness.git"
   },
   "bugs": {
-    "url": "https://github.com/amgsense626-dev/claudex-rust/issues"
+    "url": "https://github.com/amgsense626-dev/codeness/issues"
   },
   "files": [
     "bin/codeness.cjs",

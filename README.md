@@ -1,9 +1,9 @@
 # CodeNess
 
-[![CI](https://github.com/amgsense626-dev/claudex-rust/workflows/CI/badge.svg)](https://github.com/amgsense626-dev/claudex-rust/actions/workflows/ci.yml)
-[![Security Scanning](https://github.com/amgsense626-dev/claudex-rust/workflows/Security%20Scanning/badge.svg)](https://github.com/amgsense626-dev/claudex-rust/actions/workflows/security.yml)
-[![Code Quality](https://github.com/amgsense626-dev/claudex-rust/workflows/Code%20Quality/badge.svg)](https://github.com/amgsense626-dev/claudex-rust/actions/workflows/quality.yml)
-[![codecov](https://codecov.io/gh/amgsense626-dev/claudex-rust/branch/main/graph/badge.svg)](https://codecov.io/gh/amgsense626-dev/claudex-rust)
+[![CI](https://github.com/amgsense626-dev/codeness/workflows/CI/badge.svg)](https://github.com/amgsense626-dev/codeness/actions/workflows/ci.yml)
+[![Security Scanning](https://github.com/amgsense626-dev/codeness/workflows/Security%20Scanning/badge.svg)](https://github.com/amgsense626-dev/codeness/actions/workflows/security.yml)
+[![Code Quality](https://github.com/amgsense626-dev/codeness/workflows/Code%20Quality/badge.svg)](https://github.com/amgsense626-dev/codeness/actions/workflows/quality.yml)
+[![codecov](https://codecov.io/gh/amgsense626-dev/codeness/branch/main/graph/badge.svg)](https://codecov.io/gh/amgsense626-dev/codeness)
 
 A Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoints.
 
@@ -11,7 +11,7 @@ A Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoin
 > configuration uses `CODENESS_*` and `~/.codeness`. Existing `CLAUDEX_*`
 > variables and `~/.claudex` data are adopted automatically when no modern
 > setting is present, so upgrading does not require re-login or a session
-> migration. The GitHub repository keeps its historical `claudex-rust` slug.
+> migration. The GitHub repository is `amgsense626-dev/codeness`.
 
 > This is an independent research fork, not an official Anthropic product. The retained TypeScript sources include restored upstream code; see [LICENSE](LICENSE) for the existing notice.
 >

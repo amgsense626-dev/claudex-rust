@@ -398,7 +398,7 @@ pub fn get_system_prompt(input: &PromptInput, mcp: &[(String, String)]) -> Vec<S
                 )
                 .replace(
                     "https://github.com/anthropics/claude-code/issues",
-                    "https://github.com/amgsense626-dev/claudex-rust/issues",
+                    "https://github.com/amgsense626-dev/codeness/issues",
                 );
         }
         if input.tools.contains("Write") || input.tools.contains("Edit") {
@@ -529,7 +529,7 @@ mod tests {
             input.tools.insert(tool.into());
             let rendered = prompt(&input);
             assert_eq!(rendered.matches(ARTIFACT_GUIDANCE).count(), 1);
-            assert!(rendered.contains("https://github.com/amgsense626-dev/claudex-rust/issues"));
+            assert!(rendered.contains("https://github.com/amgsense626-dev/codeness/issues"));
             input.tools.remove(tool);
         }
         input.tools.insert("Write".into());
