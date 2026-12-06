@@ -341,14 +341,21 @@ impl FileHistory {
                 };
                 let source = source_dir.join(name);
                 let destination = self.backup_dir().join(name);
+                if backup_matches(&source, &destination) {
+                    continue;
+                }
                 if destination.exists() {
+                    match copy_backup_file(&source, &destination) {
+                        Ok(()) => report.backups_copied += 1,
+                        Err(_) => failed = true,
+                    }
                     continue;
                 }
                 match fs::hard_link(&source, &destination) {
                     Ok(()) => report.backups_linked += 1,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => failed = true,
-                    Err(_) => match fs::copy(&source, &destination) {
-                        Ok(_) => report.backups_copied += 1,
+                    Err(_) => match copy_backup_file(&source, &destination) {
+                        Ok(()) => report.backups_copied += 1,
                         Err(_) => failed = true,
                     },
                 }
@@ -632,13 +639,22 @@ impl FileHistory {
             {
                 let source = self.backup_path(backup);
                 let destination = target.backup_path(backup);
+                if backup_matches(&source, &destination) {
+                    continue;
+                }
                 if destination.exists() {
+                    copy_backup_file(&source, &destination).with_context(|| {
+                        format!(
+                            "could not replace file-history backup {}",
+                            destination.display()
+                        )
+                    })?;
                     continue;
                 }
                 match fs::hard_link(&source, &destination) {
                     Ok(()) => {}
                     Err(_) => {
-                        fs::copy(&source, &destination).with_context(|| {
+                        copy_backup_file(&source, &destination).with_context(|| {
                             format!("could not copy file-history backup {}", source.display())
                         })?;
                     }
@@ -657,8 +673,8 @@ impl FileHistory {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        let metadata = match fs::metadata(path) {
-            Ok(metadata) => metadata,
+        match fs::metadata(path) {
+            Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(FileHistoryBackup {
                     backup_file_name: None,
@@ -670,9 +686,8 @@ impl FileHistory {
                 return Err(error).with_context(|| format!("could not stat {}", path.display()));
             }
         };
-        fs::copy(path, &destination)
+        copy_backup_file(path, &destination)
             .with_context(|| format!("could not back up {}", path.display()))?;
-        copy_permissions(&metadata, &destination)?;
         Ok(FileHistoryBackup {
             backup_file_name: Some(backup_file_name),
             version,
@@ -835,6 +850,81 @@ impl FileHistory {
             }
         }
     }
+}
+
+/// Whether an already-present backup is the complete copy of `source`.
+///
+/// A crash can leave a previously copied destination truncated. Size is enough
+/// to recognize that failure: `fs::copy` truncates the destination before it
+/// writes, so an interrupted copy is shorter, never a same-length different
+/// blob. A same-size destination is treated as the immutable backup it names.
+fn backup_matches(source: &Path, destination: &Path) -> bool {
+    let Ok(source) = fs::metadata(source) else {
+        return false;
+    };
+    let Ok(destination) = fs::metadata(destination) else {
+        return false;
+    };
+    source.is_file() && destination.is_file() && source.len() == destination.len()
+}
+
+/// Copy one immutable checkpoint backup and commit it atomically.
+///
+/// Writing through a sibling temp and fsyncing before `persist` keeps a
+/// checkpoint directory from ever naming a partially copied backup. The
+/// manifest is committed only after this returns, so a power loss cannot leave
+/// a durable snapshot pointing at bytes that never reached the disk.
+fn copy_backup_file(source: &Path, destination: &Path) -> Result<()> {
+    let metadata = fs::metadata(source)
+        .with_context(|| format!("could not stat file-history backup {}", source.display()))?;
+    let parent = destination.parent().with_context(|| {
+        format!(
+            "file-history backup destination {} has no parent directory",
+            destination.display()
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
+        format!(
+            "could not create a temporary backup beside {}",
+            destination.display()
+        )
+    })?;
+    {
+        let mut source_file = fs::File::open(source)
+            .with_context(|| format!("could not open file-history backup {}", source.display()))?;
+        std::io::copy(&mut source_file, &mut temporary).with_context(|| {
+            format!(
+                "could not copy file-history backup {} to a temporary file",
+                source.display()
+            )
+        })?;
+    }
+    temporary
+        .as_file()
+        .set_permissions(metadata.permissions())
+        .with_context(|| {
+            format!(
+                "could not carry the permissions of {} onto its backup",
+                source.display()
+            )
+        })?;
+    temporary.as_file().sync_all().with_context(|| {
+        format!(
+            "could not flush file-history backup destination {}",
+            destination.display()
+        )
+    })?;
+    temporary
+        .persist(destination)
+        .map_err(|error| error.error)
+        .with_context(|| {
+            format!(
+                "could not commit file-history backup {}",
+                destination.display()
+            )
+        })?;
+    Ok(())
 }
 
 /// Replace one restored worktree file only after its backup bytes and
@@ -1122,12 +1212,6 @@ where
 /// same substitution `doge_config.rs` documents for `0o600`).
 fn permissions_bits(metadata: &fs::Metadata) -> u32 {
     u32::from(metadata.permissions().readonly())
-}
-
-fn copy_permissions(source: &fs::Metadata, destination: &Path) -> Result<()> {
-    let permissions = source.permissions();
-    fs::set_permissions(destination, permissions)?;
-    Ok(())
 }
 
 /// Count changed lines without pulling a diff dependency into the CLI. This
@@ -1422,6 +1506,46 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
     }
 
+    /// A crash during an older non-atomic copy can leave the destination
+    /// present but empty. Treating "exists" as "complete" preserved that torn
+    /// file forever, and rewinding later would restore zero bytes. The copy
+    /// path must validate and atomically replace it.
+    #[test]
+    fn copy_to_session_replaces_a_truncated_backup_left_by_a_crash() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("note.txt");
+        fs::write(&file, "before\n").unwrap();
+
+        let source_config = root.path().join("source-config");
+        let target_config = root.path().join("target-config");
+        let mut source = FileHistory::open(&source_config, "source-session", &cwd).unwrap();
+        source.snapshot("turn-1").unwrap();
+        source.track_edit(&file).unwrap();
+        let backup_name = source.snapshots()[0].tracked_file_backups["note.txt"]
+            .backup_file_name
+            .clone()
+            .expect("the source has a backup");
+
+        let mut target = FileHistory::open(&target_config, "target-session", &cwd).unwrap();
+        fs::create_dir_all(target.backup_dir()).unwrap();
+        fs::write(target.backup_path(&backup_name), b"").unwrap();
+
+        source.copy_to_session(&mut target).unwrap();
+        assert_eq!(
+            fs::read(target.backup_path(&backup_name)).unwrap(),
+            b"before\n",
+            "a truncated destination must be replaced, not trusted"
+        );
+
+        fs::remove_dir_all(&source_config).unwrap();
+        fs::write(&file, "after\n").unwrap();
+        let mut reopened = FileHistory::open(&target_config, "target-session", &cwd).unwrap();
+        reopened.rewind("turn-1").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
+    }
+
     fn legacy_user_message(uuid: &str, session_id: &str, cwd: &Path) -> serde_json::Value {
         serde_json::json!({
             "type": "user",
@@ -1674,6 +1798,56 @@ mod tests {
         assert!(!reopened.can_restore("message-2"));
         let report = reopened.rewind("message-1").unwrap();
         assert_eq!(report.files_changed, vec![file.clone()]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
+    }
+
+    /// The same truncated-destination hazard exists on the legacy migration
+    /// path. A prior crash can leave an empty file at the target's backup name;
+    /// "destination exists" must not preserve it as if it were complete.
+    #[test]
+    fn resume_replaces_a_truncated_backup_left_by_a_crash() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("notes.txt");
+        fs::write(&file, "after\n").unwrap();
+        let config = root.path().join("config");
+        let legacy_config = root.path().join("legacy-config");
+        let source_dir = legacy_config.join("file-history").join("legacy-source");
+        fs::create_dir_all(&source_dir).unwrap();
+        let backup = backup_file_name(&file, 1);
+        fs::write(source_dir.join(&backup), "before\n").unwrap();
+        let log = LegacyFileHistoryLog {
+            previous_session_id: Some("legacy-source".into()),
+            snapshots: vec![FileHistorySnapshot {
+                message_id: "message-1".into(),
+                tracked_file_backups: BTreeMap::from([(
+                    file.to_string_lossy().into_owned(),
+                    FileHistoryBackup {
+                        backup_file_name: Some(backup.clone()),
+                        version: 1,
+                        backup_time: 1,
+                    },
+                )]),
+                timestamp: 1,
+            }],
+        };
+
+        let mut target = FileHistory::open(&config, "native-target", &cwd).unwrap();
+        fs::create_dir_all(target.backup_dir()).unwrap();
+        fs::write(target.backup_path(&backup), b"").unwrap();
+        let report = target.resume_legacy_log_from(&legacy_config, &log).unwrap();
+        assert_eq!(report.snapshots_restored, 1);
+        assert_eq!(report.backups_copied, 1);
+        assert_eq!(
+            fs::read(target.backup_path(&backup)).unwrap(),
+            b"before\n",
+            "the migration must replace the torn destination"
+        );
+
+        fs::remove_dir_all(&source_dir).unwrap();
+        let mut reopened = FileHistory::open(&config, "native-target", &cwd).unwrap();
+        reopened.rewind("message-1").unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
     }
 

@@ -4508,6 +4508,13 @@ pub struct SessionIndexEntry {
     pub id: String,
     pub file_size: u64,
     pub file_mtime_ms: u64,
+    /// Full-resolution modification time. `file_mtime_ms` is retained for
+    /// index compatibility and human inspection, but two atomic commits can
+    /// land in the same millisecond with the same size. Validating only the
+    /// millisecond stamp then serves the previous projection (and its
+    /// `updated_at`) after the file body has already changed.
+    #[serde(default)]
+    pub file_mtime_ns: u64,
     /// FNV-1a hash of the serialized session. Used to recognize unchanged
     /// content whose mtime alone moved.
     pub content_hash: u64,
@@ -5303,7 +5310,7 @@ impl SessionStore {
         let mut seen = HashSet::new();
         for (id, path) in self.session_files()? {
             seen.insert(id.clone());
-            let (size, mtime) = match file_stamp(&path) {
+            let (size, mtime_ms, mtime_ns) = match file_stamp(&path) {
                 Ok(stamp) => stamp,
                 Err(error) => {
                     map.remove(&id);
@@ -5317,11 +5324,12 @@ impl SessionStore {
                 }
             };
             match map.remove(&id) {
-                Some(entry) if entry.stamp_matches(size, mtime) => {
+                Some(entry) if entry.stamp_matches(size, mtime_ms, mtime_ns) => {
                     // Warm hit: no body read at all.
                     map.insert(id, entry);
                 }
-                previous => match self.rebuild_index_entry(&id, size, mtime, previous) {
+                previous => match self.rebuild_index_entry(&id, size, mtime_ms, mtime_ns, previous)
+                {
                     Ok(entry) => {
                         map.insert(id, entry);
                         changed = true;
@@ -5358,6 +5366,7 @@ impl SessionStore {
         id: &str,
         file_size: u64,
         file_mtime_ms: u64,
+        file_mtime_ns: u64,
         previous: Option<SessionIndexEntry>,
     ) -> Result<SessionIndexEntry> {
         let (mut session, contents) = self.read_session(id)?;
@@ -5367,6 +5376,7 @@ impl SessionStore {
             if entry.version == SESSION_INDEX_VERSION && entry.content_hash == hash {
                 entry.file_size = file_size;
                 entry.file_mtime_ms = file_mtime_ms;
+                entry.file_mtime_ns = file_mtime_ns;
                 return Ok(entry);
             }
         }
@@ -5375,6 +5385,7 @@ impl SessionStore {
             &session,
             file_size,
             file_mtime_ms,
+            file_mtime_ns,
             hash,
         ))
     }
@@ -5390,12 +5401,13 @@ impl SessionStore {
         // Resolve through the id validator: a hand-edited index must not get a
         // stat of a path outside the session root.
         let path = self.resolve_path(&entry.id)?;
-        let (size, mtime) = file_stamp(&path)
+        let (size, mtime_ms, mtime_ns) = file_stamp(&path)
             .with_context(|| format!("could not stat Rust session {}", path.display()))?;
-        if entry.stamp_matches(size, mtime) {
+        if entry.stamp_matches(size, mtime_ms, mtime_ns) {
             return Ok(entry.clone());
         }
-        let repaired = self.rebuild_index_entry(&entry.id, size, mtime, Some(entry.clone()))?;
+        let repaired =
+            self.rebuild_index_entry(&entry.id, size, mtime_ms, mtime_ns, Some(entry.clone()))?;
         if let Err(error) = self.store_index_entry(&repaired) {
             eprintln!(
                 "codeness: could not repair the session index entry for {}: {error:#}",
@@ -5502,33 +5514,31 @@ impl SessionStore {
     /// written. A size mismatch means the commit did not fully land; the index
     /// is left untouched and the next `list` rebuilds from disk.
     fn update_index_after_save(&self, session: &Session, bytes: &[u8], path: &Path) -> Result<()> {
-        let (size, mtime) = self.committed_session_stamp(path, bytes)?;
+        let (size, mtime_ms, mtime_ns) = self.committed_session_stamp(path, bytes)?;
         let entry = SessionIndexEntry::from_session(
             &session.id,
             session,
             size,
-            mtime,
+            mtime_ms,
+            mtime_ns,
             content_fingerprint(bytes),
         );
         self.store_index_entry(&entry)
     }
 
-    fn committed_session_stamp(&self, path: &Path, bytes: &[u8]) -> Result<(u64, u64)> {
+    fn committed_session_stamp(&self, path: &Path, bytes: &[u8]) -> Result<(u64, u64, u64)> {
         self.ensure_regular_session_file(path)?;
-        let metadata =
-            fs::metadata(path).with_context(|| format!("could not stat {}", path.display()))?;
-        if metadata.len() != bytes.len() as u64 {
+        let (size, mtime_ms, mtime_ns) =
+            file_stamp(path).with_context(|| format!("could not stat {}", path.display()))?;
+        if size != bytes.len() as u64 {
             bail!(
                 "session {} was not committed completely: {} bytes on disk, {} bytes written",
                 path.display(),
-                metadata.len(),
+                size,
                 bytes.len()
             );
         }
-        Ok((
-            metadata.len(),
-            session_jsonl::stat_millis(metadata.modified()).unwrap_or(0),
-        ))
+        Ok((size, mtime_ms, mtime_ns))
     }
 
     fn store_index_entry(&self, entry: &SessionIndexEntry) -> Result<()> {
@@ -6960,10 +6970,11 @@ impl SessionIndexEntry {
     /// Whether this cached projection still describes the session file. A
     /// mismatching entry (or one from another index schema) is rebuilt from a
     /// single full read of that file.
-    fn stamp_matches(&self, file_size: u64, file_mtime_ms: u64) -> bool {
+    fn stamp_matches(&self, file_size: u64, file_mtime_ms: u64, file_mtime_ns: u64) -> bool {
         self.version == SESSION_INDEX_VERSION
             && self.file_size == file_size
             && self.file_mtime_ms == file_mtime_ms
+            && self.file_mtime_ns == file_mtime_ns
     }
 
     fn from_session(
@@ -6971,6 +6982,7 @@ impl SessionIndexEntry {
         session: &Session,
         file_size: u64,
         file_mtime_ms: u64,
+        file_mtime_ns: u64,
         content_hash: u64,
     ) -> Self {
         Self {
@@ -6978,6 +6990,7 @@ impl SessionIndexEntry {
             id: id.to_owned(),
             file_size,
             file_mtime_ms,
+            file_mtime_ns,
             content_hash,
             name: session.name.clone(),
             created_at: session.created_at,
@@ -7010,11 +7023,20 @@ fn content_fingerprint(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn file_stamp(path: &Path) -> std::io::Result<(u64, u64)> {
+fn file_stamp(path: &Path) -> std::io::Result<(u64, u64, u64)> {
     let metadata = fs::metadata(path)?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
     Ok((
         metadata.len(),
-        session_jsonl::stat_millis(metadata.modified()).unwrap_or(0),
+        modified
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0),
+        modified
+            .map(|duration| duration.as_nanos().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0),
     ))
 }
 
@@ -7607,7 +7629,7 @@ mod tests {
         let mut session = Session::default();
         session.id = "behind-the-lock".into();
         session.messages = vec![Message::user("payload")];
-        let entry = SessionIndexEntry::from_session(&session.id, &session, 0, 0, 0);
+        let entry = SessionIndexEntry::from_session(&session.id, &session, 0, 0, 0, 0);
 
         let root = dir.path().to_path_buf();
         let (done_tx, done_rx) = mpsc::channel();
@@ -7667,6 +7689,7 @@ mod tests {
                 let entry = SessionIndexEntry::from_session(
                     &session.id,
                     &session,
+                    1,
                     1,
                     1,
                     content_fingerprint(session.id.as_bytes()),
@@ -7828,7 +7851,7 @@ mod tests {
             "the selected body must be the committed file, not the stale index"
         );
 
-        let (size, mtime) = file_stamp(&store.path_for("newer")).unwrap();
+        let (size, mtime, mtime_ns) = file_stamp(&store.path_for("newer")).unwrap();
         let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
         let entry = index["entries"]
             .as_array()
@@ -7839,6 +7862,73 @@ mod tests {
         assert_eq!(entry["name"], json!("renamed outside the store"));
         assert_eq!(entry["file_size"], json!(size));
         assert_eq!(entry["file_mtime_ms"], json!(mtime));
+        assert_eq!(entry["file_mtime_ns"], json!(mtime_ns));
+    }
+
+    /// Atomic replacement is fast enough for two different bodies to share a
+    /// size and a millisecond mtime. The index must still notice the rewrite:
+    /// validating only `(size, mtime_ms)` served the pre-rewrite projection,
+    /// so `session list` and `--continue` could order or label the session
+    /// with stale metadata. The full-resolution stamp is the regression gate.
+    #[test]
+    fn a_same_size_rewrite_within_one_millisecond_is_not_hidden_by_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("old".into()));
+        session.id = "same-ms".into();
+        session.messages = vec![Message::user("hello")];
+        store.save(&session).unwrap();
+
+        let path = store.path_for("same-ms");
+        let original = fs::read(&path).unwrap();
+        let mut value: Value = serde_json::from_slice(&original).unwrap();
+        value["name"] = json!("new");
+        let changed = serde_json::to_vec_pretty(&value).unwrap();
+        assert_eq!(
+            changed.len(),
+            original.len(),
+            "the regression requires a same-size body"
+        );
+        fs::write(&path, &changed).unwrap();
+
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        let mtime_ms = index["entries"][0]["file_mtime_ms"]
+            .as_u64()
+            .expect("the index recorded a millisecond stamp");
+        // Stay inside the recorded millisecond while choosing a fraction that
+        // cannot equal the previous nanosecond value.
+        let fraction_ns = if mtime_ms % 1000 < 500 {
+            900_000
+        } else {
+            100_000
+        };
+        let seconds = mtime_ms / 1000;
+        let nanos = (mtime_ms % 1000) * 1_000_000 + fraction_ns;
+        filetime::set_file_mtime(
+            &path,
+            filetime::FileTime::from_unix_time(seconds as i64, nanos as u32),
+        )
+        .unwrap();
+        assert_eq!(
+            session_jsonl::stat_millis(fs::metadata(&path).unwrap().modified()),
+            Some(mtime_ms),
+            "the fixture must collide on the coarse stamp"
+        );
+
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].name.as_deref(),
+            Some("new"),
+            "a same-millisecond rewrite must rebuild the index entry"
+        );
+        let repaired: Value =
+            serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(repaired["entries"][0]["name"], json!("new"));
+        assert_ne!(
+            repaired["entries"][0]["file_mtime_ns"], index["entries"][0]["file_mtime_ns"],
+            "the repaired entry must carry the new full-resolution stamp"
+        );
     }
 
     /// A per-entry schema bump is repaired even when the envelope version is
@@ -7949,6 +8039,7 @@ mod tests {
                     &session,
                     bytes.len() as u64,
                     100 + writer as u64,
+                    100_000_000 + writer as u64,
                     content_fingerprint(&bytes),
                 );
                 barrier.wait();

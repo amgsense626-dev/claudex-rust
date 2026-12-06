@@ -1334,12 +1334,14 @@ pub const LITE_READ_BUF_SIZE: u64 = 64 * 1024;
 
 /// Largest JSONL record this reader will decode and hand to `serde_json`.
 ///
-/// The whole-file caps below bound the total read, but a single corrupt line
-/// could still be tens of MiB. Keeping records bounded prevents one bad append
-/// from turning a session picker/stat scan into a large allocation. The line is
-/// consumed and skipped once it crosses this limit; the following records are
-/// still read.
-pub const MAX_TRANSCRIPT_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// A tool result carrying an image or document can exceed 8 MiB; that line was
+/// previously quarantined while the rest of the session loaded, losing a real
+/// result on resume. This 32 MiB ceiling covers large attachments while
+/// remaining below the whole-file cap, so one pathological record is still
+/// consumed and skipped without rejecting its valid neighbours. The record is
+/// bounded independently of the total read rather than allocating the file cap
+/// for every picker/stat scan.
+pub const MAX_TRANSCRIPT_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Upper bound on the raw text retained for a quarantined record. Diagnostics
 /// keep a useful prefix without copying an attacker-sized malformed line.
@@ -3970,6 +3972,7 @@ pub fn append_line(native_root: &Path, path: &Path, line: &[u8]) -> Result<()> {
     if !line.ends_with(b"\n") {
         bail!("transcript line must end with a newline");
     }
+    validate_encoded_transcript_line(line)?;
     ensure_under_native_root(native_root, path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| {
@@ -4020,6 +4023,31 @@ fn tail_ends_with_newline(path: &Path) -> Result<bool> {
     std::io::Read::read_exact(&mut file, &mut byte)
         .with_context(|| format!("could not read transcript {}", path.display()))?;
     Ok(byte[0] == b'\n')
+}
+
+/// Reject a record the paired reader would classify as oversized.
+///
+/// Matching the writer to [`MAX_TRANSCRIPT_LINE_BYTES`] prevents the writer
+/// from creating a JSONL file that its own resume reader silently skips. Body
+/// builders pass the record without its line ending; append callers pass the
+/// encoded line, so the ending is excluded before the check.
+fn validate_transcript_record_len(len: usize) -> Result<()> {
+    if len > MAX_TRANSCRIPT_LINE_BYTES {
+        bail!(
+            "transcript record is {len} bytes, above the {MAX_TRANSCRIPT_LINE_BYTES}-byte record limit"
+        );
+    }
+    Ok(())
+}
+
+fn validate_encoded_transcript_line(line: &[u8]) -> Result<()> {
+    let content_len = if let Some(line) = line.strip_suffix(b"\n") {
+        line.strip_suffix(b"\r")
+            .map_or(line.len(), |line| line.len())
+    } else {
+        line.len()
+    };
+    validate_transcript_record_len(content_len)
 }
 
 /// Reject any destination outside the Rust-native root. Legacy transcripts are
@@ -5939,6 +5967,7 @@ pub fn write_legacy_transcript_with_outcome(
     let appended = false;
     let mut body = String::new();
     for line in &lines {
+        validate_transcript_record_len(line.len())?;
         body.push_str(line);
         body.push('\n');
     }
@@ -6004,6 +6033,7 @@ fn append_legacy_transcript(
     )?);
     let mut body = String::new();
     for line in &new_lines {
+        validate_transcript_record_len(line.len())?;
         body.push_str(line);
         body.push('\n');
     }
@@ -6197,6 +6227,7 @@ fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
     if !line.ends_with(b"\n") {
         bail!("transcript line must end with a newline");
     }
+    validate_encoded_transcript_line(line)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| {
             format!("could not create transcript directory {}", parent.display())
@@ -7779,6 +7810,48 @@ mod tests {
             "oversized diagnostic must report the consumed size: {:?}",
             transcript.quarantine[0].reason
         );
+    }
+
+    /// A screenshot, PDF, or large tool payload can exceed the former 8 MiB
+    /// per-record cap while remaining well below the whole-file cap. Quarantining
+    /// that record silently removed the tool result from resume. The record cap
+    /// now matches the file cap, so the same valid line is parsed.
+    #[test]
+    fn a_large_tool_result_above_the_former_record_cap_survives_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large-tool-result.jsonl");
+        let payload = "x".repeat(9 * 1024 * 1024);
+        let line = format!(
+            "{{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"large\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"{payload}\"}}]}}}}\n"
+        );
+        assert!(line.len() > 8 * 1024 * 1024);
+        fs::write(&path, &line).unwrap();
+
+        let transcript = read_transcript(&path).unwrap();
+        assert_eq!(transcript.entries.len(), 1, "{:?}", transcript.quarantine);
+        assert!(transcript.quarantine.is_empty());
+        let TranscriptBlock::ToolResult {
+            tool_use_id,
+            content,
+            ..
+        } = &transcript.entries[0].blocks[0]
+        else {
+            panic!(
+                "expected a tool result, got {:?}",
+                transcript.entries[0].blocks
+            );
+        };
+        assert_eq!(tool_use_id, "t1");
+        assert_eq!(content.len(), payload.len());
+    }
+
+    #[test]
+    fn the_writer_rejects_a_record_the_reader_would_skip() {
+        assert!(validate_transcript_record_len(MAX_TRANSCRIPT_LINE_BYTES).is_ok());
+        let error = validate_transcript_record_len(MAX_TRANSCRIPT_LINE_BYTES + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("record limit"), "{error}");
     }
 
     #[test]
