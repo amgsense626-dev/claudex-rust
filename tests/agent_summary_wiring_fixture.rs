@@ -677,6 +677,10 @@ fn run_cli(root: &Path, config: &Path, stdin: &[u8]) -> Output {
         .env("LOCALAPPDATA", root.join("home"))
         .env("APPDATA", root.join("home"))
         .env("API_TIMEOUT_MS", "2500")
+        // The accepted-user arm reaches the provider, then must exit promptly.
+        // One retry is enough to prove the input parsed; the default ten would
+        // outlive this fixture's closed-stdin deadline on a dead endpoint.
+        .env("CLAUDE_CODE_MAX_RETRIES", "1")
         // The default-on non-streaming fallback would re-issue the dead-port
         // request; this fixture proves the control_request is refused at input
         // parsing, so opt out through legacy's switch.
