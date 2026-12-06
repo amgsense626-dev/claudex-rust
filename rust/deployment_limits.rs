@@ -511,6 +511,50 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_answer_expires_so_it_cannot_pin_the_fallback_forever() {
+        let dir = std::env::temp_dir().join(format!(
+            "codeness-deployment-ttl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let origin = "https://gateway.example/v1";
+        let model = "lab/negative-model";
+        store(&dir, origin, model, &DeploymentLimits::default()).unwrap();
+        let path = cache_path(&dir, origin, model);
+        assert!(has_fresh_entry(&dir, origin, model));
+        assert_eq!(load_cached(&dir, origin, model), None);
+
+        // The negative TTL is minutes, not a day: a gateway that comes up (or
+        // starts publishing the model) after the editor launches must be
+        // probed again rather than leaving every launch on the 8k default.
+        let stale = std::time::SystemTime::now() - NEGATIVE_TTL - Duration::from_secs(60);
+        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(stale)).unwrap();
+        assert!(!has_fresh_entry(&dir, origin, model));
+        assert_eq!(load_cached(&dir, origin, model), None);
+
+        // A positive answer still expires after its own day-long TTL.
+        store(
+            &dir,
+            origin,
+            model,
+            &DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: Some(128_000),
+            },
+        )
+        .unwrap();
+        assert!(load_cached(&dir, origin, model).is_some());
+        let stale = std::time::SystemTime::now() - POSITIVE_TTL - Duration::from_secs(60);
+        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(stale)).unwrap();
+        assert!(!has_fresh_entry(&dir, origin, model));
+        assert_eq!(load_cached(&dir, origin, model), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn float_and_exponent_windows_are_read() {
         for row in [
             serde_json::json!({"context_window": 1_000_000.0}),

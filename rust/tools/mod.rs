@@ -146,7 +146,8 @@ pub(crate) use agent_tool::set_agent_tool_roster;
 pub use agent_tool::{
     AGENT_TOOL_DESCRIPTION, AGENT_TOOL_NAME, AgentRefusal, AgentRun, AgentRunContext, RunnerHandle,
     SWARM_FIELDS, agent_prompt_description, agent_prompt_roster, agent_tool_definition,
-    agent_tool_definition_for, run_agent_tool, swarms_enabled_from_env,
+    agent_tool_definition_for, build_request_with_instructions, child_instruction_block,
+    run_agent_tool, swarms_enabled_from_env,
 };
 #[allow(unused_imports)]
 pub use ask_user::{

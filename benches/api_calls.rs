@@ -1,3 +1,4 @@
+use codeness::api_errors::{parse_max_tokens_context_overflow, parse_prompt_too_long_token_counts};
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use serde_json::json;
 use std::time::Duration;
@@ -97,11 +98,39 @@ fn bench_tool_schema_validation(c: &mut Criterion) {
     ];
 
     for (name, schema) in tool_schemas {
-        group.bench_with_input(BenchmarkId::from_parameter(name), &schema, |b, schema| {
-            b.iter(|| black_box(schema.to_string()));
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let input = if name == "simple" {
+            json!({"name":"example"})
+        } else {
+            json!({"file_path":"notes.txt","old_string":"before","new_string":"after"})
+        };
+        group.bench_with_input(BenchmarkId::from_parameter(name), &input, |b, input| {
+            b.iter(|| black_box(validator.is_valid(black_box(input))));
         });
     }
 
+    group.finish();
+}
+
+fn bench_live_error_parsing(c: &mut Criterion) {
+    let mut group = c.benchmark_group("api_error_parsing");
+    group.bench_function("prompt_too_long", |b| {
+        b.iter(|| {
+            parse_prompt_too_long_token_counts(black_box(
+                "prompt is too long: 210000 tokens > 200000",
+            ))
+        });
+    });
+    group.bench_function("context_overflow", |b| {
+        b.iter(|| {
+            parse_max_tokens_context_overflow(
+                400,
+                black_box(
+                    "input length and `max_tokens` exceed context limit: 188059 + 20000 > 200000",
+                ),
+            )
+        });
+    });
     group.finish();
 }
 
@@ -110,7 +139,7 @@ criterion_group! {
     config = Criterion::default()
         .measurement_time(Duration::from_secs(10))
         .sample_size(100);
-    targets = bench_api_request_serialization, bench_api_response_deserialization, bench_tool_schema_validation
+    targets = bench_api_request_serialization, bench_api_response_deserialization, bench_tool_schema_validation, bench_live_error_parsing
 }
 
 criterion_main!(benches);

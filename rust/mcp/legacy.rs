@@ -14943,13 +14943,20 @@ impl McpRegistry {
                     let handshake = client
                         .initialize()
                         .and_then(|_| client.list_tool_definitions());
+                    let mut guard = registry
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.reconnect_cancelled || guard.is_disabled(server) {
+                        guard.reconnect_inflight.remove(server);
+                        guard.reconnect.remove(server);
+                        drop(guard);
+                        let _ = client.close();
+                        return McpReconnectOutcome::Cancelled {
+                            attempts: attempt.saturating_sub(1),
+                        };
+                    }
                     match handshake {
-                        Ok(definitions) => {
-                            let mut guard = registry
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.install(server.to_owned(), client, definitions)
-                        }
+                        Ok(definitions) => guard.install(server.to_owned(), client, definitions),
                         Err(handshake_error) => Err(handshake_error),
                     }
                 }
@@ -43230,7 +43237,6 @@ for line in sys.stdin:
 
     #[test]
     fn loopback_callback_answers_the_legacy_success_page() {
-        use std::io::{Read as _, Write as _};
         let mut callback =
             LoopbackOAuthCallback::bind_with_timeout(None, Duration::from_secs(30)).unwrap();
         let port = reqwest::Url::parse(callback.redirect_uri())
@@ -43254,7 +43260,6 @@ for line in sys.stdin:
 
     #[test]
     fn loopback_callback_rejects_a_state_mismatch_with_the_legacy_page() {
-        use std::io::{Read as _, Write as _};
         let mut callback =
             LoopbackOAuthCallback::bind_with_timeout(None, Duration::from_secs(30)).unwrap();
         let port = reqwest::Url::parse(callback.redirect_uri())
@@ -43281,7 +43286,6 @@ for line in sys.stdin:
 
     #[test]
     fn loopback_callback_reports_a_provider_error_with_its_description() {
-        use std::io::{Read as _, Write as _};
         let mut callback =
             LoopbackOAuthCallback::bind_with_timeout(None, Duration::from_secs(30)).unwrap();
         let port = reqwest::Url::parse(callback.redirect_uri())
@@ -45939,6 +45943,81 @@ mod reconnect_tests {
             !guard.has_server("remote"),
             "teardown must not be undone by a reconnect that was already in connect()"
         );
+    }
+
+    #[test]
+    fn shutdown_or_disabling_during_handshake_prevents_reinstalling() {
+        struct CancellingHandshakeClient {
+            inner: ClosingClient,
+            registry: Arc<std::sync::Mutex<McpRegistry>>,
+            disable: bool,
+            closed: Arc<AtomicBool>,
+        }
+
+        impl McpClient for CancellingHandshakeClient {
+            fn initialize(&mut self) -> Result<()> {
+                let mut guard = self.registry.lock().unwrap();
+                if self.disable {
+                    guard.disconnect_server("remote")?;
+                    guard.note_disabled("remote", "http");
+                } else {
+                    guard.close()?;
+                    guard.remove_server("remote");
+                }
+                Ok(())
+            }
+
+            fn list_tools(&mut self) -> Result<Vec<Value>> {
+                self.inner.list_tools()
+            }
+
+            fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
+                self.inner.call_tool(name, arguments)
+            }
+
+            fn server_name(&self) -> &str {
+                self.inner.server_name()
+            }
+
+            fn close(&mut self) -> Result<()> {
+                self.closed.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        for disable in [false, true] {
+            let registry = Arc::new(std::sync::Mutex::new(McpRegistry::new()));
+            registry
+                .lock()
+                .unwrap()
+                .register("remote", Box::new(ClosingClient::healthy("remote")))
+                .unwrap();
+            let handshake_registry = Arc::clone(&registry);
+            let closed = Arc::new(AtomicBool::new(false));
+            let client_closed = Arc::clone(&closed);
+            let outcome = McpRegistry::run_background_backoff(
+                &registry,
+                "remote",
+                "HTTP",
+                &policy_with(1),
+                move |_| {
+                    Ok(Box::new(CancellingHandshakeClient {
+                        inner: ClosingClient::healthy("remote"),
+                        registry: Arc::clone(&handshake_registry),
+                        disable,
+                        closed: Arc::clone(&client_closed),
+                    }) as Box<dyn McpClient>)
+                },
+                |_| panic!("a cancelled handshake must not retry"),
+            );
+            assert!(matches!(outcome, McpReconnectOutcome::Cancelled { .. }));
+            assert!(closed.load(Ordering::Acquire));
+            let guard = registry.lock().unwrap();
+            assert!(!guard.has_server("remote"));
+            assert_eq!(guard.reconnect_state("remote"), None);
+            assert!(!guard.is_reconnect_in_flight("remote"));
+            assert_eq!(guard.is_disabled("remote"), disable);
+        }
     }
 }
 

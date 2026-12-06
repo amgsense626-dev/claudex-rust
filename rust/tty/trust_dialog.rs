@@ -188,9 +188,9 @@ impl TrustDialog {
         let mut rows: Vec<String> = Vec::new();
         rows.push(TRUST_TITLE.to_owned());
         rows.push(String::new());
-        for row in wrap(self.cwd.as_str(), width) {
-            rows.push(row);
-        }
+        // A path is one value: middle-elide it rather than wrapping a long
+        // component onto an unindented row that reads like a new field.
+        rows.push(super::main_header::truncate_path(self.cwd.as_str(), width));
         rows.push(String::new());
         for row in wrap(TRUST_BODY, width) {
             rows.push(row);
@@ -200,7 +200,7 @@ impl TrustDialog {
         }
         rows.push(String::new());
         rows.push(TRUST_LINK_TEXT.to_owned());
-        rows.push(TRUST_LINK_URL.to_owned());
+        rows.push(super::truncate_to_width(TRUST_LINK_URL, width));
         rows.push(String::new());
         let mut focus = rows.len();
         for (index, option) in TRUST_OPTIONS.iter().enumerate() {
@@ -221,9 +221,11 @@ impl TrustDialog {
         }
         rows.push(String::new());
         rows.push(if self.interrupt_pending() {
-            "Press Ctrl-C again to exit".to_owned()
-        } else {
+            super::truncate_to_width("Press Ctrl-C again to exit", width)
+        } else if Span::raw(TRUST_HINT).width() <= width {
             TRUST_HINT.to_owned()
+        } else {
+            "Enter \u{b7} Esc".to_owned()
         });
         (rows, focus)
     }
@@ -647,5 +649,27 @@ mod tests {
             !refusal.to_string().contains("declined"),
             "the refusal says it cannot run, not that the folder was declined: {refusal}"
         );
+    }
+
+    #[test]
+    fn a_long_cjk_workspace_path_is_one_value_at_every_width() {
+        let dialog = TrustDialog::new(r"E:\用户\测试目录\Projects\项目\claudex-rust-main");
+        for width in [24usize, 40, 60, 80, 120] {
+            let rows = dialog.lines(width);
+            assert!(
+                rows.iter()
+                    .all(|row| Span::raw(row.as_str()).width() <= width),
+                "{width}: {rows:?}"
+            );
+            let path_rows = rows
+                .iter()
+                .filter(|row| row.contains("用户") || row.contains("claudex-rust-main"))
+                .count();
+            assert_eq!(path_rows, 1, "{width}: the path wrapped: {rows:?}");
+            assert!(
+                rows.iter().any(|row| row.contains("Esc")),
+                "{width}: the exit hint fell off: {rows:?}"
+            );
+        }
     }
 }

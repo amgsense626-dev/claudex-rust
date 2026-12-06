@@ -4543,7 +4543,7 @@ mod tests {
         assert!(
             rows[0]
                 .description
-                .starts_with("Use this skill to configure the Claude Code harness")
+                .starts_with("Use this skill to configure the CodeNess client")
         );
         assert!(rows[0].description.ends_with(" (bundled)"));
         assert_eq!(rows[0].argument_hint, "");

@@ -1053,12 +1053,9 @@ pub struct PermissionRule {
 /// provenance per bucket and OR-ing the roots reproduces legacy's two objects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RuleRoots {
-    /// At least one instance came from `userSettings`, whose root is
-    /// `getClaudeConfigHomeDir()` (`~/.doge`).
-    user: bool,
-    /// At least one instance came from any project-shaped source, whose root is
-    /// the caller's `settings_root` (cwd).
-    project: bool,
+    /// Keep each source so removing a session rule cannot remove an identical
+    /// user/project/policy rule. All sources except user settings share a root.
+    sources: u16,
 }
 
 impl RuleRoots {
@@ -1067,8 +1064,7 @@ impl RuleRoots {
     /// project-rooted (`rootPathForSource` returns the cwd for them).
     const fn project() -> Self {
         Self {
-            user: false,
-            project: true,
+            sources: 1 << PermissionRuleSource::CliArg as u16,
         }
     }
 
@@ -1076,11 +1072,15 @@ impl RuleRoots {
     /// `userSettings` shares the project root (`rootPathForSource`,
     /// `filesystem.ts:746-759`), so "project" is a single bit.
     fn merge(&mut self, source: PermissionRuleSource) {
-        if source == PermissionRuleSource::UserSettings {
-            self.user = true;
-        } else {
-            self.project = true;
-        }
+        self.sources |= 1 << source as u16;
+    }
+
+    fn user(self) -> bool {
+        self.sources & (1 << PermissionRuleSource::UserSettings as u16) != 0
+    }
+
+    fn project_root(self) -> bool {
+        self.sources & !(1 << PermissionRuleSource::UserSettings as u16) != 0
     }
 }
 
@@ -1719,6 +1719,7 @@ pub struct Permissions {
     /// over the raw input — instead of silently changing an outcome just
     /// because this module learned about gitignore.
     file_roots: Option<FilePathRoots>,
+    additional_working_directories: Vec<String>,
     /// `rootPathForSource` provenance of each rule TEXT, tracked PER BUCKET
     /// because each bucket is de-duplicated independently and a path is only
     /// matched against the roots of the bucket being consulted.
@@ -1795,6 +1796,7 @@ impl Default for Permissions {
             dont_ask: false,
             overrides: default_overrides(),
             file_roots: None,
+            additional_working_directories: Vec::new(),
             denied_rule_roots: HashMap::new(),
             ask_rule_roots: HashMap::new(),
             grant_rule_roots: HashMap::new(),
@@ -4112,6 +4114,11 @@ impl Permissions {
         self.file_roots.as_ref()
     }
 
+    pub fn with_working_directories(mut self, directories: Vec<String>) -> Self {
+        self.additional_working_directories = directories;
+        self
+    }
+
     /// Build a policy for a mode.
     pub fn for_mode(mode: PermissionMode) -> Self {
         let mut policy = Self::default();
@@ -4261,7 +4268,7 @@ impl Permissions {
             copy.grant_rule_roots
                 .entry(rule.clone())
                 .or_insert_with(RuleRoots::default)
-                .project = true;
+                .merge(PermissionRuleSource::Command);
             if !copy.grant_rules.contains(&rule) {
                 copy.grant_rules.push(rule);
             }
@@ -4318,33 +4325,84 @@ impl Permissions {
             // root: each bucket consults only its own map in `rule_matches`.
             match rule.behavior {
                 PermissionRuleBehavior::Allow => {
+                    let fallback = if copy.grant_rules.contains(&rule.rule) {
+                        RuleRoots::project()
+                    } else {
+                        RuleRoots::default()
+                    };
                     copy.grant_rule_roots
                         .entry(rule.rule.clone())
-                        .or_insert_with(RuleRoots::default)
+                        .or_insert(fallback)
                         .merge(rule.source);
                     if !copy.grant_rules.contains(&rule.rule) {
                         copy.grant_rules.push(rule.rule);
                     }
                 }
                 PermissionRuleBehavior::Ask => {
+                    let fallback = if copy.ask_rules.contains(&rule.rule) {
+                        RuleRoots::project()
+                    } else {
+                        RuleRoots::default()
+                    };
                     copy.ask_rule_roots
                         .entry(rule.rule.clone())
-                        .or_insert_with(RuleRoots::default)
+                        .or_insert(fallback)
                         .merge(rule.source);
                     if !copy.ask_rules.contains(&rule.rule) {
                         copy.ask_rules.push(rule.rule);
                     }
                 }
                 PermissionRuleBehavior::Deny => {
+                    let fallback = if copy.denied_tools.contains(&rule.rule) {
+                        RuleRoots::project()
+                    } else {
+                        RuleRoots::default()
+                    };
                     copy.denied_rule_roots
                         .entry(rule.rule.clone())
-                        .or_insert_with(RuleRoots::default)
+                        .or_insert(fallback)
                         .merge(rule.source);
                     copy.denied_tools.insert(rule.rule);
                 }
             }
         }
         copy
+    }
+
+    /// Remove only rules owned by this source; enterprise/CLI rules in another
+    /// source keep applying even when their serialized text is identical.
+    pub fn remove_source_rules(
+        &mut self,
+        source: PermissionRuleSource,
+        behavior: PermissionRuleBehavior,
+        selected: Option<&[String]>,
+    ) {
+        let roots = match behavior {
+            PermissionRuleBehavior::Allow => &mut self.grant_rule_roots,
+            PermissionRuleBehavior::Ask => &mut self.ask_rule_roots,
+            PermissionRuleBehavior::Deny => &mut self.denied_rule_roots,
+        };
+        let mut removed = Vec::new();
+        roots.retain(|text, roots| {
+            if selected.is_none_or(|rules| rules.contains(text)) {
+                roots.sources &= !(1 << source as u16);
+            }
+            if roots.sources == 0 {
+                removed.push(text.clone());
+                false
+            } else {
+                true
+            }
+        });
+        match behavior {
+            PermissionRuleBehavior::Allow => {
+                self.grant_rules.retain(|rule| !removed.contains(rule))
+            }
+            PermissionRuleBehavior::Ask => self.ask_rules.retain(|rule| !removed.contains(rule)),
+            PermissionRuleBehavior::Deny => {
+                self.denied_tools.retain(|rule| !removed.contains(rule))
+            }
+        }
     }
 
     /// Read `permissions.{allow,deny,ask}` out of an already-merged settings
@@ -4570,10 +4628,10 @@ impl Permissions {
         // legacy's set-of-rule-objects semantics; it can only ever ADD a match,
         // so it never weakens a deny (and for an allow/ask it merely makes the
         // rule behave as each of its source objects does in legacy).
-        if provenance.project && matches_rule(rule, name, input, Some(roots), intent) {
+        if provenance.project_root() && matches_rule(rule, name, input, Some(roots), intent) {
             return true;
         }
-        if provenance.user {
+        if provenance.user() {
             let mut adjusted = roots.clone();
             adjusted.settings_root = roots.user_settings_root();
             if matches_rule(rule, name, input, Some(&adjusted), intent) {
@@ -4842,6 +4900,32 @@ impl Permissions {
             return self.ask(DecisionReason::AskRule);
         }
 
+        // Shell grants must not skip the tool's path denies or mandatory safety
+        // checks. Keep ordinary asks until after grants: an explicitly approved
+        // command may still access an otherwise unapproved working directory.
+        let shell_check = input
+            .and_then(|value| value.get("command"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|command| match name {
+                "Bash" => Some(self.bash_permission(command)),
+                "PowerShell" => Some(self.powershell_permission(command)),
+                _ => None,
+            });
+        if let Some(result) = shell_check.as_ref() {
+            if result.behavior == crate::tools::PermissionBehavior::Deny {
+                return self.bash_deny_decision(result);
+            }
+            if result.behavior == crate::tools::PermissionBehavior::Ask
+                && matches!(
+                    result.decision_reason,
+                    Some(crate::tools::PermissionDecisionReason::SafetyCheck { .. })
+                )
+            {
+                *details = PermissionAskDetails::from_tool_result(result);
+                return self.ask(DecisionReason::ProcessCheck);
+            }
+        }
+
         // Legacy's allow rules come in TWO places with different precedence
         // against the read block, so they are split like the deny/ask buckets:
         //  * the CONTENT-FREE whole-tool allow is outer step 2b
@@ -4927,7 +5011,8 @@ impl Permissions {
             && let Some(command) = input
                 .and_then(|value| value.get("command"))
                 .and_then(serde_json::Value::as_str)
-            && let Some(decision) = self.decide_powershell(command, details)
+            && let Some(result) = shell_check.as_ref()
+            && let Some(decision) = self.decide_powershell(command, result, details)
         {
             return decision;
         }
@@ -4961,7 +5046,8 @@ impl Permissions {
             && let Some(command) = input
                 .and_then(|value| value.get("command"))
                 .and_then(serde_json::Value::as_str)
-            && let Some(decision) = self.decide_bash(command, details)
+            && let Some(result) = shell_check.as_ref()
+            && let Some(decision) = self.decide_bash(command, result, details)
         {
             return decision;
         }
@@ -5043,11 +5129,11 @@ impl Permissions {
     fn decide_bash(
         &self,
         command: &str,
+        result: &crate::tools::PermissionResult,
         details: &mut Option<PermissionAskDetails>,
     ) -> Option<PermissionDecision> {
         use crate::tools::PermissionBehavior;
 
-        let result = self.bash_permission(command);
         match result.behavior {
             PermissionBehavior::Allow => Some(PermissionDecision::Allow),
             PermissionBehavior::Deny => Some(self.bash_deny_decision(&result)),
@@ -5130,11 +5216,11 @@ impl Permissions {
     fn decide_powershell(
         &self,
         command: &str,
+        result: &crate::tools::PermissionResult,
         details: &mut Option<PermissionAskDetails>,
     ) -> Option<PermissionDecision> {
         use crate::tools::PermissionBehavior;
 
-        let result = self.powershell_permission(command);
         match result.behavior {
             PermissionBehavior::Allow => Some(PermissionDecision::Allow),
             PermissionBehavior::Deny => {
@@ -5192,10 +5278,11 @@ impl Permissions {
         let cwd = self.bash_cwd();
         let context = ToolPermissionContext {
             mode: self.mode.as_str().to_owned(),
-            additional_working_directories: Vec::new(),
+            additional_working_directories: self.additional_working_directories.clone(),
             original_cwd: cwd.clone(),
         };
-        let working_directories = vec![context.original_cwd.clone()];
+        let mut working_directories = vec![context.original_cwd.clone()];
+        working_directories.extend(context.additional_working_directories.iter().cloned());
         let (platform_windows, _) = file_subject_platform();
         let parsed = crate::tools::parse_power_shell_command(command);
         let parsed_json = parsed
@@ -5430,7 +5517,7 @@ impl Permissions {
         let runtime = crate::tools::BashRuntime::from_process();
         let context = crate::tools::ToolPermissionContext {
             mode: self.mode.as_str().to_owned(),
-            additional_working_directories: Vec::new(),
+            additional_working_directories: self.additional_working_directories.clone(),
             original_cwd: cwd.clone(),
         };
         // The three seams legacy fills with `validatePath`, `getDirectoryForPath`
@@ -11176,6 +11263,103 @@ mod tests {
                 "{command:?} reads outside the working directory and must not auto-allow"
             );
         }
+    }
+
+    #[test]
+    fn shell_grants_never_override_path_denies() {
+        let cases = [
+            (
+                "Bash",
+                "cat secrets/key.txt",
+                "Bash(cat:*)",
+                "Read(secrets/**)",
+            ),
+            (
+                "Bash",
+                "echo value > secrets/key.txt",
+                "Bash(echo:*)",
+                "Edit(secrets/**)",
+            ),
+            (
+                "PowerShell",
+                "Get-Content -LiteralPath secrets/key.txt",
+                "PowerShell(Get-Content:*)",
+                "Read(secrets/**)",
+            ),
+            (
+                "PowerShell",
+                "Set-Content -LiteralPath secrets/key.txt -Value value",
+                "PowerShell(Set-Content:*)",
+                "Edit(secrets/**)",
+            ),
+        ];
+        for (tool, command, grant, deny) in cases {
+            for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+                for grant in [grant, tool] {
+                    let policy = Permissions::for_mode(mode)
+                        .with_file_roots(probe_roots())
+                        .with_settings_permissions(
+                            &serde_json::json!({"permissions":{"deny":[deny],"allow":[grant]}}),
+                            PermissionRuleSource::ProjectSettings,
+                        );
+                    let call = ToolCall {
+                        id: "shell-path-deny".into(),
+                        name: tool.into(),
+                        input: serde_json::json!({"command":command}),
+                    };
+                    assert_eq!(
+                        policy
+                            .decide_call(&call, &PermissionContext::default())
+                            .outcome(),
+                        PermissionOutcome::Deny,
+                        "{mode:?} / {grant}: {command} must respect {deny}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shell_grants_keep_mandatory_write_safety_checks() {
+        for (tool, command) in [
+            ("Bash", "echo value > .claude/settings.json"),
+            (
+                "PowerShell",
+                "Set-Content -LiteralPath .claude/settings.json -Value value",
+            ),
+        ] {
+            let policy = Permissions::for_mode(PermissionMode::BypassPermissions)
+                .with_file_roots(probe_roots())
+                .with_grants([tool.to_owned()]);
+            let call = ToolCall {
+                id: "shell-safety".into(),
+                name: tool.into(),
+                input: serde_json::json!({"command":command}),
+            };
+            assert_eq!(
+                policy
+                    .decide_call(&call, &PermissionContext::default())
+                    .outcome(),
+                PermissionOutcome::NeedsApproval,
+                "{tool} grant must not skip the config-file safety check"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_grants_still_allow_ordinary_outside_directory_access() {
+        let policy = Permissions::default()
+            .with_file_roots(probe_roots())
+            .with_grants(["Bash(cat:*)".to_owned()]);
+        assert_eq!(
+            policy
+                .decide_call(
+                    &bash("cat /outside/project/notes.txt"),
+                    &PermissionContext::default()
+                )
+                .outcome(),
+            PermissionOutcome::Allow
+        );
     }
 
     fn rule(

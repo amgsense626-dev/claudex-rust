@@ -1233,51 +1233,64 @@ fn child_tool_requires_interaction(tool_name: &str) -> bool {
     matches!(tool_name, "AskUserQuestion" | "ExitPlanMode")
 }
 
-/// One tool-call timeout. On expiry it flips the run's in-flight cancellation
-/// flag, which both local hosts and child MCP tools poll.
+/// A private cancellation source for one tool call. Both executors poll this
+/// flag; cancelling the call never cancels a later tool in the same run.
 struct ToolTimeout {
+    cancelled: Arc<AtomicBool>,
     expired: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     monitor: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ToolTimeout {
-    fn new(duration: std::time::Duration, cancelled: Arc<AtomicBool>) -> Self {
+    fn new(duration: std::time::Duration, run_cancelled: Arc<AtomicBool>) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(run_cancelled.load(Ordering::Acquire)));
         let expired = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let thread_expired = Arc::clone(&expired);
         let thread_done = Arc::clone(&done);
+        let thread_cancelled = Arc::clone(&cancelled);
         let monitor = std::thread::spawn(move || {
             let deadline = Instant::now() + duration;
             while !thread_done.load(Ordering::Acquire) {
+                if run_cancelled.load(Ordering::Acquire) {
+                    thread_cancelled.store(true, Ordering::Release);
+                    break;
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     thread_expired.store(true, Ordering::Release);
-                    cancelled.store(true, Ordering::Release);
+                    thread_cancelled.store(true, Ordering::Release);
                     break;
                 }
                 std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(20)));
             }
         });
         Self {
+            cancelled,
             expired,
             done,
             monitor: Some(monitor),
         }
     }
 
-    fn expired(&self) -> bool {
+    fn finish(mut self) -> bool {
+        self.stop();
         self.expired.load(Ordering::Acquire)
     }
-}
 
-impl Drop for ToolTimeout {
-    fn drop(&mut self) {
+    fn stop(&mut self) {
         self.done.store(true, Ordering::Release);
         if let Some(thread) = self.monitor.take() {
             thread.thread().unpark();
             let _ = thread.join();
         }
+    }
+}
+
+impl Drop for ToolTimeout {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1790,10 +1803,28 @@ impl SubagentRunnerImpl {
         // check as the parent (`auto_compact_subagent_if_needed`), so it needs
         // the same state to avoid compacting in a loop after a failed summary.
         let mut auto_compact_tracking = crate::compact::AutoCompactTracking::default();
-        // The last input token count a provider reported for this child, used as
-        // the auto-compact estimate exactly as the parent uses
-        // `registry.last_input_tokens`. `None` falls back to the estimator.
-        let mut last_input_tokens: Option<u64> = None;
+        // The full context size the provider last reported for this child
+        // (prompt + both cache buckets + output), the child's analogue of the
+        // parent's `registry.last_usage` -> `context_tokens_in_use`. `None`
+        // falls back to the estimator. Reading only `input_tokens` here — the
+        // previous shape — dropped `cache_read_input_tokens`, which on a cached
+        // child session is the overwhelming majority of the context, so the
+        // proactive check never fired and a long run died on its first
+        // prompt-too-long instead of compacting first.
+        let mut last_usage_tokens: Option<u64> = None;
+        // Consecutive proactive compactions that have ended in `continue`
+        // WITHOUT the request being sent in between. The child compacts BEFORE
+        // the send (unlike the parent, which always sends after its check), so a
+        // compaction that leaves the estimate above the threshold — a summary
+        // that re-estimates large, or a conversation whose last API round alone
+        // exceeds it — would re-enter this arm forever while
+        // `turns = turns.saturating_sub(1)` keeps `max_turns` from ever
+        // tripping. Bound the run of compactions and send the (already
+        // rewritten) request once the bound is reached; the provider then either
+        // answers or rejects with prompt-too-long, which the reactive path
+        // handles.
+        let mut unpaid_compactions = 0u32;
+        const MAX_CONSECUTIVE_CHILD_COMPACTIONS: u32 = 3;
 
         loop {
             if cancelled() {
@@ -1849,23 +1880,44 @@ impl SubagentRunnerImpl {
             // a request copy built AFTER it, or it re-sends the pre-compaction
             // prefix. So a compaction rebuilds the request from the rewritten
             // `messages` and skips the send for this iteration.
-            if auto_compact_subagent_if_needed(
-                &client,
-                &mut messages,
-                &request_messages,
-                last_input_tokens,
-                &auto_compact_tracking,
-                &cancel,
-            )? {
-                auto_compact_tracking.record_auto_compact_success(crate::api::new_uuid());
-                // The compaction rewrote the history, so the provider's last
-                // input count no longer describes the prompt.
-                last_input_tokens = None;
-                // A compaction is not a model turn; carry the index over so it
-                // does not consume one of the child's `max_turns`.
-                turns = turns.saturating_sub(1);
-                continue;
+            match if unpaid_compactions < MAX_CONSECUTIVE_CHILD_COMPACTIONS {
+                auto_compact_subagent_if_needed(
+                    &client,
+                    &mut messages,
+                    last_usage_tokens,
+                    &auto_compact_tracking,
+                    &cancel,
+                )
+            } else {
+                Ok(false)
+            } {
+                Ok(true) => {
+                    auto_compact_tracking.record_auto_compact_success(crate::api::new_uuid());
+                    // The compaction rewrote the history, so the provider's last
+                    // usage no longer describes the prompt.
+                    last_usage_tokens = None;
+                    // A compaction is not a model turn; carry the index over so
+                    // it does not consume one of the child's `max_turns`.
+                    turns = turns.saturating_sub(1);
+                    unpaid_compactions += 1;
+                    continue;
+                }
+                // A failed summary is advisory, exactly legacy `query.ts`'s
+                // `catch` around `tryAutoCompact`: the conversation was not
+                // touched, the threshold sits below the model's hard limit, so
+                // the request still has room and the run continues. The failure
+                // is counted so the circuit breaker stops retrying a summarizer
+                // that keeps failing. Propagating it here (the previous shape)
+                // turned one transient aux-call error — an empty summary, a
+                // provider 5xx — into a dead subagent that never sent its turn.
+                Err(_) => {
+                    auto_compact_tracking.record_auto_compact_failure();
+                }
+                Ok(false) => {}
             }
+            // A request is going out, so the compaction chain has paid off;
+            // a later threshold crossing starts a fresh, bounded run.
+            unpaid_compactions = 0;
             let turn_started = Instant::now();
             let mut turn = match client.send_rich(&request_messages, &options, &cancel) {
                 Ok(turn) => turn,
@@ -1906,20 +1958,21 @@ impl SubagentRunnerImpl {
                 .as_ref()
                 .map(usage_from_value)
                 .unwrap_or_default();
-            // `registry.last_input_tokens` for the child: the provider's own
-            // count of the prompt it just saw is the best estimate the next
-            // proactive check can use, exactly as the parent reads it. Same
-            // field order as `main.rs::input_tokens_from_usage` (its helper is
-            // private to that file): `input_tokens`, then the OpenAI
-            // `prompt_tokens`, then the Gemini `promptTokenCount`.
-            if let Some(tokens) = turn.usage.as_ref().and_then(|usage| {
-                usage
-                    .get("input_tokens")
-                    .or_else(|| usage.get("prompt_tokens"))
-                    .or_else(|| usage.get("promptTokenCount"))
-                    .and_then(Value::as_u64)
-            }) {
-                last_input_tokens = Some(tokens);
+            // The provider's own count of the context it just saw is the best
+            // estimate the next proactive check can use, read exactly as the
+            // parent reads it: `attachments::token_count_from_usage` sums the
+            // prompt with BOTH cache buckets (and the output), which is what
+            // `main.rs::context_tokens_in_use` feeds the parent's threshold.
+            // The previous shape took the bare `input_tokens` field, so on a
+            // prompt-cached child the count was a few hundred tokens while the
+            // context held hundreds of thousands.
+            if let Some(tokens) = turn
+                .usage
+                .as_ref()
+                .map(crate::attachments::token_count_from_usage)
+                .filter(|tokens| *tokens > 0)
+            {
+                last_usage_tokens = Some(tokens);
             }
             // Same withheld-output-limit recovery as the parent's turn loop: a
             // subagent runs legacy's `query()` too, so an output cut is resumed
@@ -2368,21 +2421,22 @@ impl SubagentRunnerImpl {
                     // timeout back to the model as a tool_result and lets the
                     // turn continue. The guard still needs a flag to interrupt
                     // the blocking executor, so it polls its own.
-                    let tool_abort = Arc::new(AtomicBool::new(false));
-                    let timeout = ToolTimeout::new(tool_timeout, Arc::clone(&tool_abort));
+                    let timeout = ToolTimeout::new(tool_timeout, Arc::clone(&cancellation.flag));
                     let mut result = dispatch_one(&actual, decision, |call| {
                         child_mcp
-                            .execute(call, &cancellation.flag)
+                            .execute(call, &timeout.cancelled)
                             .unwrap_or_else(|| {
                                 host.execute_with_cancel(call, &|| {
                                     cancellation.flag.load(Ordering::Acquire)
-                                        || tool_abort.load(Ordering::Acquire)
+                                        || timeout.cancelled.load(Ordering::Acquire)
                                         || cancel.check().is_err()
                                 })
                             })
                     })
                     .result;
-                    if timeout.expired() && !result.is_error {
+                    // Join before sampling expiry so a deadline racing the
+                    // executor's return cannot change the result afterwards.
+                    if timeout.finish() {
                         result = ToolResult::failure(
                             &actual.id,
                             format!("tool execution timed out after {:?}", tool_timeout),
@@ -2397,7 +2451,6 @@ impl SubagentRunnerImpl {
                     // Recoverable timeout: the failure result above is already
                     // in `results` and is fed back to the model, which can pick
                     // a faster path. Only a real cancellation ends the run.
-                    drop(timeout);
                     if cancelled() {
                         return Err(cancelled_run());
                     }
@@ -4098,8 +4151,15 @@ fn apply_resumed_budget(
     report.newly_replaced
 }
 
-/// The summary-request transcript cap, matching `main.rs`'s compaction path.
-const MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS: usize = 120_000;
+/// The summary-request transcript cap, matching `main.rs`'s compaction path:
+/// `MAX_COMPACT_TRANSCRIPT_TOKENS` (60 000) at the estimator's 4-char rule.
+const MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS: usize = 240_000;
+
+/// Largest slice of one tool result the child summarizer sees, matching
+/// `main.rs::rich_conversation_transcript`. Without it, one large `Read` in the
+/// child could consume the whole summarizer budget and hide every other result
+/// and instruction.
+const SUBAGENT_COMPACT_TOOL_RESULT_CHARS: usize = 4_000;
 
 /// The child loop's proactive auto-compaction check.
 ///
@@ -4113,21 +4173,18 @@ const MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS: usize = 120_000;
 /// through the same [`compact_subagent_messages`] the reactive path already
 /// uses — so there is no second compaction implementation to drift.
 ///
-/// `token_count` prefers the provider's last reported input (`last_input_tokens`)
-/// exactly as the parent does, falling back to the estimator over the request
-/// messages that are about to go out. `request_messages` is the budgeted
-/// request copy, so the estimate matches the prompt the model actually sees.
+/// `token_count` is [`subagent_context_tokens`]: the provider's last reported
+/// usage plus an estimate of the turns appended since, exactly the arithmetic
+/// the parent's `context_tokens_in_use` performs. With no reported usage the
+/// whole conversation is estimated.
 fn auto_compact_subagent_if_needed(
     client: &ApiClient,
     messages: &mut Vec<RichMessage>,
-    request_messages: &[RichMessage],
-    last_input_tokens: Option<u64>,
+    last_usage_tokens: Option<u64>,
     tracking: &crate::compact::AutoCompactTracking,
     cancel: &CancellationToken,
 ) -> Result<bool> {
-    let estimated_tokens = last_input_tokens
-        .map(|tokens| tokens as i64)
-        .unwrap_or_else(|| crate::compact::estimate_rich_messages_tokens(request_messages));
+    let estimated_tokens = subagent_context_tokens(messages, last_usage_tokens);
     let decision = crate::compact::auto_compact_decision(
         &crate::compact::AutoCompactInputs {
             token_count: estimated_tokens,
@@ -4153,6 +4210,28 @@ fn auto_compact_subagent_if_needed(
     compact_subagent_messages(client, messages, cancel)
 }
 
+/// The context size the child's next request will carry.
+///
+/// `last_usage_tokens` is the provider's total for its newest response (prompt,
+/// both cache buckets and output — [`crate::attachments::token_count_from_usage`]),
+/// and every message appended after that response is estimated on top. That is
+/// the child's copy of `main.rs::context_tokens_in_use`'s
+/// `tokenCountWithEstimation` shape: the reported usage alone describes the
+/// PREVIOUS request, and the tool results of this batch are not in it yet.
+fn subagent_context_tokens(messages: &[RichMessage], last_usage_tokens: Option<u64>) -> i64 {
+    let Some(tokens) = last_usage_tokens else {
+        return crate::compact::estimate_rich_messages_tokens(messages);
+    };
+    let tail_start = messages
+        .iter()
+        .rposition(|message| message.role == "assistant")
+        .map_or(0, |index| index.saturating_add(1));
+    let tail = crate::compact::estimate_rich_messages_tokens(&messages[tail_start..]);
+    i64::try_from(tokens)
+        .unwrap_or(i64::MAX)
+        .saturating_add(tail)
+}
+
 /// Reactive compaction for one child run (`query.ts:1119-1160`).
 ///
 /// The child has no `Session` to compact and no boundary records to write, so
@@ -4176,17 +4255,9 @@ fn compact_subagent_messages(
     if conversation.len() < 3 {
         return Ok(false);
     }
-    let groups = subagent_api_rounds(conversation);
-    if groups.len() < 2 {
+    let Some(prefix_end) = subagent_compact_prefix_end(conversation) else {
         return Ok(false);
-    }
-    let prefix_end = groups[groups.len() - 2]
-        .1
-        .max(2)
-        .min(conversation.len() - 1);
-    if prefix_end == 0 || prefix_end >= conversation.len() {
-        return Ok(false);
-    }
+    };
     let transcript = subagent_conversation_transcript(&conversation[..prefix_end]);
     let summary = request_subagent_compact_summary(client, &transcript, cancel)?;
     let summary_message = RichMessage::user(crate::session::compact_user_summary_message(
@@ -4197,6 +4268,26 @@ fn compact_subagent_messages(
         std::iter::once(summary_message),
     );
     Ok(true)
+}
+
+/// The split point for the child's in-memory compaction: everything before the
+/// LAST API round is summarized, and that round — its assistant turn plus the
+/// tool results answering it — survives verbatim.
+///
+/// The boundary is the START of the last group, which is always an assistant
+/// index. Splitting anywhere later (the previous shape forced at least two
+/// summarized messages with `.max(2)`) can keep a `tool_result` whose
+/// `tool_use` was summarized away: on a conversation with a single completed
+/// round the request became `[summary, tool_result]` with no `tool_use`, and
+/// Anthropic rejects that sequence. Keeping the whole round is also what
+/// `group_messages_by_api_round`'s callers mean by "the newest round".
+fn subagent_compact_prefix_end(conversation: &[RichMessage]) -> Option<usize> {
+    let groups = subagent_api_rounds(conversation);
+    if groups.len() < 2 {
+        return None;
+    }
+    let prefix_end = groups[groups.len() - 2].1;
+    (prefix_end > 0 && prefix_end < conversation.len()).then_some(prefix_end)
 }
 
 /// API rounds for the child conversation, as half-open index ranges.
@@ -4259,9 +4350,17 @@ fn request_subagent_compact_summary(
 }
 
 /// Flatten messages into the transcript shape the compact prompt expects.
-/// Matches `main.rs::rich_conversation_transcript`, including the head
-/// truncation so an unusually dense child conversation cannot overflow the
-/// summarizer request.
+///
+/// Matches `main.rs::rich_conversation_transcript` on the two rules that decide
+/// what the summarizer can preserve:
+///
+/// * one tool result is capped at [`SUBAGENT_COMPACT_TOOL_RESULT_CHARS`], so a
+///   single large output cannot crowd out the rest of the conversation;
+/// * the transcript cap keeps the START and the END, dropping the middle. The
+///   previous shape kept only the last 120 000 characters, which threw away the
+///   original task, the user's constraints and the first file paths — precisely
+///   the facts a handoff summary exists to preserve — while keeping the most
+///   recent tool chatter.
 fn subagent_conversation_transcript(messages: &[RichMessage]) -> String {
     let mut transcript = String::new();
     for message in messages {
@@ -4285,22 +4384,42 @@ fn subagent_conversation_transcript(messages: &[RichMessage]) -> String {
                     ));
                 }
                 ContentBlock::ToolResult(result) => {
-                    transcript.push_str(&format!("[tool_result {}]\n", result.content.trim()));
+                    let content = result.content.trim();
+                    if content.chars().count() > SUBAGENT_COMPACT_TOOL_RESULT_CHARS {
+                        let head: String = content
+                            .chars()
+                            .take(SUBAGENT_COMPACT_TOOL_RESULT_CHARS)
+                            .collect();
+                        transcript.push_str(&format!(
+                            "[tool_result ({chars} chars, truncated) {head}]\n",
+                            chars = content.chars().count()
+                        ));
+                    } else {
+                        transcript.push_str(&format!("[tool_result {content}]\n"));
+                    }
                 }
                 _ => {}
             }
         }
         transcript.push('\n');
     }
-    if transcript.chars().count() > MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS {
-        let truncated: String = transcript
-            .chars()
-            .skip(transcript.chars().count() - MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS)
-            .collect();
-        format!("[earlier transcript truncated]\n\n{truncated}")
-    } else {
-        transcript
+    cap_subagent_compact_transcript(transcript)
+}
+
+/// Hold the child's summarizer transcript to
+/// [`MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS`], keeping its head and tail.
+fn cap_subagent_compact_transcript(transcript: String) -> String {
+    if transcript.chars().count() <= MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS {
+        return transcript;
     }
+    let chars: Vec<char> = transcript.chars().collect();
+    let head_chars = MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS / 4;
+    let tail_chars = MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS - head_chars;
+    let head: String = chars[..head_chars].iter().collect();
+    let tail: String = chars[chars.len() - tail_chars..].iter().collect();
+    format!(
+        "{head}\n\n[middle of the conversation truncated to fit the summarizer's input budget]\n\n{tail}"
+    )
 }
 
 /// The run-loop seed for one resumed child: prior turns (never re-appended to
@@ -4396,6 +4515,69 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn tool_timeout_cancels_only_its_call_and_propagates_run_cancellation() {
+        let run = Arc::new(AtomicBool::new(false));
+        let first = ToolTimeout::new(Duration::from_millis(20), run.clone());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !first.cancelled.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(first.cancelled.load(Ordering::Acquire));
+        assert!(first.finish());
+        assert!(!run.load(Ordering::Acquire));
+        let second = ToolTimeout::new(Duration::from_secs(5), run.clone());
+        assert!(!second.cancelled.load(Ordering::Acquire));
+        run.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !second.cancelled.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(second.cancelled.load(Ordering::Acquire));
+        assert!(
+            !second.finish(),
+            "user cancellation is distinct from a deadline"
+        );
+    }
+
+    #[test]
+    fn subagent_mcp_tool_timeout_returns_a_result_and_continues_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = "mcp__slow__fixture_echo";
+        let (base_url, server) = scripted_server(vec![
+            json!({"content":[{"type":"tool_use","id":"slow-call","name":tool,"input":{"value":"slow"}}],"stop_reason":"tool_use"}),
+            json!({"content":[{"type":"tool_use","id":"next-call","name":"Read","input":{"file_path":"notes.txt"}}],"stop_reason":"tool_use"}),
+            json!({"content":[{"type":"text","text":"recovered"}],"stop_reason":"end_turn"}),
+        ]);
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_stdio_fixture.py");
+        let entries = crate::mcp::parse_server_configs(&json!({"mcpServers":{"slow":{"command":"python","args":[script,"slow_first_tool","slow",dir.path().join("calls.jsonl")]}}})).unwrap();
+        let host = Arc::new(RecordingHost::new("read after timeout"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host.clone(),
+            dir.path().to_path_buf(),
+        )
+        .with_mcp_servers(entries)
+        .with_headers_helper_context(crate::mcp::HeadersHelperContext::non_interactive())
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            tool_timeout: Duration::from_millis(100),
+            max_duration: Some(Duration::from_secs(30)),
+            max_memory_mb: None,
+            ..crate::agent_execution::ResourceLimits::default()
+        });
+        let mut req = request("recover after a slow tool");
+        req.cwd = dir.path().to_path_buf();
+        req.tools = vec![tool.into(), "Read".into()];
+        let outcome = runner.run(&req).unwrap();
+        assert_eq!(outcome.last_assistant_message.as_deref(), Some("recovered"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].contains("tool execution timed out"));
+        assert!(requests[1].contains("slow-call"));
+        assert!(requests[2].contains("read after timeout"));
+        assert_eq!(host.calls.lock().unwrap().len(), 1);
+    }
 
     /// Restores the named environment variables when dropped. The caller holds
     /// [`crate::test_support::process_env_guard`] for the whole scope (the same
@@ -5952,10 +6134,11 @@ mod tests {
     ///
     /// Before this fix the child only compacted reactively, on a prompt-too-long
     /// rejection and exactly once, so a long run that crossed the threshold
-    /// twice died on the second rejection. The threshold is lowered with
-    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, and the first turn reports a large
-    /// `input_tokens` (the parent's `last_input_tokens` analogue) so the second
-    /// iteration decides on a count just over the threshold. The summary is a
+    /// twice died on the second rejection. The working window is pinned with
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to the standard 200k-model threshold,
+    /// and the first turn reports a usage count over it (the parent's
+    /// `last_usage` analogue) so the second iteration compacts before its
+    /// request. The summary is a
     /// SECOND request (the aux provider call), which the scripted server serves;
     /// the third request must then carry the continuation summary in place of
     /// the original large prompt.
@@ -5967,13 +6150,19 @@ mod tests {
             "DISABLE_COMPACT",
             "DISABLE_AUTO_COMPACT",
         ]);
-        // Threshold = 1000 - min(32000,20000) - 13000, clamped: a small window
-        // makes the effective window 0, so any positive token count is over it.
-        // The two disable names are cleared so an unrelated earlier test that
-        // leaked one cannot turn the check off under this one.
+        // A 200k working window gives the standard threshold: 200 000 -
+        // min(32 000, 20 000) - 13 000 = 167 000 tokens. The first response
+        // reports 200 005, while the compacted conversation (summary + the
+        // kept round) is comfortably under it, so the run compacts exactly
+        // once. Pin the window rather than leaving it to the host: a platform
+        // `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000` would otherwise raise the
+        // threshold past the reported count. This value is also what other
+        // concurrent child tests see, i.e. the ordinary 200k-model threshold,
+        // and the two disable names are cleared so an unrelated earlier test
+        // that leaked one cannot turn the check off under this one.
         // SAFETY: process-global mutation serialized by `process_env_guard`.
         unsafe {
-            std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000");
+            std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200000");
             std::env::remove_var("DISABLE_COMPACT");
             std::env::remove_var("DISABLE_AUTO_COMPACT");
         }
@@ -5981,9 +6170,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let large_prompt = "L".repeat(20_000);
         // The first turn MUST carry a tool call, or the loop breaks before the
-        // next iteration and the proactive check never runs. It reports
-        // `input_tokens` far over the (clamped) threshold, which is the child's
-        // `last_input_tokens`. The next iteration therefore compacts before its
+        // next iteration and the proactive check never runs. It reports a usage
+        // count over the 167 000 threshold, which is the child's
+        // `last_usage_tokens`. The next iteration therefore compacts before its
         // request: the aux summary call is served second, then the real answer.
         let (base_url, server) = scripted_server(vec![
             json!({
@@ -5992,7 +6181,7 @@ mod tests {
                     {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "x"}}
                 ],
                 "stop_reason": "tool_use",
-                "usage": {"input_tokens": 50_000, "output_tokens": 5}
+                "usage": {"input_tokens": 200_000, "output_tokens": 5}
             }),
             json!({
                 "content": [{"type": "text", "text": "SUMMARY-OF-EARLIER-TURNS"}],
@@ -6038,6 +6227,339 @@ mod tests {
         assert!(
             !resumed.contains(&large_prompt),
             "the summarized prefix must no longer be re-sent"
+        );
+        // The last round survives whole: its assistant tool_use must still be
+        // in the request, or the kept tool_result is orphaned and the provider
+        // rejects the sequence.
+        assert!(
+            resumed.contains("\"type\":\"tool_use\""),
+            "the post-compaction request must keep the kept round's tool_use:\n{resumed}"
+        );
+    }
+
+    /// The proactive check must count the prompt-cache buckets, not the bare
+    /// `input_tokens` field.
+    ///
+    /// On a cached child session Anthropic reports `input_tokens` as the small
+    /// uncached remainder and puts the context in `cache_read_input_tokens`.
+    /// The old count read only `input_tokens` (10 here), so it never crossed the
+    /// 167 000-token threshold and the run kept re-sending a 200 000-token
+    /// prompt until the provider rejected it. With the full count the child
+    /// compacts BEFORE that request: the summary is the second request and the
+    /// third carries the continuation message.
+    #[test]
+    fn a_cached_child_counts_cache_reads_toward_the_proactive_threshold() {
+        let _serial = crate::test_support::process_env_guard();
+        let _env = EnvRestore::capture(&[
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            "DISABLE_COMPACT",
+            "DISABLE_AUTO_COMPACT",
+        ]);
+        // The standard 200k-model threshold: 200 000 - 20 000 (reserve) -
+        // 13 000 (buffer) = 167 000. Pinning the window keeps a host
+        // `CLAUDE_CODE_MAX_CONTEXT_TOKENS` from raising it.
+        // SAFETY: process-global mutation serialized by `process_env_guard`.
+        unsafe {
+            std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200000");
+            std::env::remove_var("DISABLE_COMPACT");
+            std::env::remove_var("DISABLE_AUTO_COMPACT");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let large_prompt = "P".repeat(20_000);
+        let (base_url, server) = scripted_server(vec![
+            json!({
+                "content": [
+                    {"type": "text", "text": "working"},
+                    {"type": "tool_use", "id": "toolu_cache", "name": "Read", "input": {"file_path": "x"}}
+                ],
+                "stop_reason": "tool_use",
+                // The context is almost entirely a cache read; `input_tokens`
+                // alone would look like ten, while the full count is 200 010 —
+                // over the 167 000 threshold.
+                "usage": {"input_tokens": 5, "cache_read_input_tokens": 200_000, "output_tokens": 5}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "SUMMARY-OF-CACHED-TURNS"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 10}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }),
+        ]);
+        let host = Arc::new(RecordingHost::new("unused"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host,
+            dir.path().to_path_buf(),
+        );
+        let outcome = runner.run(&request(&large_prompt)).unwrap();
+        assert_eq!(outcome.content[0].text, "done");
+
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "a cached 200k context must cross the 167k threshold before the next turn; \
+             seeing two requests means the cache reads were not counted"
+        );
+        assert!(
+            requests[2].contains("SUMMARY-OF-CACHED-TURNS"),
+            "the post-compaction request must carry the summary:\n{}",
+            requests[2]
+        );
+        assert!(
+            !requests[2].contains(&large_prompt),
+            "the summarized prefix must no longer be re-sent"
+        );
+        assert!(
+            requests[2].contains("\"type\":\"tool_use\""),
+            "the kept last round must still carry its tool_use:\n{}",
+            requests[2]
+        );
+    }
+
+    /// A compaction failure is advisory: legacy's `catch` around
+    /// `tryAutoCompact` keeps the turn. The child must send its pending request
+    /// instead of dying on the summarizer's error, and the failure must arm the
+    /// circuit breaker rather than abort the run.
+    #[test]
+    fn a_failed_child_compaction_is_advisory_and_the_turn_still_runs() {
+        let _serial = crate::test_support::process_env_guard();
+        let _env = EnvRestore::capture(&[
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            "DISABLE_COMPACT",
+            "DISABLE_AUTO_COMPACT",
+        ]);
+        // The standard 200k-model threshold (167 000), pinned against a host
+        // `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; the reported usage is over it.
+        // SAFETY: process-global mutation serialized by `process_env_guard`.
+        unsafe {
+            std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200000");
+            std::env::remove_var("DISABLE_COMPACT");
+            std::env::remove_var("DISABLE_AUTO_COMPACT");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = "Q".repeat(2_000);
+        let (base_url, server) = scripted_server(vec![
+            json!({
+                "content": [
+                    {"type": "text", "text": "working"},
+                    {"type": "tool_use", "id": "toolu_fail", "name": "Read", "input": {"file_path": "x"}}
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 200_000, "output_tokens": 5}
+            }),
+            // The aux summarizer returns no text: `ERROR_MESSAGE_NO_SUMMARY`.
+            json!({
+                "content": [{"type": "text", "text": ""}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 0}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "done anyway"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }),
+        ]);
+        let host = Arc::new(RecordingHost::new("unused"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host,
+            dir.path().to_path_buf(),
+        );
+        let outcome = runner.run(&request(&prompt)).unwrap();
+        assert_eq!(
+            outcome.content[0].text, "done anyway",
+            "a failed summary must not end the run"
+        );
+
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "turn, failed summary, then the pending turn"
+        );
+        assert!(
+            requests[1].contains("Your task is to create a detailed summary"),
+            "the second request is the summary attempt"
+        );
+        assert!(
+            requests[2].contains(&prompt),
+            "the uncompacted conversation is re-sent after the failed summary"
+        );
+    }
+
+    /// The child's threshold input is the provider's reported usage PLUS the
+    /// messages appended after it, matching the parent's
+    /// `context_tokens_in_use`; the tool results of the batch are not in the
+    /// previous response's count.
+    #[test]
+    fn subagent_context_tokens_adds_the_unbilled_tail() {
+        let assistant = RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::Text("answered".into())],
+            is_meta: None,
+        };
+        let messages = vec![
+            RichMessage::user("the task"),
+            assistant,
+            RichMessage::user("t".repeat(8_000)),
+        ];
+        let tail = crate::compact::estimate_rich_messages_tokens(&messages[2..]);
+        assert!(tail > 0);
+        assert_eq!(
+            subagent_context_tokens(&messages, Some(1_000)),
+            1_000 + tail,
+            "the reported usage alone describes the PREVIOUS request"
+        );
+        // With no reported usage the whole conversation is estimated, exactly
+        // like the parent's fallback.
+        assert_eq!(
+            subagent_context_tokens(&messages, None),
+            crate::compact::estimate_rich_messages_tokens(&messages)
+        );
+    }
+
+    /// Compaction must split at a round boundary, never between a `tool_use`
+    /// and the `tool_result` that answers it.
+    ///
+    /// The previous split forced at least two summarized messages
+    /// (`.max(2)`). On a child that had completed one round it summarized the
+    /// initial prompt AND the assistant `tool_use`, keeping only the trailing
+    /// `tool_result`: the request after compaction was `[summary, tool_result]`
+    /// with no matching `tool_use`, which the provider rejects.
+    #[test]
+    fn child_compaction_split_keeps_tool_use_and_result_together() {
+        let assistant = |id: &str, text: &str| RichMessage {
+            role: "assistant".into(),
+            content: vec![
+                ContentBlock::Text(text.into()),
+                ContentBlock::ToolUse(ToolCall {
+                    id: id.into(),
+                    name: "Read".into(),
+                    input: json!({"file_path": "x"}),
+                }),
+            ],
+            is_meta: None,
+        };
+        let results = |id: &str| RichMessage::tool_results([ToolResult::success(id, "recorded")]);
+        let assert_paired = |kept: &[RichMessage]| {
+            for (index, message) in kept.iter().enumerate() {
+                for block in &message.content {
+                    let ContentBlock::ToolResult(result) = block else {
+                        continue;
+                    };
+                    let paired = kept[..index].iter().any(|earlier| {
+                        earlier.content.iter().any(|block| {
+                            matches!(block, ContentBlock::ToolUse(call) if call.id == result.id)
+                        })
+                    });
+                    assert!(
+                        paired,
+                        "kept tool_result {} has no kept tool_use",
+                        result.id
+                    );
+                }
+            }
+        };
+
+        // One completed round: only the prompt is summarized.
+        let conversation = vec![
+            RichMessage::user("task"),
+            assistant("toolu_1", "first"),
+            results("toolu_1"),
+        ];
+        let prefix_end = subagent_compact_prefix_end(&conversation).expect("two rounds");
+        assert_eq!(prefix_end, 1, "the last round starts at its assistant turn");
+        assert_paired(&conversation[prefix_end..]);
+
+        // Two completed rounds: the newest one survives whole.
+        let conversation = vec![
+            RichMessage::user("task"),
+            assistant("toolu_1", "first"),
+            results("toolu_1"),
+            assistant("toolu_2", "second"),
+            results("toolu_2"),
+        ];
+        let prefix_end = subagent_compact_prefix_end(&conversation).expect("two rounds");
+        assert_eq!(prefix_end, 3);
+        assert_paired(&conversation[prefix_end..]);
+        assert!(
+            !conversation[prefix_end..].iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(block, ContentBlock::ToolResult(result) if result.id == "toolu_1")
+                })
+            }),
+            "the summarized round's results must not survive it"
+        );
+
+        // A single message has no round to keep.
+        assert_eq!(
+            subagent_compact_prefix_end(&[RichMessage::user("task")]),
+            None
+        );
+    }
+
+    /// The child summarizer sees the START of the conversation (the task, the
+    /// constraints, the first file paths) as well as the end, and one large
+    /// tool result cannot consume its whole budget.
+    #[test]
+    fn child_compact_transcript_keeps_the_task_and_caps_each_tool_result() {
+        let mut messages = vec![RichMessage::user("ORIGINAL TASK: fix the parser")];
+        messages.push(RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::Text("working".into())],
+            is_meta: None,
+        });
+        // One huge result: capped, so it cannot crowd out everything else.
+        messages.push(RichMessage::tool_results([ToolResult::success(
+            "toolu_big",
+            "z".repeat(500_000),
+        )]));
+        // Enough moderate results to push the transcript past the cap.
+        for index in 0..80 {
+            messages.push(RichMessage::tool_results([ToolResult::success(
+                format!("toolu_{index}"),
+                format!("RESULT-{index} {}", "r".repeat(4_000)),
+            )]));
+        }
+        messages.push(RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::Text("FINAL NOTE: parser fixed".into())],
+            is_meta: None,
+        });
+
+        let transcript = subagent_conversation_transcript(&messages);
+        assert!(
+            transcript.contains("ORIGINAL TASK: fix the parser"),
+            "the head of the conversation must reach the summarizer"
+        );
+        assert!(
+            transcript.contains("FINAL NOTE: parser fixed"),
+            "the tail must reach the summarizer"
+        );
+        assert!(
+            !transcript.contains(&"z".repeat(SUBAGENT_COMPACT_TOOL_RESULT_CHARS + 1)),
+            "a single tool result must be capped at \
+             {SUBAGENT_COMPACT_TOOL_RESULT_CHARS} chars"
+        );
+        assert!(
+            transcript.contains("(500000 chars, truncated)"),
+            "the capped result still reports its real size"
+        );
+        assert!(
+            transcript.chars().count() <= MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS + 200,
+            "the transcript must stay inside its budget; got {} chars",
+            transcript.chars().count()
+        );
+        assert!(
+            transcript.contains("[middle of the conversation truncated"),
+            "a capped transcript names the dropped middle"
         );
     }
 

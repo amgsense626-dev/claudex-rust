@@ -1,145 +1,82 @@
 #!/usr/bin/env python3
-"""
-Performance regression detection script.
+"""Compare named Criterion baselines; missing or invalid samples fail the check."""
 
-Compares Criterion benchmark results between two baselines and reports
-whether there are performance regressions exceeding the threshold.
-
-Usage:
-    python check_regression.py <baseline1> <baseline2> <threshold_percent>
-
-Example:
-    python check_regression.py main pr 10
-    # Compares main baseline against pr baseline, fails if >10% slower
-"""
-
+import argparse
 import json
-import sys
+import math
 from pathlib import Path
-from typing import Dict, List, Tuple
+import sys
 
 CRITERION_DIR = Path("target/criterion")
 REGRESSION_REPORT = Path("regression-report.md")
 
-def load_criterion_results(baseline: str) -> Dict[str, float]:
-    """Load Criterion benchmark results from baseline."""
-    baseline_file = CRITERION_DIR / baseline / "base" / "estimates.json"
 
-    if not baseline_file.exists():
-        print(f"⚠️  Baseline file not found: {baseline_file}")
-        return {}
-
-    with open(baseline_file) as f:
-        data = json.load(f)
-
-    # Extract mean execution time in nanoseconds
+def load_criterion_results(baseline: str, root: Path = None) -> dict[str, float]:
+    root = Path(root) if root is not None else CRITERION_DIR
+    if not baseline or Path(baseline).name != baseline or baseline in (".", ".."):
+        raise ValueError("baseline must be a directory name")
     results = {}
-    for bench_name, bench_data in data.items():
-        if "mean" in bench_data and "point_estimate" in bench_data["mean"]:
-            results[bench_name] = bench_data["mean"]["point_estimate"]
-
+    for estimates in sorted(root.rglob("estimates.json")):
+        if estimates.parent.name != baseline:
+            continue
+        benchmark = estimates.parent.parent.relative_to(root).as_posix()
+        if benchmark == ".":
+            continue
+        try:
+            data = json.loads(estimates.read_text(encoding="utf-8"))
+            mean = data["mean"]["point_estimate"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise ValueError(f"invalid Criterion estimate {estimates}: {error}") from error
+        if type(mean) not in (int, float) or not math.isfinite(mean) or mean <= 0:
+            raise ValueError(f"invalid mean for {benchmark}: {mean!r}")
+        results[benchmark] = float(mean)
+    if not results:
+        raise ValueError(f"no Criterion samples for baseline {baseline!r} under {root}")
     return results
 
-def calculate_regression(baseline_results: Dict[str, float],
-                        current_results: Dict[str, float]) -> Tuple[List[Tuple[str, float]], bool]:
-    """
-    Calculate performance regressions.
 
-    Returns:
-        (list of regressions, has_critical_regression)
-    """
-    regressions = []
-    has_critical = False
+def calculate_regression(baseline_results: dict[str, float], current_results: dict[str, float]):
+    missing = sorted(baseline_results.keys() - current_results.keys())
+    if missing:
+        raise ValueError("current baseline is missing benchmarks: " + ", ".join(missing))
+    changes = [(name, (current_results[name] - previous) / previous * 100)
+               for name, previous in baseline_results.items()]
+    return sorted(changes, key=lambda item: item[1], reverse=True)
 
-    for bench_name, baseline_time in baseline_results.items():
-        if bench_name not in current_results:
-            continue
 
-        current_time = current_results[bench_name]
-        percent_change = ((current_time - baseline_time) / baseline_time) * 100
+def generate_report(baseline: str, current: str, threshold: float, changes) -> str:
+    critical = [(name, percent) for name, percent in changes if percent > threshold]
+    lines = ["## Performance regression analysis", "",
+             f"Comparison: `{baseline}` -> `{current}`; threshold: {threshold:g}%", "",
+             "FAILED: regression exceeded threshold." if critical else "PASSED: all compared samples are within threshold.",
+             "", "| Benchmark | Change |", "| --- | ---: |"]
+    lines.extend(f"| {name} | {percent:+.2f}% |" for name, percent in changes)
+    return "\n".join(lines) + "\n"
 
-        if percent_change > 0:  # Regression
-            regressions.append((bench_name, percent_change))
 
-    regressions.sort(key=lambda x: x[1], reverse=True)
-    return regressions, has_critical
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline")
+    parser.add_argument("current")
+    parser.add_argument("threshold_percent", type=float)
+    parser.add_argument("--criterion-dir", type=Path, default=CRITERION_DIR)
+    parser.add_argument("--report", type=Path, default=REGRESSION_REPORT)
+    args = parser.parse_args(argv)
+    try:
+        if not math.isfinite(args.threshold_percent) or args.threshold_percent < 0:
+            raise ValueError("threshold must be a finite, nonnegative percentage")
+        previous = load_criterion_results(args.baseline, args.criterion_dir)
+        current = load_criterion_results(args.current, args.criterion_dir)
+        changes = calculate_regression(previous, current)
+        report = generate_report(args.baseline, args.current, args.threshold_percent, changes)
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(report, encoding="utf-8")
+        print(report)
+        return int(any(percent > args.threshold_percent for _, percent in changes))
+    except (OSError, ValueError) as error:
+        print(f"Performance comparison failed: {error}", file=sys.stderr)
+        return 2
 
-def generate_report(baseline: str, current: str, threshold: float,
-                   regressions: List[Tuple[str, float]]) -> str:
-    """Generate markdown report of regression analysis."""
-    report = []
-    report.append("## 📊 Performance Regression Analysis\n")
-    report.append(f"**Comparison**: `{baseline}` vs `{current}`  ")
-    report.append(f"**Threshold**: {threshold}%\n")
-
-    if not regressions:
-        report.append("### ✅ Result: No Regressions Detected\n")
-        return "\n".join(report)
-
-    critical = [r for r in regressions if r[1] > threshold]
-    warnings = [r for r in regressions if 0 < r[1] <= threshold]
-
-    if critical:
-        report.append("### ❌ Critical Regressions Found\n")
-        report.append("| Benchmark | Change |")
-        report.append("|-----------|--------|")
-        for name, change in critical:
-            report.append(f"| {name} | +{change:.2f}% |")
-        report.append("")
-
-    if warnings:
-        report.append("### ⚠️  Performance Degradation (Within Threshold)\n")
-        report.append("| Benchmark | Change |")
-        report.append("|-----------|--------|")
-        for name, change in warnings:
-            report.append(f"| {name} | +{change:.2f}% |")
-        report.append("")
-
-    if critical:
-        report.append(f"**Action**: Performance regression detected. " +
-                     f"Investigate {len(critical)} critical regressions.")
-    else:
-        report.append("**Action**: Performance within acceptable range.")
-
-    return "\n".join(report)
-
-def main():
-    if len(sys.argv) != 4:
-        print("Usage: check_regression.py <baseline1> <baseline2> <threshold_percent>")
-        sys.exit(1)
-
-    baseline = sys.argv[1]
-    current = sys.argv[2]
-    threshold = float(sys.argv[3])
-
-    print(f"Loading benchmark results...")
-    baseline_results = load_criterion_results(baseline)
-    current_results = load_criterion_results(current)
-
-    if not baseline_results or not current_results:
-        print("⚠️  Could not load benchmark results")
-        sys.exit(0)  # Don't fail CI if we can't load results
-
-    print(f"Baseline ({baseline}): {len(baseline_results)} benchmarks")
-    print(f"Current ({current}): {len(current_results)} benchmarks")
-
-    regressions, has_critical = calculate_regression(baseline_results, current_results)
-
-    # Generate report
-    report = generate_report(baseline, current, threshold, regressions)
-    with open(REGRESSION_REPORT, 'w') as f:
-        f.write(report)
-
-    print(report)
-
-    # Check for critical regressions
-    critical = [r for r in regressions if r[1] > threshold]
-    if critical:
-        print(f"\n❌ Found {len(critical)} critical performance regressions")
-        sys.exit(1)
-
-    print("\n✅ Performance regression check passed")
-    sys.exit(0)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

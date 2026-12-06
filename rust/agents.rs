@@ -3846,6 +3846,23 @@ fn start_subagent(
         bail!("subagents cannot spawn other subagents");
     }
     let mut request = build_subagent_request(definition, input, options, &agent_id);
+    // Legacy assembles a child prompt as `agent body + CLAUDE.md` and then runs
+    // `enhanceSystemPromptWithEnvDetails` over it, so every agent except the
+    // ones that set `omitClaudeMd` (Explore/Plan) starts with the project rules
+    // the parent conversation already loaded. This is the one place a child
+    // request is assembled — the inline run, the background executor and a
+    // resume all come through here — so the append belongs here rather than in
+    // the runner, which never sees the parent's settings homes.
+    if !definition.omit_claude_md
+        && let Some(instructions) = crate::tools::child_instruction_block(definition, &request.cwd)
+    {
+        request.system_prompt = format!(
+            "{instructions}
+
+{}",
+            request.system_prompt
+        );
+    }
 
     // SubagentStart hooks may add context before the agent's first turn.
     if let Some(hooks) = hooks

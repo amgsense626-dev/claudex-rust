@@ -39,7 +39,15 @@ impl ResourceLimits {
         Self {
             max_turns: Some(100),
             max_tool_calls: Some(500),
-            max_input_tokens: Some(400_000),
+            // The model's context window supplies its own input ceiling, and
+            // auto-compaction is the mechanism that keeps a run under it. A
+            // fixed 400k cap here was below a 1M deployment's real window, so
+            // an OpenAI-compatible gateway (which reports the WHOLE prompt as
+            // `input_tokens`) failed a healthy child on its first request past
+            // 400k — "Maximum input tokens exceeded" — instead of letting it
+            // use the window it was given. Callers can still set an explicit
+            // cap.
+            max_input_tokens: None,
             // The selected model request supplies its own output ceiling.
             // A second fixed limit here can discard a valid high-effort reply
             // before its tool calls run. Callers can still set an explicit cap.
@@ -845,6 +853,38 @@ mod tests {
         assert!(strict.max_turns.unwrap() < default.max_turns.unwrap());
     }
 
+    /// The production default must not cap a request below the model's own
+    /// context window.
+    ///
+    /// A fixed 400k input cap killed a healthy child on a 1M-window deployment:
+    /// an OpenAI-compatible wire reports the whole prompt as `input_tokens`, so
+    /// the first turn past 400k became "Maximum input tokens exceeded" instead
+    /// of a normal turn. The model window (plus auto-compaction) is the real
+    /// bound; callers that want a per-request cap still set one explicitly.
+    #[test]
+    fn the_default_limits_do_not_cap_a_large_context_request() {
+        assert_eq!(ResourceLimits::default().max_input_tokens, None);
+        // An explicit cap is still enforced, so the limit itself is untouched.
+        assert_eq!(ResourceLimits::strict().max_input_tokens, Some(100_000));
+
+        let mut context = AgentExecutionContext::new(
+            "agent-big".to_string(),
+            "general-purpose".to_string(),
+            "session-big".to_string(),
+            ResourceLimits::default(),
+        );
+        context.record_turn(800_000, 1_000);
+        let check = context.check_limits().unwrap();
+        assert!(
+            !check
+                .critical_violations
+                .iter()
+                .any(|violation| matches!(violation, ResourceLimitExceeded::MaxInputTokens { .. })),
+            "an 800k-token turn must not be a critical violation: {:?}",
+            check.critical_violations
+        );
+    }
+
     #[test]
     fn validate_rejects_a_zero_turn_cap_before_the_first_turn() {
         let limits = ResourceLimits {
@@ -1073,7 +1113,10 @@ mod tests {
             "Agent resource limit exceeded: output tokens (used 20000 of 16000 allowed)"
         );
 
-        // Same rule for the prompt side.
+        // Same rule for the prompt side. The default carries NO input cap —
+        // the model's context window is the real bound, and a fixed 400k cap
+        // sits below a 1M deployment's window — so the per-response rule is
+        // exercised through an explicit bound here.
         let mut ctx = AgentExecutionContext::new(
             "agent2".to_string(),
             "general-purpose".to_string(),
@@ -1085,13 +1128,26 @@ mod tests {
                 ..ResourceLimits::default()
             },
         );
+        assert_eq!(ctx.limits.max_input_tokens, None);
         for _ in 0..5 {
             ctx.record_turn(30_000, 10);
         }
         assert!(ctx.usage.input_tokens > 100_000);
         assert!(ctx.check_limits().unwrap().critical_violations.is_empty());
         ctx.record_turn(400_001, 10);
-        assert!(!ctx.check_limits().unwrap().critical_violations.is_empty());
+        assert!(
+            ctx.check_limits().unwrap().critical_violations.is_empty(),
+            "the default must not cap the prompt below the model window"
+        );
+        ctx.limits.max_input_tokens = Some(400_000);
+        assert!(
+            ctx.check_limits()
+                .unwrap()
+                .critical_violations
+                .iter()
+                .any(|violation| matches!(violation, ResourceLimitExceeded::MaxInputTokens { .. })),
+            "an explicit input cap still bounds one response"
+        );
     }
 
     #[test]

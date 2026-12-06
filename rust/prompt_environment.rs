@@ -9,8 +9,8 @@ use std::{
 use regex::Regex;
 
 const MODEL_FAMILY_DESCRIPTION: &str = "The most recent Claude model family is Claude 4.5/4.6. Model IDs \u{2014} Opus 4.6: 'claude-opus-4-6', Sonnet 4.6: 'claude-sonnet-4-6', Haiku 4.5: 'claude-haiku-4-5-20251001'. When building AI applications, default to the latest and most capable Claude models.";
-const PRODUCT_DESCRIPTION: &str = "Claude Code is available as a CLI in the terminal, desktop app (Mac/Windows), web app (claude.ai/code), and IDE extensions (VS Code, JetBrains).";
-const FAST_MODE_DESCRIPTION: &str = "Fast mode for Claude Code uses the same Claude Opus 4.6 model with faster output. It does NOT switch to a different model. It can be toggled with /fast.";
+const PRODUCT_DESCRIPTION: &str = "CodeNess is an independent AI coding agent implemented in Rust and available as a terminal CLI.";
+const FAST_MODE_DESCRIPTION: &str = "Fast mode availability in CodeNess depends on the selected model, provider, and account. Use /fast on or /fast off when available.";
 const WORKTREE_DESCRIPTION: &str = "This is a git worktree \u{2014} an isolated copy of the repository. Run all commands from this directory. Do NOT `cd` to the original repository root.";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,6 +29,25 @@ pub struct PromptModelInfo {
     pub undercover: bool,
     /// Preserve settings object order: the source returns the first exact match.
     pub model_overrides: Vec<(String, String)>,
+}
+
+/// Model-facing spelling of a path.
+///
+/// `Workspace::new` (and therefore every subagent `cwd`) canonicalizes to the
+/// Windows verbatim form `\\?\E:\...`. Legacy's `getCwd()` returns the plain
+/// drive-letter path, and the Bash tool resolves plain paths, so a verbatim
+/// prefix reaches the model only as noise: the child copies it into commands
+/// and its final report, where it is not the spelling the user or the shell
+/// uses. Strip it the same way the memory-file loader already does.
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest.to_owned();
+    }
+    text.into_owned()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -82,10 +101,10 @@ impl PromptEnvironmentInput {
             (None, None)
         };
         Ok(Self {
-            cwd: cwd.to_string_lossy().into_owned(),
+            cwd: display_path(cwd),
             additional_working_directories: additional_working_directories
                 .iter()
-                .map(|path| path.to_string_lossy().into_owned())
+                .map(|path| display_path(path))
                 .collect(),
             is_git,
             is_worktree,
@@ -582,6 +601,16 @@ mod tests {
     }
 
     #[test]
+    fn simple_environment_identifies_codeness_without_claiming_other_clients() {
+        let environment = compute_simple_env_info(&input());
+        assert!(environment.contains("CodeNess is an independent AI coding agent"));
+        assert!(environment.contains("/fast on or /fast off when available"));
+        assert!(!environment.contains("Claude Code"));
+        assert!(!environment.contains("claude.ai/code"));
+        assert!(!environment.contains("IDE extensions"));
+    }
+
+    #[test]
     fn agent_environment_matches_source_exact_xml_and_cutoff_spacing() {
         assert_eq!(
             compute_env_info(&input()),
@@ -889,6 +918,22 @@ mod tests {
         fs::create_dir(root.path().join("repo/.git")).unwrap();
         assert!(directory_is_git_repo(&cwd));
         assert!(!directory_is_git_repo(&cwd.join("../..")));
+    }
+
+    #[test]
+    fn verbatim_windows_prefixes_are_stripped_from_model_facing_paths() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\E:\repo\proj")),
+            r"E:\repo\proj"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\proj")),
+            r"\\server\share\proj"
+        );
+        assert_eq!(
+            display_path(Path::new("/fixture/project")),
+            "/fixture/project"
+        );
     }
 
     #[test]

@@ -505,12 +505,18 @@ impl DiffDialogState {
             }
         }
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            if self.view == View::List {
-                "↑/↓ select · Enter view · Esc close"
+        let footer = if self.view == View::List {
+            let full = "↑/↓ select · Enter view · Esc close";
+            if Span::raw(full).width() + 2 <= usize::from(width) {
+                full
             } else {
-                "← back · Esc close"
-            },
+                "↑↓ · Enter · Esc"
+            }
+        } else {
+            "← back · Esc close"
+        };
+        lines.push(Line::from(Span::styled(
+            footer,
             subtle.add_modifier(Modifier::ITALIC),
         )));
         let indented = lines

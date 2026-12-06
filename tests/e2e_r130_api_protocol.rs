@@ -56,6 +56,8 @@ use std::{
 
 use serde_json::{Value, json};
 
+mod support;
+
 // ---------------------------------------------------------------------------
 // Loopback fixture
 // ---------------------------------------------------------------------------
@@ -324,6 +326,9 @@ fn cli_with_format(run: Run<'_>, format: &str) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(run.work)
+        .env("TEMP", run.work)
+        .env("TMP", run.work)
+        .env("TMPDIR", run.work)
         .env("CODENESS_CONFIG_DIR", run.config)
         .env("CODENESS_API_KEY", "r130-apiverify-fixture-key")
         .env("ANTHROPIC_API_KEY", "r130-apiverify-fixture-key")
@@ -644,8 +649,8 @@ fn effort_exchange<'a>(
     vars: &[(&'a str, &'a str)],
     replies: Vec<Reply>,
 ) -> (Output, Vec<Captured>) {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let (url, stop, rx, server) = mock(replies);
     let home = work.path().to_str().unwrap();
     let legacy = config.path().join("legacy");
@@ -771,7 +776,7 @@ fn effort_wire_anthropic_off_beats_levels_but_preserves_the_task_budget() {
 }
 
 #[test]
-fn effort_wire_budget_uses_the_final_limit_and_env_precedes_the_cli() {
+fn effort_wire_budget_uses_the_final_limit_and_explicit_cli_precedence() {
     let vars = [
         ("MAX_THINKING_TOKENS", "+3000tail"),
         ("CLAUDE_CODE_EFFORT_LEVEL", "medium"),
@@ -818,10 +823,33 @@ fn effort_wire_budget_uses_the_final_limit_and_env_precedes_the_cli() {
         ok_chat("effort receipt"),
     );
     assert_eq!(
-        body["thinking_budget"], 3000,
-        "environment decimal prefix takes precedence over CLI 4000"
+        body["thinking_budget"], 4000,
+        "an explicit CLI budget must override the environment fallback"
     );
+    let env_flags = ["--model", "claude-sonnet-4-6", "--effort", "low"];
+    let body = effort_body(
+        Protocol::OpenAi,
+        &env_flags,
+        &vars[..2],
+        "/v1/chat/completions",
+        ok_chat("effort receipt"),
+    );
+    assert_eq!(body["enable_thinking"], true);
+    assert_eq!(
+        body["thinking_budget"], 3000,
+        "without a CLI budget, the environment decimal prefix must reach the wire"
+    );
+    assert_eq!(body["reasoning_effort"], "medium");
     for raw in ["0", "-1", "not-a-number"] {
+        let body = effort_body(
+            Protocol::OpenAi,
+            &env_flags,
+            &[("MAX_THINKING_TOKENS", raw)],
+            "/v1/chat/completions",
+            ok_chat("effort receipt"),
+        );
+        assert_eq!(body["enable_thinking"], false, "env budget: {raw}");
+        assert!(body.get("thinking_budget").is_none() && body.get("reasoning_effort").is_none());
         let body = effort_body(
             Protocol::OpenAi,
             &flags,
@@ -829,8 +857,9 @@ fn effort_wire_budget_uses_the_final_limit_and_env_precedes_the_cli() {
             "/v1/chat/completions",
             ok_chat("effort receipt"),
         );
-        assert_eq!(body["enable_thinking"], false, "env budget: {raw}");
-        assert!(body.get("thinking_budget").is_none() && body.get("reasoning_effort").is_none());
+        assert_eq!(body["enable_thinking"], true, "env budget: {raw}");
+        assert_eq!(body["thinking_budget"], 4000, "env budget: {raw}");
+        assert_eq!(body["reasoning_effort"], "low", "env budget: {raw}");
     }
 
     let body = effort_body(
@@ -868,7 +897,8 @@ fn effort_wire_openai_standard_chat_and_responses_do_not_send_gateway_parameters
             chat.get("reasoning_effort").and_then(Value::as_str),
             expected
         );
-        assert_eq!(chat["max_completion_tokens"], 8192);
+        let cap = if effort == "max" { 32_768 } else { 8192 };
+        assert_eq!(chat["max_completion_tokens"], cap);
         for key in [
             "max_tokens",
             "enable_thinking",
@@ -881,6 +911,13 @@ fn effort_wire_openai_standard_chat_and_responses_do_not_send_gateway_parameters
                 "unexpected standard Chat field: {key}"
             );
         }
+    }
+    for (effort, expected) in [
+        ("low", Some("low")),
+        ("auto", None),
+        ("none", None),
+        ("max", Some("high")),
+    ] {
         let response = json!({"id":"resp-effort", "status":"completed", "output":[{"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"effort receipt"}]}]});
         let body = effort_body(
             Protocol::OpenAi,
@@ -900,7 +937,19 @@ fn effort_wire_openai_standard_chat_and_responses_do_not_send_gateway_parameters
             body.pointer("/reasoning/effort").and_then(Value::as_str),
             expected
         );
-        assert_eq!(body["max_output_tokens"], 8192);
+        match expected {
+            Some(level) => assert_eq!(
+                body["reasoning"],
+                json!({"effort":level,"summary":"auto"}),
+                "effort: {effort}"
+            ),
+            None => assert!(
+                body.get("reasoning").is_none(),
+                "effort {effort} must omit the entire reasoning object: {body}"
+            ),
+        }
+        let cap = if effort == "max" { 32_768 } else { 8192 };
+        assert_eq!(body["max_output_tokens"], cap);
         assert!(
             body.get("reasoning_effort").is_none()
                 && body.get("enable_thinking").is_none()
@@ -1005,7 +1054,7 @@ fn effort_wire_anthropic_agent_off_is_scoped_to_the_child_request() {
 
 #[test]
 fn child_output_within_the_requested_ceiling_executes_write_once() {
-    let dest = tempfile::tempdir().unwrap();
+    let dest = support::tempdir();
     let path = dest.path().join("index.html");
     let page = "<title>Child output completed</title>\n";
     let tool = |id: &str, name: &str, args: Value, usage: u64| {
@@ -1248,6 +1297,72 @@ fn effort_wire_overflow_retry_shrinks_the_budget_below_its_new_output_cap() {
     }
 }
 
+/// An OpenAI-compatible 400 can reject the output allowance and publish the
+/// context window in the same sentence. The output parser's fixed 8k fallback
+/// is still larger than the window leaves, and the second rejection would
+/// terminate because the one lowering is already spent. The retry must instead
+/// use the smaller remaining-window cap and succeed.
+#[test]
+fn output_cap_rejection_bounded_by_context_overflow_retries_at_the_window() {
+    let error = Reply::error(
+        400,
+        "invalid_request_error",
+        "max_tokens is too large: 32768. This model's maximum context length is 20000 tokens. However, your messages resulted in 15000 tokens.",
+    );
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &["--effort", "high", "--thinking", "adaptive"],
+        &[("CODENESS_MAX_RETRIES", "1")],
+        vec![error, Reply::json(ok_chat("bounded receipt").to_string())],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(result_text(&output), "bounded receipt");
+    assert_eq!(requests.len(), 2, "the combined 400 must retry once");
+    assert_eq!(requests[0].body["max_tokens"], 32_768);
+    // 20000 - 15000 input - 1000 safety buffer: the largest cap that fits.
+    assert_eq!(requests[1].body["max_tokens"], 4_000);
+    assert!(
+        requests[1].body["max_tokens"].as_u64().unwrap() < 8192,
+        "the retry must not stop at the fixed 8k fallback"
+    );
+}
+
+/// A known non-reasoning model drops `reasoning_effort` from the wire body,
+/// but its cap was chosen from the requested effort. Recovery must compare the
+/// rejected cap with that client choice, not with an effort recomputed from a
+/// body that no longer carries the level.
+#[test]
+fn output_cap_rejection_lowers_the_cap_chosen_for_a_stripped_effort_field() {
+    let error = Reply::error(
+        400,
+        "invalid_request_error",
+        "max_tokens is too large: 32768. This model supports at most 8192 completion tokens, whereas you provided 32768.",
+    );
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &[
+            "--model",
+            "gpt-4o",
+            "--effort",
+            "high",
+            "--thinking",
+            "adaptive",
+        ],
+        &[("CODENESS_MAX_RETRIES", "1")],
+        vec![error, Reply::json(ok_chat("lowered receipt").to_string())],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(result_text(&output), "lowered receipt");
+    assert_eq!(requests.len(), 2, "the too-large 400 must retry once");
+    assert_eq!(requests[0].body["max_tokens"], 32_768);
+    assert!(
+        requests[0].body.get("reasoning_effort").is_none(),
+        "gpt-4o must not receive an effort field: {}",
+        requests[0].body
+    );
+    assert_eq!(requests[1].body["max_tokens"], 8_192);
+}
+
 fn reasoning_only_gateway_error(cap: u32) -> Reply {
     let message = format!(
         "小浣熊 Raccoon: an empty reply (the model answered nothing; try again) — cut at its length, the whole output spent on reasoning (the request's limit was {cap} tokens: raise max_tokens in the agent, or ask for less reasoning)"
@@ -1276,7 +1391,7 @@ fn write_page_exchange(
     streaming: bool,
     replies: Vec<Reply>,
 ) -> (Output, Vec<Captured>) {
-    let config = tempfile::tempdir().unwrap();
+    let config = support::tempdir();
     let legacy = config.path().join("legacy");
     let (url, stop, rx, server) = mock(replies);
     let output = cli(Run {
@@ -1318,7 +1433,7 @@ fn write_page_exchange(
 
 #[test]
 fn gateway_reasoning_502_after_write_retries_only_the_model_request() {
-    let work = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
     let page = "<!doctype html><title>Completed write</title>";
     let args = json!({"file_path":"index.html","content":page}).to_string();
     let call_id = "write-once";
@@ -1327,7 +1442,7 @@ fn gateway_reasoning_502_after_write_retries_only_the_model_request() {
         true,
         vec![
             Reply::sse(chat_tool_stream("page", &[(call_id, "Write", &[&args])])),
-            reasoning_only_gateway_error(8192),
+            reasoning_only_gateway_error(32_768),
             reasoning_gateway_catalog(),
             Reply::sse(chat_text_stream("receipt", &["Write confirmed."], "stop")),
         ],
@@ -1364,7 +1479,7 @@ fn gateway_reasoning_502_after_write_retries_only_the_model_request() {
     assert!(requests[2].body.is_null());
     let original = &requests[1].body;
     let retry = &requests[3].body;
-    assert_eq!(original["max_tokens"], 8192);
+    assert_eq!(original["max_tokens"], 32_768);
     assert_eq!(original["reasoning_effort"], "high");
     assert!(
         original["messages"]
@@ -1373,7 +1488,7 @@ fn gateway_reasoning_502_after_write_retries_only_the_model_request() {
             .iter()
             .any(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
     );
-    assert_eq!(retry["max_tokens"], 64_000);
+    assert_eq!(retry["max_tokens"], 65_536);
     let mut expected = original.clone();
     expected["max_tokens"] = retry["max_tokens"].clone();
     assert_eq!(retry, &expected);
@@ -1381,7 +1496,7 @@ fn gateway_reasoning_502_after_write_retries_only_the_model_request() {
 
 #[test]
 fn gateway_reasoning_502_learns_the_larger_cap_for_the_next_tool_round() {
-    let work = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
     let page = "<!doctype html><title>Complete page</title>";
     let call_id = "write-page";
     let tool_reply = json!({"choices":[{
@@ -1394,7 +1509,7 @@ fn gateway_reasoning_502_learns_the_larger_cap_for_the_next_tool_round() {
         work.path(),
         false,
         vec![
-            reasoning_only_gateway_error(8192),
+            reasoning_only_gateway_error(32_768),
             reasoning_gateway_catalog(),
             Reply::json(tool_reply.to_string()),
             Reply::json(ok_chat("The page is ready.").to_string()),
@@ -1408,10 +1523,13 @@ fn gateway_reasoning_502_learns_the_larger_cap_for_the_next_tool_round() {
     );
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[1].request_line, "GET /v1/models HTTP/1.1");
-    assert_eq!(requests[0].body["max_tokens"], 8192);
+    assert_eq!(requests[0].body["max_tokens"], 32_768);
     assert_eq!(requests[0].body["messages"], requests[2].body["messages"]);
+    // The retry runs on the raised override; the next turn is rebuilt from the
+    // discovered 128k ceiling and the catalogue's high-effort upper bound.
+    assert_eq!(requests[2].body["max_tokens"], 65_536);
+    assert_eq!(requests[3].body["max_tokens"], 64_000);
     for request in &requests[2..] {
-        assert_eq!(request.body["max_tokens"], 64_000);
         assert_eq!(request.body["reasoning_effort"], "high");
     }
     assert!(
@@ -1427,7 +1545,7 @@ fn gateway_reasoning_502_learns_the_larger_cap_for_the_next_tool_round() {
 fn gateway_reasoning_502_repeats_only_once_and_reports_the_last_limit() {
     let (output, requests) = effort_exchange(
         Protocol::OpenAi,
-        &["--effort", "high", "--thinking", "adaptive"],
+        &["--effort", "low", "--thinking", "adaptive"],
         &[("CODENESS_MAX_RETRIES", "3")],
         vec![
             reasoning_only_gateway_error(8192),
@@ -1451,6 +1569,41 @@ fn gateway_reasoning_502_repeats_only_once_and_reports_the_last_limit() {
         message.contains("reasoning") && message.contains("16384"),
         "{message}"
     );
+}
+
+/// The adaptive 16k/32k guesses are not the 8k compat default, so the old
+/// no-catalogue recovery refused to raise them after a reasoning-exhausted
+/// 502. One bounded doubling is still safe when `/models` publishes no output
+/// ceiling; the raised cap must be what the retry sends.
+#[test]
+fn gateway_reasoning_502_doubles_adaptive_caps_without_a_published_output_limit() {
+    for (effort, original, raised) in [
+        ("medium", 16_384u32, 32_768u32),
+        ("high", 32_768u32, 65_536u32),
+    ] {
+        let (output, requests) = effort_exchange(
+            Protocol::OpenAi,
+            &["--effort", effort, "--thinking", "adaptive"],
+            &[("CODENESS_MAX_RETRIES", "1")],
+            vec![
+                reasoning_only_gateway_error(original),
+                Reply::json(
+                    json!({"data":[{
+                        "id": Protocol::OpenAi.model(),
+                        "context_length": 1_000_000
+                    }]})
+                    .to_string(),
+                ),
+                Reply::json(ok_chat("raised receipt").to_string()),
+            ],
+        );
+        assert!(output.status.success(), "{effort}: {}", describe(&output));
+        assert_eq!(result_text(&output), "raised receipt", "{effort}");
+        assert_eq!(requests.len(), 3, "{effort}: the 502 must retry once");
+        assert_eq!(requests[1].request_line, "GET /v1/models HTTP/1.1");
+        assert_eq!(requests[0].body["max_tokens"], original, "{effort}");
+        assert_eq!(requests[2].body["max_tokens"], raised, "{effort}");
+    }
 }
 
 #[test]
@@ -1478,7 +1631,7 @@ fn gateway_reasoning_502_preserves_an_explicit_or_context_limited_ceiling() {
         let limited = if explicit_limit {
             requests.as_slice()
         } else {
-            assert_eq!(requests[0].body["max_tokens"], 8192);
+            assert_eq!(requests[0].body["max_tokens"], 32_768);
             &requests[1..]
         };
         assert!(!limited.is_empty());
@@ -1492,7 +1645,7 @@ fn gateway_reasoning_502_preserves_an_explicit_or_context_limited_ceiling() {
 #[test]
 fn gateway_reasoning_502_obeys_retry_settings_and_leaves_other_502s_alone() {
     for provider_veto in [false, true] {
-        let mut failure = reasoning_only_gateway_error(8192);
+        let mut failure = reasoning_only_gateway_error(32_768);
         if provider_veto {
             failure.headers.push(("x-should-retry", "false"));
         }
@@ -1519,7 +1672,7 @@ fn gateway_reasoning_502_obeys_retry_settings_and_leaves_other_502s_alone() {
     );
     assert!(output.status.success(), "{}", describe(&output));
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].body["max_tokens"], 8192);
+    assert_eq!(requests[0].body["max_tokens"], 32_768);
     assert_eq!(requests[1].body, requests[0].body);
 }
 
@@ -1528,7 +1681,7 @@ fn gateway_reasoning_sse_recovers_before_output_and_keeps_the_completed_write() 
     let page = "<!doctype html><title>Streamed receipt</title>";
     let args = json!({"file_path":"index.html", "content":page}).to_string();
     for stream_json in [false, true] {
-        let work = tempfile::tempdir().unwrap();
+        let work = support::tempdir();
         let (output, requests) = write_page_exchange(
             work.path(),
             stream_json,
@@ -1537,7 +1690,7 @@ fn gateway_reasoning_sse_recovers_before_output_and_keeps_the_completed_write() 
                     "page",
                     &[("write-once", "Write", &[&args])],
                 )),
-                reasoning_only_gateway_stream(8192),
+                reasoning_only_gateway_stream(32_768),
                 reasoning_gateway_catalog(),
                 Reply::sse(chat_text_stream("receipt", &["Saved."], "stop")),
             ],
@@ -1551,7 +1704,7 @@ fn gateway_reasoning_sse_recovers_before_output_and_keeps_the_completed_write() 
         assert_eq!(requests.len(), 4);
         assert_eq!(requests[2].request_line, "GET /v1/models HTTP/1.1");
         let original = &requests[1].body;
-        assert_eq!(original["max_tokens"], 8192);
+        assert_eq!(original["max_tokens"], 32_768);
         assert_eq!(original["reasoning_effort"], "high");
         let receipts = original["messages"]
             .as_array()
@@ -1561,7 +1714,7 @@ fn gateway_reasoning_sse_recovers_before_output_and_keeps_the_completed_write() 
             .count();
         assert_eq!(receipts, 1);
         let mut expected = original.clone();
-        expected["max_tokens"] = json!(64_000);
+        expected["max_tokens"] = json!(65_536);
         assert_eq!(requests[3].body, expected);
     }
 }
@@ -1570,7 +1723,7 @@ fn gateway_reasoning_sse_recovers_before_output_and_keeps_the_completed_write() 
 fn gateway_reasoning_sse_preserves_partial_output_and_honors_retry_limits() {
     let prefix = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"unfinished","type":"function","function":{"name":"Write","arguments":"{"}}]}}]});
     for (partial, veto, retries) in [(true, false, "2"), (false, true, "2"), (false, false, "0")] {
-        let mut error = reasoning_only_gateway_stream(8192);
+        let mut error = reasoning_only_gateway_stream(32_768);
         if partial {
             let mut frames = format!("data: {prefix}\n\n").into_bytes();
             frames.extend(error.body);
@@ -1594,15 +1747,15 @@ fn gateway_reasoning_sse_preserves_partial_output_and_honors_retry_limits() {
         &["--effort", "high"],
         &[("CODENESS_MAX_RETRIES", "3")],
         vec![
-            reasoning_only_gateway_stream(8192),
+            reasoning_only_gateway_stream(32_768),
             reasoning_gateway_catalog(),
-            reasoning_only_gateway_stream(64_000),
+            reasoning_only_gateway_stream(65_536),
         ],
     );
     assert!(!output.status.success(), "{}", describe(&output));
     assert_eq!(requests.len(), 3);
-    assert_eq!(requests[2].body["max_tokens"], 64_000);
-    assert!(result_errors(&output).contains("64000 tokens"));
+    assert_eq!(requests[2].body["max_tokens"], 65_536);
+    assert!(result_errors(&output).contains("65536 tokens"));
 }
 
 fn text_of(blocks: &[Value]) -> String {
@@ -1618,8 +1771,8 @@ fn text_of(blocks: &[Value]) -> String {
 
 #[test]
 fn anthropic_stream_assembles_text_deltas_and_terminal_usage() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let (url, stop, rx, handle) = mock(vec![Reply::sse(anthropic_text_turn(
         "msg_r130_text",
         &["round ", "130 ", "answer"],
@@ -1677,8 +1830,8 @@ fn anthropic_stream_assembles_text_deltas_and_terminal_usage() {
 
 #[test]
 fn anthropic_streamed_tool_use_assembles_input_and_continues_with_tool_result() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let arguments = json!({"command": "echo r130-anthropic", "description": "r130"});
     let whole = arguments.to_string();
     let fragments = [&whole[..7], &whole[7..19], &whole[19..]];
@@ -1779,8 +1932,8 @@ fn anthropic_streamed_tool_use_assembles_input_and_continues_with_tool_result() 
 
 #[test]
 fn openai_chat_stream_assembles_content_and_maps_finish_reason() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let (url, stop, rx, handle) = mock(vec![Reply::sse(chat_text_stream(
         "chatcmpl-r130-text",
         &["round ", "130 ", "chat"],
@@ -1832,8 +1985,8 @@ fn openai_chat_stream_assembles_content_and_maps_finish_reason() {
 
 #[test]
 fn openai_chat_stream_assembles_tool_calls_by_index_and_continues() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let first = json!({"command": "echo r130-openai-one", "description": "one"});
     let second = json!({"command": "echo r130-openai-two", "description": "two"});
     let first_wire = first.to_string();
@@ -1953,8 +2106,8 @@ fn openai_chat_stream_assembles_tool_calls_by_index_and_continues() {
 
 #[test]
 fn print_formats_preserve_markdown_source_and_code_indentation() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let answer = "## 中文回答\n\n**步骤**\n```rust\n    let  x = 1;\n```";
     for format in ["text", "json", "stream-json"] {
         let streaming = format == "stream-json";
@@ -2001,8 +2154,8 @@ fn print_formats_preserve_markdown_source_and_code_indentation() {
 
 #[test]
 fn anthropic_primary_request_accepts_a_json_reply_and_writes_one_result() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let (url, stop, rx, handle) = mock(vec![Reply::json(ok_message("plain answer").to_string())]);
     let output = cli(Run {
         work: work.path(),
@@ -2030,8 +2183,8 @@ fn anthropic_primary_request_accepts_a_json_reply_and_writes_one_result() {
 
 #[test]
 fn openai_primary_request_accepts_a_json_reply_and_writes_one_result() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let (url, stop, rx, handle) = mock(vec![Reply::json(ok_chat("plain chat").to_string())]);
     let output = cli(Run {
         work: work.path(),
@@ -2062,8 +2215,8 @@ fn openai_primary_request_accepts_a_json_reply_and_writes_one_result() {
 
 #[test]
 fn openai_nonstreaming_tool_calls_are_parsed_and_continued() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let arguments = json!({"command": "echo r130-plain-tool", "description": "plain"});
     let (url, stop, rx, handle) = mock(vec![
         Reply::json(
@@ -2150,8 +2303,8 @@ fn anthropic_status_errors_are_not_retried_and_surface() {
         (429, "rate_limit_error"),
         (500, "api_error"),
     ] {
-        let work = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
+        let work = support::tempdir();
+        let config = support::tempdir();
         let marker = format!("r130 injected {status}");
         let (url, stop, rx, handle) = mock(vec![Reply::error(status, kind, &marker)]);
         let output = cli(Run {
@@ -2194,8 +2347,8 @@ fn anthropic_status_errors_are_not_retried_and_surface() {
 
 #[test]
 fn openai_status_error_surfaces_without_retry() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let (url, stop, rx, handle) = mock(vec![Reply::error(
         401,
         "authentication_error",
@@ -2226,8 +2379,8 @@ fn openai_status_error_surfaces_without_retry() {
 
 #[test]
 fn anthropic_midstream_close_is_an_error_not_a_truncated_success() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     // A complete message_start and one text delta, then EOF before
     // `message_delta`/`message_stop`. Legacy treats this as a failed stream and
     // (by default) re-issues non-streaming; with the fallback disabled it is
@@ -2293,8 +2446,8 @@ fn malformed_sse_and_empty_streams_are_errors() {
         ("openai empty body", Reply::sse(""), "completion"),
     ];
     for (label, reply, needle) in cases {
-        let work = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
+        let work = support::tempdir();
+        let config = support::tempdir();
         let protocol = if label.starts_with("openai") {
             Protocol::OpenAi
         } else {
@@ -2347,8 +2500,8 @@ fn malformed_sse_and_empty_streams_are_errors() {
 
 #[test]
 fn anthropic_stream_failure_falls_back_to_a_blocking_request() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let (url, stop, rx, handle) = mock(vec![
         Reply::sse(""),
         Reply::json(ok_message("fallback answer").to_string()),
@@ -2385,8 +2538,8 @@ fn anthropic_stream_failure_falls_back_to_a_blocking_request() {
 
 #[test]
 fn a_midstream_close_falls_back_and_the_partial_text_is_not_the_answer() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     // The stream dies after a text delta and before its block stop, so legacy
     // has already surfaced deltas to the renderer but never completed a
     // content block. The blocking re-issue must replace that with its complete
@@ -2435,8 +2588,8 @@ fn a_midstream_close_falls_back_and_the_partial_text_is_not_the_answer() {
 
 #[test]
 fn openai_stream_failure_falls_back_to_a_blocking_request() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let (url, stop, rx, handle) = mock(vec![
         Reply::sse(""),
         Reply::json(ok_chat("fallback chat").to_string()),
@@ -2462,8 +2615,8 @@ fn openai_stream_failure_falls_back_to_a_blocking_request() {
 
 #[test]
 fn a_404_stream_endpoint_falls_back_to_a_blocking_request() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     // Legacy's second documented trigger: a gateway with no streaming endpoint
     // answers 404 at stream creation and is re-issued non-streaming
     // (`src/services/api/claude.ts:2720-2790`).
@@ -2495,8 +2648,8 @@ fn a_404_stream_endpoint_falls_back_to_a_blocking_request() {
 
 #[test]
 fn status_errors_do_not_trigger_the_nonstreaming_fallback() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     // Legacy falls back only for errors raised AFTER the stream was acquired
     // (`claude.ts:2600-2705`); a 400 at stream creation is rethrown by the
     // outer retry layer (`claude.ts:2720-2790`). So this must stay one request
@@ -2533,8 +2686,8 @@ fn status_errors_do_not_trigger_the_nonstreaming_fallback() {
 
 #[test]
 fn request_timeout_aborts_a_hung_stream_without_success() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let (url, stop, request, handle) = hang_mock(
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"content\":[],\"usage\":{\"input_tokens\":1}}}\n\n",
     );
@@ -2576,8 +2729,8 @@ fn request_timeout_aborts_a_hung_stream_without_success() {
 /// stop. This also proves the parent-side wait does not outlive the fixture.
 #[test]
 fn a_hung_connection_does_not_leave_the_cli_running_forever() {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = support::tempdir();
+    let config = support::tempdir();
     let (url, stop, request, handle) = hang_mock("");
     let started = Instant::now();
     let output = cli(Run {

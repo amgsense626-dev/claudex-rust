@@ -55,6 +55,20 @@ const LEGACY_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// already bounds its per-frame buffers.
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const COMPAT_OUTPUT_DEFAULT: u32 = 8192;
+/// The allowance an unknown, self-hosted deployment gets when the operator
+/// asked for a reasoning level whose chain of thought and answer share one
+/// ceiling. 8k is routinely consumed by reasoning alone, truncating the answer
+/// mid-sentence and forcing a continuation turn; 32k is the derived window
+/// bound [`ApiClient::derived_output_limit`] already treats as conservative,
+/// and [`ApiClient::too_large_output_limit`] lowers it again when the gateway
+/// rejects it.
+const COMPAT_ADAPTIVE_HIGH_OUTPUT: u32 = 32_768;
+const COMPAT_ADAPTIVE_MEDIUM_OUTPUT: u32 = 16_384;
+/// The largest allowance the no-catalogue reasoning-exhausted recovery will
+/// double into. The adaptive baselines are guesses; doubling them once is
+/// useful, but raising beyond this without a published ceiling trades a clear
+/// provider error for a cap nothing vouches for.
+const COMPAT_ADAPTIVE_OUTPUT_MAX: u32 = 65_536;
 const CLIENT_REQUEST_ID_HEADER: &str = "x-client-request-id";
 const SESSION_ID_HEADER: &str = "x-claude-code-session-id";
 /// Non-standard Anthropic header: the server's explicit retry verdict.
@@ -2253,12 +2267,17 @@ pub fn classify_status_kind(status: u16, message: &str) -> ProviderErrorKind {
     }
     if matches!(status, 400 | 413 | 422)
         && !message.is_empty()
-        && crate::retry::parse_max_tokens_context_overflow_error(&crate::retry::ApiFailure::api(
-            status, message,
-        ))
-        .is_some()
+        && let Some(overflow) = crate::retry::parse_max_tokens_context_overflow_error(
+            &crate::retry::ApiFailure::api(status, message),
+        )
     {
-        return ProviderErrorKind::Protocol(ProtocolErrorKind::ContextOverflow);
+        return ProviderErrorKind::Protocol(
+            if overflow.context_limit > 0 && overflow.input_tokens >= overflow.context_limit {
+                ProtocolErrorKind::PromptTooLong
+            } else {
+                ProtocolErrorKind::ContextOverflow
+            },
+        );
     }
     let lower = message.to_ascii_lowercase();
     if lower.contains("credit balance is too low") {
@@ -2394,70 +2413,7 @@ pub struct ProviderError {
     pub fallback: Option<ModelFallbackSwitch>,
 }
 
-/// Legacy `parseMaxTokensContextOverflowError`'s return shape
-/// (`withRetry.ts:550-595`, example message at `:569`:
-/// ``input length and `max_tokens` exceed context limit: 188059 + 20000 > 200000``).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContextOverflow {
-    pub input_tokens: i64,
-    /// The `max_tokens` the rejected request asked for.
-    pub max_tokens: i64,
-    pub context_limit: i64,
-}
-
-/// Legacy `FLOOR_OUTPUT_TOKENS` (`withRetry.ts:53`): the smallest output
-/// window the overflow adjustment will leave the model. Re-exported from
-/// `retry.rs` so the constant has one definition.
-pub const FLOOR_OUTPUT_TOKENS: i64 = crate::retry::FLOOR_OUTPUT_TOKENS;
-
-/// Legacy `parseMaxTokensContextOverflowError` (`withRetry.ts:550-595`). The
-/// message is read off the raw response BODY rather than the truncated
-/// `ProviderError.message`, because `provider_error` caps the message at 500
-/// characters and legacy matches the full SDK text.
-pub fn parse_max_tokens_context_overflow(status: u16, body: &str) -> Option<ContextOverflow> {
-    // `retry.rs` owns the legacy parse (`parse_max_tokens_context_overflow_error`);
-    // this wrapper keeps the body-shaped API the live loop already calls and
-    // converts into this module's public return type. Keeping one parser is
-    // what lets `ApiFailure::kind` and the loop agree on the overflow class.
-    crate::retry::parse_max_tokens_context_overflow_error(&crate::retry::ApiFailure::api(
-        status, body,
-    ))
-    .map(|overflow| ContextOverflow {
-        input_tokens: overflow.input_tokens,
-        max_tokens: overflow.max_tokens,
-        context_limit: overflow.context_limit,
-    })
-}
-
-impl ContextOverflow {
-    /// Legacy's adjustment (`withRetry.ts:393-416`), or `None` when the
-    /// remaining window is below [`FLOOR_OUTPUT_TOKENS`] — legacy logs and
-    /// rethrows the ORIGINAL 400 in that case rather than retrying into a
-    /// guaranteed second failure.
-    ///
-    /// `thinking_budget` is legacy's
-    /// `thinkingConfig.type === 'enabled' ? budgetTokens : 0` (`:407-410`):
-    /// the adjusted ceiling must still leave room for the thinking block plus
-    /// one visible output token.
-    pub fn max_tokens_override_for(&self, thinking_budget: Option<u64>) -> Option<u32> {
-        let safety_buffer = 1000;
-        // Provider-controlled numbers: a hostile/overflowing `input length` sentence
-        // must not panic (debug) or wrap (release) on the live retry path.
-        let available_context = self
-            .context_limit
-            .saturating_sub(self.input_tokens)
-            .saturating_sub(safety_buffer)
-            .max(0);
-        if available_context < FLOOR_OUTPUT_TOKENS {
-            return None;
-        }
-        let min_required = thinking_budget.map_or(1, |budget| budget.saturating_add(1));
-        let adjusted = FLOOR_OUTPUT_TOKENS
-            .max(available_context)
-            .max(i64::try_from(min_required).unwrap_or(i64::MAX));
-        u32::try_from(adjusted).ok()
-    }
-}
+pub use crate::api_errors::{ContextOverflow, parse_max_tokens_context_overflow};
 
 /// Gateways report this diagnostic either as an HTTP 502 or inside a stream
 /// whose HTTP headers have already been sent. Both identify the rejected cap.
@@ -2470,6 +2426,16 @@ fn exhausted_reasoning_limit(message: &str) -> Option<u32> {
     let (_, detail) = message.split_once("the request's limit was ")?;
     let (tokens, _) = detail.split_once(" tokens")?;
     tokens.parse::<u32>().ok().filter(|limit| *limit > 0)
+}
+
+/// One non-success response, read once: the classified error plus every
+/// recovery the retry loop can drive from its body.
+struct ApiErrorDetails {
+    error: ProviderError,
+    overflow: Option<ContextOverflow>,
+    effort_rejection: Option<chat_effort::EffortRejection>,
+    /// The provider rejected the requested output allowance as too large.
+    output_rejection: Option<crate::retry::OutputCapRejection>,
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -2770,24 +2736,10 @@ pub fn legacy_side_question_error_text(message: &str) -> String {
     crate::retry::format_api_error(&api_failure_from_provider_message(message))
 }
 
-/// Legacy `PROMPT_TOO_LONG_ERROR_MESSAGE` (`src/services/api/errors.ts:63`):
-/// the constant the API-error message is built from, the prefix the UI matches
-/// on (`src/components/messages/AssistantTextMessage.tsx:80`) and the
-/// case-folded needle both classifiers match against (`errors.ts:1025`).
-pub const PROMPT_TOO_LONG_ERROR_MESSAGE: &str = "Prompt is too long";
-
-/// Legacy `parsePromptTooLongTokenCounts` (`src/services/api/errors.ts:86-97`).
-/// The actual/limit token counts a prompt-too-long rejection reports, so the
-/// caller can compact past the overflow in one step instead of peeling one
-/// API round at a time.
-///
-/// Rust field names are snake_case for the same two numbers legacy calls
-/// `actualTokens`/`limitTokens`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PromptTooLongTokens {
-    pub actual_tokens: Option<u64>,
-    pub limit_tokens: Option<u64>,
-}
+pub use crate::api_errors::{
+    PROMPT_TOO_LONG_ERROR_MESSAGE, PromptTooLongTokens, is_prompt_too_long_text,
+    parse_prompt_too_long_token_counts,
+};
 
 /// Legacy `getPromptTooLongTokenGap` (`src/services/api/errors.ts:105-119`):
 /// how many tokens over the limit the rejection reports, or `None` when the
@@ -2798,85 +2750,6 @@ pub struct PromptTooLong {
     pub counts: PromptTooLongTokens,
     /// The overflow legacy `getPromptTooLongTokenGap` derives from them.
     pub token_gap: Option<u64>,
-}
-
-/// True when the provider text is a prompt-too-long rejection. Legacy uses the
-/// same case-insensitive substring test in both classifiers —
-/// `errors.ts:563-565` (`getAssistantMessageFromError`) and `errors.ts:1021-1028`
-/// (`classifyAPIError`) — because Vertex capitalizes the message while the
-/// first-party API does not (probe: `413 Prompt is too long` classifies as
-/// `prompt_too_long`).
-pub fn is_prompt_too_long_text(text: &str) -> bool {
-    text.to_lowercase()
-        .contains(&PROMPT_TOO_LONG_ERROR_MESSAGE.to_lowercase())
-}
-
-/// One `[0-9]+` capture, converted the way JavaScript converts it: the digit run
-/// becomes a `Number` and legacy only ever subtracts/compares that.
-///
-/// Going through `f64` unconditionally is the point — `parseInt` rounds to the
-/// nearest double, so `"9007199254740993"` (2^53+1) is `9007199254740992` in
-/// legacy, measured in probe13. A `digits.parse::<u64>()` fast path would return
-/// the exact odd value here and diverge. Every count a provider can actually
-/// report is far below 2^53, where the double is exact, so the two agree on real
-/// traffic; the `as u64` conversion then saturates instead of wrapping, which is
-/// the one documented difference (legacy keeps `1e20`/`Infinity`, this yields
-/// `u64::MAX`).
-fn parse_js_int(digits: &str) -> Option<u64> {
-    let widened = digits.parse::<f64>().ok()?;
-    Some(widened as u64)
-}
-
-/// Port of the legacy literal `/prompt is too long[^0-9]*(\d+)\s*tokens?\s*>\s*(\d+)/i`
-/// (`src/services/api/errors.ts:91`), the only thing legacy uses to recover the
-/// two numbers from a raw rejection. The rejection arrives wrapped in SDK status
-/// prefixes and JSON envelopes, so the matcher is unanchored and lenient by
-/// design; the captures are independent groups and each is only `Some` when the
-/// whole pattern matched.
-///
-/// Two characters classes are spelled out rather than borrowed, because the Rust
-/// crate's defaults do not mean what the JS ones do:
-/// * `[0-9]` for JS `\d`. JS `\d` is the ten ASCII digits; the crate's `\d`
-///   (its `unicode` feature is on, Cargo.toml) matches every Unicode `Nd`, so it
-///   would accept Arabic-Indic or fullwidth digits legacy rejects. Measured:
-///   all seven non-ASCII digit forms probe13 fed came back `nil` from legacy.
-/// * `[\x09\x0A\x0B\x0C\x0D\x20\xA0\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]`
-///   for JS `\s`, which is ECMAScript's `WhiteSpace ∪ LineTerminator` and is
-///   neither ASCII-whitespace nor Unicode `White_Space`. Measured divergence
-///   from the crate's `\s` in both directions: U+0085 NEL is `White_Space` but
-///   not JS `\s` (legacy answers `nil`), and U+FEFF is JS `\s` but not
-///   `White_Space` (legacy matches through it).
-pub fn parse_prompt_too_long_token_counts(text: &str) -> PromptTooLongTokens {
-    // Compiled once; `analytics.rs:397-402` already sets this precedent for a
-    // `LazyLock<regex::Regex>` in the binary target.
-    //
-    // The needle's case alternation is written out per letter instead of using
-    // `(?i)`, because the crate's `(?i)` performs full Unicode case folding and
-    // JS's `/i` does not: under `(?i)` a LONG S (U+017F) matches the `s` and a
-    // KELVIN SIGN (U+212A) matches the `k`, both of which legacy rejects
-    // (measured: `.tmp-laneA-ptl-probe/probe18-out.txt`, `probe19-out.txt`).
-    // ASCII-only alternation is what `/i` actually means here.
-    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        const WS: &str = r"[\x09\x0A\x0B\x0C\x0D\x20\xA0\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
-        let pattern = format!(
-            "[pP][rR][oO][mM][pP][tT] [iI][sS] [tT][oO][oO] [lL][oO][nN][gG][^0-9]*([0-9]+){WS}*{}{WS}*>{WS}*([0-9]+)",
-            "[tT][oO][kK][eE][nN][sS]?"
-        );
-        regex::Regex::new(&pattern).unwrap_or_else(|e| {
-            panic!(
-                "prompt-too-long regex pattern is invalid (this is a bug): {}",
-                e
-            )
-        })
-    });
-    let Some(captures) = PATTERN.captures(text) else {
-        return PromptTooLongTokens::default();
-    };
-    let digit_group = |index: usize| captures.get(index).and_then(|m| parse_js_int(m.as_str()));
-    PromptTooLongTokens {
-        actual_tokens: digit_group(1),
-        limit_tokens: digit_group(2),
-    }
 }
 
 /// Classify one provider failure the way legacy does before it reaches the
@@ -2895,10 +2768,18 @@ pub fn parse_prompt_too_long_token_counts(text: &str) -> PromptTooLongTokens {
 /// not an auth message. `retryable()` keeps its own status verdict, which is how
 /// legacy's retry loop stays non-retrying for a 400 (`withRetry.ts:786`).
 pub fn classify_prompt_too_long(error: &ProviderError) -> Option<PromptTooLong> {
-    if !is_prompt_too_long_text(&error.message) {
-        return None;
-    }
-    let counts = parse_prompt_too_long_token_counts(&error.message);
+    let counts = if is_prompt_too_long_text(&error.message) {
+        parse_prompt_too_long_token_counts(&error.message)
+    } else {
+        let overflow = parse_max_tokens_context_overflow(error.status, &error.message)?;
+        if overflow.input_tokens < overflow.context_limit || overflow.context_limit <= 0 {
+            return None;
+        }
+        PromptTooLongTokens {
+            actual_tokens: u64::try_from(overflow.input_tokens).ok(),
+            limit_tokens: u64::try_from(overflow.context_limit).ok(),
+        }
+    };
     Some(PromptTooLong {
         token_gap: prompt_too_long_token_gap(&counts),
         counts,
@@ -4861,6 +4742,27 @@ impl ApiClient {
         }
     }
 
+    /// The allowance for a self-hosted deployment whose `/models` row (and
+    /// cache) says nothing about this model.
+    ///
+    /// The legacy 8192 fallback is right for a plain text completion and wrong
+    /// for a reasoning turn: reasoning and the answer share `max_tokens`, so an
+    /// 8k ceiling can be spent before the first visible token, truncating the
+    /// answer and forcing a continuation request. A requested level raises the
+    /// guess; an operator ceiling still wins (it is checked before this
+    /// function), and a gateway that rejects the guess gets one lower retry
+    /// (`Self::too_large_output_limit`) after which the ceiling is cached.
+    fn adaptive_compat_output_limit(&self, effort: Option<&str>) -> u32 {
+        if !self.is_self_hosted() {
+            return COMPAT_OUTPUT_DEFAULT;
+        }
+        match effort {
+            Some("high" | "xhigh" | "max") => COMPAT_ADAPTIVE_HIGH_OUTPUT,
+            Some("medium") => COMPAT_ADAPTIVE_MEDIUM_OUTPUT,
+            _ => COMPAT_OUTPUT_DEFAULT,
+        }
+    }
+
     fn output_token_limit_for(&self, model: &str, effort: Option<&str>) -> u32 {
         if matches!(
             self.kind,
@@ -4885,7 +4787,7 @@ impl ApiClient {
                     if limit.is_some() || window_limit.is_some() {
                         Self::compat_default_output_limit(model, effort)
                     } else {
-                        COMPAT_OUTPUT_DEFAULT
+                        self.adaptive_compat_output_limit(effort)
                     }
                 })
             });
@@ -4899,6 +4801,29 @@ impl ApiClient {
         } else {
             cap
         }
+    }
+
+    /// The lower ceiling a `max_tokens` context-overflow 400 asks for,
+    /// including the thinking-budget floor. Shared by the overflow arm and by
+    /// the output-rejection arm when a gateway rejection carries both parses.
+    fn context_overflow_output_limit(
+        &self,
+        overflow: &ContextOverflow,
+        model: &str,
+        thinking: Option<&RichOptions>,
+    ) -> Option<u32> {
+        let fixed_budget = thinking.and_then(|options| {
+            let new_cap = overflow.max_tokens_override_for(None)?;
+            providers::effective_thinking_budget(
+                self.kind,
+                model,
+                u32::try_from(new_cap).ok()?,
+                options,
+            )
+            .ok()
+            .flatten()
+        });
+        overflow.max_tokens_override_for(fixed_budget)
     }
 
     /// Consult the same deployment's model listing only after the gateway
@@ -4952,10 +4877,79 @@ impl ApiClient {
                 let default = Self::compat_default_output_limit(model, effort);
                 default.max(current.saturating_mul(2)).min(limit)
             }
-            None if current == COMPAT_OUTPUT_DEFAULT => current * 2,
+            None if matches!(
+                current,
+                COMPAT_OUTPUT_DEFAULT | COMPAT_ADAPTIVE_MEDIUM_OUTPUT | COMPAT_ADAPTIVE_HIGH_OUTPUT
+            ) =>
+            {
+                current.saturating_mul(2).min(COMPAT_ADAPTIVE_OUTPUT_MAX)
+            }
             None => return None,
         };
         (next > current).then_some(next)
+    }
+
+    /// After a gateway rejects the requested output allowance as too large,
+    /// choose the next attempt's ceiling and remember it.
+    ///
+    /// Only a limit this client chose is lowered: an operator/`Settings` cap
+    /// and a wire body carrying an explicit cap are left alone, and the
+    /// provider error surfaces instead. One lowering per request run is
+    /// allowed; a provider that named a ceiling gives the useful value, and
+    /// one that did not falls back to the compat default (then halves on a
+    /// later run if that is rejected too).
+    fn too_large_output_limit(
+        &self,
+        model: &str,
+        body: &Value,
+        extra: &serde_json::Map<String, Value>,
+        initial_limit: u32,
+        previous_override: Option<u32>,
+        rejection: &crate::retry::OutputCapRejection,
+        cancel: &CancellationToken,
+    ) -> Option<u32> {
+        if cancel.is_cancelled()
+            || previous_override.is_some()
+            || !matches!(
+                self.kind,
+                ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
+            )
+            || self.configured_compat_output_limit().is_some()
+            || [
+                "model",
+                "max_tokens",
+                "max_completion_tokens",
+                "max_output_tokens",
+            ]
+            .iter()
+            .any(|key| extra.contains_key(*key))
+        {
+            return None;
+        }
+        let sent = ["max_output_tokens", "max_completion_tokens", "max_tokens"]
+            .iter()
+            .find_map(|key| body[*key].as_u64())
+            .and_then(|limit| u32::try_from(limit).ok())?;
+        // Compare against the cap this client chose when it built the body, not
+        // a recomputation from the wire body. A known non-reasoning OpenAI
+        // model drops the requested `reasoning_effort`, so recomputing would
+        // see no level and reject the client's own adaptive 32k guess as
+        // foreign instead of lowering it.
+        if sent != initial_limit {
+            return None;
+        }
+        let next = match rejection.ceiling {
+            Some(ceiling) if ceiling > 0 && ceiling < sent => ceiling,
+            _ if sent > COMPAT_OUTPUT_DEFAULT => COMPAT_OUTPUT_DEFAULT,
+            _ if sent / 2 >= 512 => sent / 2,
+            _ => return None,
+        };
+        // Learn the ceiling before the retry so the NEXT turn starts at a value
+        // the gateway accepts instead of paying the same rejected request
+        // again. A read-only config home may fail to persist; the retry still
+        // runs with the in-memory override.
+        let _ = self.remember_output_limit(model, next);
+        Some(next)
     }
 
     fn discover_output_limit(&self, model: &str, cancel: &CancellationToken) -> Option<u32> {
@@ -5109,6 +5103,10 @@ impl ApiClient {
     /// stored `oauth.json` in this client's config dir, so a 401 (and a 403
     /// "token revoked") recovers instead of failing the run.
     pub fn enable_oauth_refresh(&mut self) {
+        if !crate::config::upstream_oauth_base_url_is_allowed(self.base.as_str()) {
+            self.auth_refresh = None;
+            return;
+        }
         self.enable_oauth_refresh_with(oauth_refresher_for(&self.settings.state_dir));
     }
 
@@ -6367,6 +6365,10 @@ impl ApiClient {
         // `:416`): the lowered ceiling a `max_tokens` context-overflow 400 asks
         // the next attempt to use. Cleared only by a success.
         let mut max_tokens_override: Option<u32> = None;
+        // Set when the override came from a provider "output allowance too
+        // large" rejection. The context-overflow adjustment must never RAISE
+        // that value back into a cap the provider just rejected.
+        let mut output_cap_lowered = false;
         // One credential refresh per request run. See the non-success branch.
         let mut credential_retry_used = false;
         // Legacy arms `startIncludingRetries` once, immediately before the first
@@ -6383,6 +6385,13 @@ impl ApiClient {
         // A custom budget is independent and survives both toggle-only and a retry.
         let extra = extra_body_params(&[]);
         let active_model = self.model_owned();
+        // The cap the adapter put on the first request. The output-cap
+        // recovery compares a rejected body against this choice: rebuilding
+        // the effort from the wire body sees a stripped field for known
+        // non-reasoning models and would misclassify the cap as caller-owned.
+        let initial_output_limit = thinking
+            .map(|options| self.output_token_limit(options))
+            .unwrap_or_else(|| self.output_token_limit_for(&active_model, None));
         // An operator-pinned wire model would override the backup on the next POST too.
         let fallback = self
             .distinct_fallback(&active_model)
@@ -6522,7 +6531,12 @@ impl ApiClient {
                 // at `:379`, so it fires on a 400 that `shouldRetry` would
                 // otherwise reject.
                 let failure = self.error_with_context_overflow(response, cancel);
-                let (error, overflow, effort_rejection) = match failure {
+                let ApiErrorDetails {
+                    error,
+                    overflow,
+                    effort_rejection,
+                    output_rejection,
+                } = match failure {
                     Ok(failure) => failure,
                     Err(read_error) => {
                         cancel.check()?;
@@ -6533,6 +6547,54 @@ impl ApiClient {
                         return Err(read_error);
                     }
                 };
+                // A gateway that rejects the requested output allowance is
+                // recoverable even though a plain 400 is not. This sits above
+                // the context-overflow branch because the OpenAI spelling of
+                // the rejection also mentions `maximum context length`, which
+                // the overflow parser accepts; lowering to the window would
+                // repeat the same rejection. One lowering per request run.
+                if let Some(rejection) = output_rejection.as_ref()
+                    && attempt < self.retry.max_retries
+                    && let Some(next) = self.too_large_output_limit(
+                        &active_model,
+                        body,
+                        &extra,
+                        initial_output_limit,
+                        max_tokens_override,
+                        rejection,
+                        cancel,
+                    )
+                {
+                    // The same 400 can reject the output allowance and publish
+                    // the context window. The output-derived value alone may
+                    // still be larger than the remaining window (the fixed 8k
+                    // fallback is, whenever input leaves less), and the second
+                    // rejection would terminate because `previous_override` is
+                    // now set. Bound it by the overflow adjustment instead.
+                    let next = if let Some(overflow) = overflow.as_ref() {
+                        let Some(window_limit) =
+                            self.context_overflow_output_limit(overflow, &active_model, thinking)
+                        else {
+                            return Err(error.into());
+                        };
+                        next.min(window_limit)
+                    } else {
+                        next
+                    };
+                    cancel.check()?;
+                    last_reason = Some(format!("provider output allowance lowered -> {next}"));
+                    max_tokens_override = Some(next);
+                    output_cap_lowered = true;
+                    continue;
+                }
+                // The 400/422 was this class but no safe lowering is left
+                // (already retried once, an explicit ceiling, or the cap is at
+                // the floor). The overflow parser accepts some of the same
+                // sentences and would RAISE the cap the provider just
+                // rejected, so surface the original error instead.
+                if output_rejection.is_some() {
+                    return Err(error.into());
+                }
                 if let Some(delay) = status_retry {
                     if inspect_reasoning_limit
                         && let Some(limit) = exhausted_reasoning_limit(&error.message)
@@ -6592,18 +6654,18 @@ impl ApiClient {
                     // "fixed" budget keeps the retry pinned to the old cap.
                     // An operator-pinned budget lives in `extra` and is still
                     // honoured by `request()` on the next attempt.
-                    let fixed_budget = thinking.and_then(|options| {
-                        let new_cap = overflow.max_tokens_override_for(None)?;
-                        providers::effective_thinking_budget(
-                            self.kind,
-                            &active_model,
-                            u32::try_from(new_cap).ok()?,
-                            options,
-                        )
-                        .ok()
-                        .flatten()
-                    });
-                    match overflow.max_tokens_override_for(fixed_budget) {
+                    match self.context_overflow_output_limit(&overflow, &active_model, thinking) {
+                        // A cap this run already lowered must not be raised
+                        // back by the overflow arithmetic: the provider would
+                        // reject it again, and the retry budget is better spent
+                        // surfacing the real error.
+                        Some(adjusted)
+                            if output_cap_lowered
+                                && max_tokens_override
+                                    .is_some_and(|current| adjusted >= current) =>
+                        {
+                            return Err(error.into());
+                        }
                         Some(adjusted) => {
                             max_tokens_override = Some(adjusted);
                             last_reason =
@@ -7036,11 +7098,7 @@ impl ApiClient {
         &self,
         response: Response,
         cancel: &CancellationToken,
-    ) -> Result<(
-        ProviderError,
-        Option<ContextOverflow>,
-        Option<chat_effort::EffortRejection>,
-    )> {
+    ) -> Result<ApiErrorDetails> {
         let status = response.status().as_u16();
         let request_id = response_request_id(response.headers());
         let body = String::from_utf8(read_response_cancelable(response, cancel)?)
@@ -7049,8 +7107,8 @@ impl ApiClient {
         let error_kind = assistant_error_kind(status, &body);
         let overflow = parse_max_tokens_context_overflow(status, &body);
         let kind = classify_status_kind(status, &message);
-        Ok((
-            ProviderError {
+        Ok(ApiErrorDetails {
+            error: ProviderError {
                 status,
                 provider_type,
                 message,
@@ -7060,7 +7118,10 @@ impl ApiClient {
                 fallback: None,
             },
             overflow,
-            match self.kind {
+            // The raw body, not the truncated `ProviderError.message`: the
+            // ceiling can sit past the 500-character display cap.
+            output_rejection: crate::retry::parse_max_tokens_too_large(status, &body),
+            effort_rejection: match self.kind {
                 ProviderKind::OpenAiChat if chat_effort::field_rejected(status, &body) => {
                     Some(chat_effort::EffortRejection::Field)
                 }
@@ -7075,7 +7136,7 @@ impl ApiClient {
                 }
                 _ => None,
             },
-        ))
+        })
     }
 
     /// Remember the server request id so timeouts (which carry no body) can
@@ -10125,34 +10186,6 @@ pub(crate) fn provider_sse_error(data: &str) -> anyhow::Error {
 /// The largest frame one SSE stream may accumulate before it is rejected.
 const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 
-/// Bytes one accumulating frame occupies, including the newline each `data:`
-/// line contributes when the frame is later joined for the parser.
-///
-/// `SseDecoder::data` stores one entry per `data:` line and the frame handed to
-/// the parser is `data.join("\n")`: N lines occupy `sum(len) + (N - 1)` bytes.
-/// Counting only the string bodies (the pre-fix accounting) let a peer pad one
-/// frame with arbitrarily many EMPTY `data:` lines — each holds no bytes but
-/// still costs a `String` header and a newline in the joined payload — so the
-/// 1 MiB ceiling never fired and the vector grew without bound. Counting the
-/// separators closes that hole.
-fn accumulated_sse_frame_bytes<'a>(
-    pending: usize,
-    event: Option<&str>,
-    data: impl IntoIterator<Item = &'a str>,
-) -> usize {
-    let mut lines = 0usize;
-    let mut total = pending.saturating_add(event.map_or(0, str::len));
-    for line in data {
-        total = total.saturating_add(line.len());
-        lines = lines.saturating_add(1);
-    }
-    if lines > 0 {
-        total.saturating_add(lines.saturating_sub(1))
-    } else {
-        total
-    }
-}
-
 /// Incremental SSE decoder: event boundaries are blank lines, not network reads.
 ///
 /// Both fields of [`SseFrame`] are accumulated across `push` calls, so a split
@@ -10161,8 +10194,12 @@ fn accumulated_sse_frame_bytes<'a>(
 #[derive(Default)]
 struct SseDecoder {
     pending: Vec<u8>,
+    /// Prefix already scanned for a newline in the current incomplete line.
+    scanned: usize,
     event: Option<String>,
     data: Vec<String>,
+    /// Bytes in `data.join("\n")`, maintained without rescanning prior lines.
+    data_bytes: usize,
 }
 
 impl SseDecoder {
@@ -10177,15 +10214,17 @@ impl SseDecoder {
         // linear in the input, with no per-line allocation beyond the owned
         // `event` / `data` values the frame needs anyway.
         let mut cursor = 0usize;
-        while let Some(offset) = self.pending[cursor..]
+        let mut scan_from = self.scanned;
+        while let Some(offset) = self.pending[scan_from..]
             .iter()
             .position(|&byte| byte == b'\n')
         {
-            let end = cursor + offset;
+            let end = scan_from + offset;
             let line = std::str::from_utf8(&self.pending[cursor..end])
                 .context("provider SSE is not UTF-8")?
                 .trim_end_matches('\r');
             cursor = end + 1;
+            scan_from = cursor;
             if line.is_empty() {
                 // The SDK flushes when either a name or data was collected
                 // (`:245-257`), and resets the name after every dispatch — so a
@@ -10197,23 +10236,64 @@ impl SseDecoder {
                         data: self.data.join("\n"),
                     });
                     self.data.clear();
+                    self.data_bytes = 0;
                 }
             } else if let Some(value) = line.strip_prefix("event:") {
-                self.event = Some(value.strip_prefix(' ').unwrap_or(value).to_owned())
-                    .filter(|name| !name.is_empty());
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                if self.data_bytes.saturating_add(value.len()) > MAX_SSE_FRAME_BYTES {
+                    bail!("provider SSE frame exceeds 1 MiB");
+                }
+                self.event = (!value.is_empty()).then(|| value.to_owned());
             } else if let Some(value) = line.strip_prefix("data:") {
-                self.data
-                    .push(value.strip_prefix(' ').unwrap_or(value).to_owned());
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                self.data_bytes = self
+                    .data_bytes
+                    .saturating_add(usize::from(!self.data.is_empty()))
+                    .saturating_add(value.len());
+                if self
+                    .data_bytes
+                    .saturating_add(self.event.as_deref().map_or(0, str::len))
+                    > MAX_SSE_FRAME_BYTES
+                {
+                    bail!("provider SSE frame exceeds 1 MiB");
+                }
+                self.data.push(value.to_owned());
+            } else if line.len() > MAX_SSE_FRAME_BYTES {
+                bail!("provider SSE frame exceeds 1 MiB");
             }
         }
         if cursor > 0 {
             self.pending.drain(..cursor);
         }
-        let accumulated = accumulated_sse_frame_bytes(
-            self.pending.len(),
-            self.event.as_deref(),
-            self.data.iter().map(String::as_str),
-        );
+        self.scanned = self.pending.len();
+        // A fragmented field has not been inserted into `data`/`event` yet.
+        // Count its value, excluding its wire prefix and a split CRLF, so the
+        // exact same frame limit applies for every network chunk boundary.
+        let pending = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
+        let field = if pending.starts_with(b"data:") {
+            Some((5, false))
+        } else if pending.starts_with(b"event:") {
+            Some((6, true))
+        } else {
+            None
+        };
+        let accumulated = if let Some((prefix, replaces_event)) = field {
+            let pending_value = &pending[prefix..];
+            let pending_bytes = pending_value
+                .strip_prefix(b" ")
+                .unwrap_or(pending_value)
+                .len();
+            self.data_bytes
+                .saturating_add(if replaces_event {
+                    0
+                } else {
+                    self.event.as_deref().map_or(0, str::len)
+                })
+                .saturating_add(pending_bytes)
+                .saturating_add(usize::from(prefix == 5 && !self.data.is_empty()))
+        } else {
+            pending.len()
+        };
         if accumulated > MAX_SSE_FRAME_BYTES {
             bail!("provider SSE frame exceeds 1 MiB");
         }
@@ -10259,6 +10339,7 @@ impl SseDecoder {
                 return None;
             }
             self.pending.clear();
+            self.scanned = 0;
             return Some(SseFrame::unnamed("[DONE]"));
         }
         // A complete `data: [DONE]` line whose frame-closing blank line never
@@ -10266,6 +10347,7 @@ impl SseDecoder {
         // frame, so it is not a terminator.
         if self.pending.is_empty() && self.data.len() == 1 && self.data[0] == "[DONE]" {
             self.data.clear();
+            self.data_bytes = 0;
             return Some(SseFrame::unnamed("[DONE]"));
         }
         None
@@ -10504,9 +10586,7 @@ impl StreamState {
                     bail!("unsupported provider stream: multiple OpenAI choices");
                 }
                 if value.pointer("/choices/0/delta/tool_calls").is_some()
-                    || value
-                        .pointer("/choices/0/delta/reasoning_content")
-                        .is_some()
+                    || providers::chat_reasoning_text(&value["choices"][0]["delta"]).is_some()
                 {
                     bail!("unsupported provider stream: OpenAI tool/reasoning delta");
                 }
@@ -12570,15 +12650,6 @@ mod tests {
     /// without bound.
     #[test]
     fn empty_data_lines_cannot_pad_past_the_sse_frame_cap() {
-        assert_eq!(
-            accumulated_sse_frame_bytes(0, None, std::iter::repeat_n("", MAX_SSE_FRAME_BYTES + 1)),
-            MAX_SSE_FRAME_BYTES,
-            "N empty lines join to N - 1 separator bytes"
-        );
-        assert!(
-            accumulated_sse_frame_bytes(0, None, std::iter::repeat_n("", MAX_SSE_FRAME_BYTES + 2))
-                > MAX_SSE_FRAME_BYTES
-        );
         // End to end: the decoder rejects the padded frame instead of buffering
         // it. Before the fix this push returned `Ok` with a `data` vector of
         // over a million empty strings.
@@ -12586,6 +12657,142 @@ mod tests {
         let wire = "data:\n".repeat(MAX_SSE_FRAME_BYTES + 2);
         let error = decoder.push(wire.as_bytes()).unwrap_err().to_string();
         assert!(error.contains("frame exceeds"), "{error}");
+    }
+
+    #[test]
+    fn sse_frame_cap_applies_before_dispatch_for_every_chunk_boundary() {
+        for size in [MAX_SSE_FRAME_BYTES, MAX_SSE_FRAME_BYTES + 1] {
+            let wire = format!("data: {}\r\n\r\n", "x".repeat(size));
+            for chunk_size in [4096, wire.len(), wire.len() - 2] {
+                let mut decoder = SseDecoder::default();
+                let mut frames = Vec::new();
+                let mut rejected = false;
+                for chunk in wire.as_bytes().chunks(chunk_size) {
+                    match decoder.push(chunk) {
+                        Ok(decoded) => frames.extend(decoded),
+                        Err(error) => {
+                            assert!(error.to_string().contains("frame exceeds"));
+                            rejected = true;
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(rejected, size > MAX_SSE_FRAME_BYTES);
+                if !rejected {
+                    assert_eq!(frames.len(), 1);
+                    assert_eq!(frames[0].data.len(), size);
+                    assert!(decoder.is_clean());
+                } else {
+                    assert!(
+                        frames.is_empty(),
+                        "an oversized frame must never be emitted"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sse_frame_cap_accepts_replacement_events_for_every_prefix_split() {
+        let first = format!("event: {}\n", "x".repeat(MAX_SSE_FRAME_BYTES));
+        let replacement = b"event: tiny\n\n";
+        let mut unsplit = SseDecoder::default();
+        assert!(unsplit.push(first.as_bytes()).unwrap().is_empty());
+        assert_eq!(unsplit.push(replacement).unwrap().len(), 1);
+        for split in 1..replacement.len() {
+            let mut decoder = SseDecoder::default();
+            assert!(decoder.push(first.as_bytes()).unwrap().is_empty());
+            let mut frames = decoder.push(&replacement[..split]).unwrap();
+            frames.extend(decoder.push(&replacement[split..]).unwrap());
+            assert_eq!(frames.len(), 1, "split {split}");
+            assert_eq!(frames[0].event.as_deref(), Some("tiny"), "split {split}");
+            assert!(frames[0].data.is_empty(), "split {split}");
+            assert!(decoder.is_clean(), "split {split}");
+        }
+    }
+
+    #[test]
+    fn sse_frame_cap_ignores_fragmented_comments_and_unknown_fields() {
+        let first = format!("data: {}\n", "x".repeat(MAX_SSE_FRAME_BYTES));
+        for ignored in [": heartbeat\n\n", "retry: 1000\n\n", "id: event-id\n\n"] {
+            let mut unsplit = SseDecoder::default();
+            assert!(unsplit.push(first.as_bytes()).unwrap().is_empty());
+            assert_eq!(unsplit.push(ignored.as_bytes()).unwrap().len(), 1);
+            for split in 1..ignored.len() {
+                let mut decoder = SseDecoder::default();
+                assert!(decoder.push(first.as_bytes()).unwrap().is_empty());
+                let mut frames = decoder.push(&ignored.as_bytes()[..split]).unwrap();
+                frames.extend(decoder.push(&ignored.as_bytes()[split..]).unwrap());
+                assert_eq!(frames.len(), 1, "{ignored:?} split {split}");
+                assert_eq!(frames[0].data.len(), MAX_SSE_FRAME_BYTES);
+                assert!(frames[0].event.is_none());
+                assert!(decoder.is_clean(), "{ignored:?} split {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn sse_frame_cap_bounds_ignored_lines_for_every_chunk_boundary() {
+        for size in [MAX_SSE_FRAME_BYTES, MAX_SSE_FRAME_BYTES + 1] {
+            let wire = format!(":{}\n\n", "x".repeat(size - 1));
+            for chunk_size in [4096, wire.len(), wire.len() - 2] {
+                let mut decoder = SseDecoder::default();
+                let mut rejected = false;
+                for chunk in wire.as_bytes().chunks(chunk_size) {
+                    match decoder.push(chunk) {
+                        Ok(frames) => assert!(frames.is_empty()),
+                        Err(error) => {
+                            assert!(error.to_string().contains("frame exceeds"));
+                            rejected = true;
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(rejected, size > MAX_SSE_FRAME_BYTES);
+                if !rejected {
+                    assert!(decoder.is_clean());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sse_frame_accounting_resets_after_dispatch_and_done_flush() {
+        let mut decoder = SseDecoder::default();
+        decoder
+            .push(b"event: previous\ndata: one\ndata: two\n")
+            .unwrap();
+        assert_eq!(decoder.data_bytes, "one\ntwo".len());
+        assert_eq!(decoder.push(b"\ndata: [DONE]\n").unwrap().len(), 1);
+        assert_eq!(decoder.flush_terminator(), Some(unnamed("[DONE]")));
+        assert_eq!(decoder.data_bytes, 0);
+        assert!(decoder.is_clean());
+        let wire = format!("data: {}\n\n", "x".repeat(MAX_SSE_FRAME_BYTES));
+        assert_eq!(
+            decoder.push(wire.as_bytes()).unwrap()[0].data.len(),
+            MAX_SSE_FRAME_BYTES
+        );
+    }
+
+    #[test]
+    fn sse_decoder_is_near_linear_for_fragmented_multiline_frames() {
+        fn decode(lines: usize) -> Duration {
+            let mut decoder = SseDecoder::default();
+            let start = Instant::now();
+            for _ in 0..lines {
+                assert!(decoder.push(b"data:\n").unwrap().is_empty());
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(decoder.push(b"\n").unwrap()[0].data.len(), lines - 1);
+            elapsed
+        }
+        let _ = decode(1_000);
+        let small = decode(20_000);
+        let large = decode(40_000);
+        assert!(
+            large <= small * 3 + Duration::from_millis(100),
+            "fragmented frame processing rescanned old lines: {small:?} vs {large:?}"
+        );
     }
 
     /// Regression for the decoder's old per-line `drain`: it moved the whole
@@ -13861,6 +14068,47 @@ mod tests {
             ptl_error(429, "slow down").to_string(),
             "API Error: Request rejected (429) · slow down"
         );
+    }
+
+    #[test]
+    fn openai_input_overflow_signals_reactive_compaction_without_reducing_output() {
+        let message = "This model's maximum context length is 1000000 tokens. However, your messages resulted in 1069037 tokens. Please reduce the length of the messages.";
+        for status in [400, 413, 422] {
+            let error = ptl_error(status, message);
+            assert_eq!(
+                error.kind(),
+                ProviderErrorKind::Protocol(ProtocolErrorKind::PromptTooLong)
+            );
+            let verdict = error.prompt_too_long().unwrap();
+            assert_eq!(verdict.counts.actual_tokens, Some(1_069_037));
+            assert_eq!(verdict.counts.limit_tokens, Some(1_000_000));
+            assert_eq!(verdict.token_gap, Some(69_037));
+            assert_eq!(
+                crate::compact::prompt_too_long_action(
+                    Some(&verdict),
+                    false,
+                    false,
+                    true,
+                    Some("repl_main_thread"),
+                ),
+                crate::compact::PromptTooLongAction::CompactAndRetry
+            );
+            assert_eq!(
+                parse_max_tokens_context_overflow(status, message)
+                    .unwrap()
+                    .max_tokens_override_for(None),
+                None
+            );
+        }
+        let output_only = ptl_error(
+            400,
+            "This model's maximum context length is 16385 tokens. However, you requested 17426 tokens (1530 in the messages, 15896 in the completion).",
+        );
+        assert_eq!(
+            output_only.kind(),
+            ProviderErrorKind::Protocol(ProtocolErrorKind::ContextOverflow)
+        );
+        assert!(output_only.prompt_too_long().is_none());
     }
 
     /// A 400 whose text reports prompt-too-long is deterministic, so legacy does
@@ -16395,6 +16643,25 @@ mod tests {
             1_000_000 - 20_000 - 13_000,
             "the discovered window must reach auto-compact immediately"
         );
+        // One probe must cache BOTH facts, or the output allowance keeps its
+        // 8k guess while the window is already 1M.
+        let cached = crate::deployment_limits::load_cached(
+            &client.settings.config_dir,
+            &client.deployment_origin(),
+            &model,
+        )
+        .expect("the probe must persist its answer");
+        assert_eq!(cached.context_window, Some(1_000_000));
+        assert_eq!(cached.max_output, Some(128_000));
+        assert_eq!(
+            crate::deployment_limits::max_output_for(None, &model),
+            Some(128_000),
+            "the output ceiling must be registered for this process too"
+        );
+        // The cache is what makes the startup probe cheap: a second warm call
+        // must answer from disk instead of opening a socket to a server that
+        // has already shut down.
+        client.warm_deployment_limits(&model);
     }
 
     #[test]
@@ -16412,7 +16679,11 @@ mod tests {
             reasoning_effort: Some("high".into()),
             ..Default::default()
         };
-        assert_eq!(client.output_token_limit(&high), 8192);
+        assert_eq!(
+            client.output_token_limit(&high),
+            COMPAT_ADAPTIVE_HIGH_OUTPUT,
+            "an unknown self-hosted deployment gets the adaptive high-effort allowance"
+        );
         client
             .remember_output_limit(&settings.model, 128_000)
             .unwrap();
@@ -16446,19 +16717,22 @@ mod tests {
             assert_eq!(reopened.output_token_limit(&options), cap);
         }
         reopened.set_model("tenant/other").unwrap();
-        assert_eq!(reopened.output_token_limit(&high), 8192);
+        assert_eq!(
+            reopened.output_token_limit(&high),
+            COMPAT_ADAPTIVE_HIGH_OUTPUT
+        );
         reopened.set_model(settings.model.clone()).unwrap();
         let mut other = settings.clone();
         other.base_url = "http://127.0.0.1:7/other/v1".into();
         assert_eq!(
             ApiClient::new(other).unwrap().output_token_limit(&high),
-            8192
+            COMPAT_ADAPTIVE_HIGH_OUTPUT
         );
         let mut other = settings.clone();
         other.api_format = ApiFormat::OpenaiResponses;
         assert_eq!(
             ApiClient::new(other).unwrap().output_token_limit(&high),
-            8192
+            COMPAT_ADAPTIVE_HIGH_OUTPUT
         );
 
         let deployment_cache = crate::deployment_limits::cache_path(
@@ -16472,7 +16746,10 @@ mod tests {
         assert_eq!(reopened.output_token_limit(&automatic), 8192);
         for invalid in ["0", "invalid", "4294967296"] {
             std::fs::write(&cache, invalid).unwrap();
-            assert_eq!(reopened.output_token_limit(&high), 8192);
+            assert_eq!(
+                reopened.output_token_limit(&high),
+                COMPAT_ADAPTIVE_HIGH_OUTPUT
+            );
         }
         reopened
             .remember_output_limit(&settings.model, 2048)
@@ -19518,6 +19795,348 @@ mod tests {
     }
 
     #[test]
+    fn openai_context_overflow_retries_using_the_reported_input_not_the_total() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_CODE_EXTRA_BODY", ""),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let overflow = r#"{"error":{"message":"This model's maximum context length is 16385 tokens. However, you requested 17426 tokens (1530 in the messages, 15896 in the completion). Please reduce the length of the messages or completion."}}"#;
+        for status in [400, 413, 422] {
+            let (base_url, server) = recorded_loopback_server(vec![
+                (status, Vec::new(), overflow.to_owned()),
+                (
+                    200,
+                    Vec::new(),
+                    r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#
+                        .to_owned(),
+                ),
+            ]);
+            let mut settings = local_client(ApiFormat::Openai, base_url).settings_snapshot();
+            settings.config_dir = home.path().join(format!("config-{status}"));
+            settings.model = "tenant/context-overflow".into();
+            settings.max_tokens = Some(15_896);
+            let mut client = ApiClient::new(settings).unwrap();
+            client.set_retry_policy(RetryPolicy {
+                max_retries: 1,
+                base_delay: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(2),
+                ..RetryPolicy::default()
+            });
+            assert_eq!(client.send(&[Message::user("hi")]).unwrap(), "ok");
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 2, "status {status}");
+            assert_eq!(captured_body(&requests[0])["max_tokens"], json!(15_896));
+            assert_eq!(captured_body(&requests[1])["max_tokens"], json!(13_855));
+        }
+    }
+
+    /// The adaptive allowance is a guess for a self-hosted deployment with no
+    /// published limit. A strict gateway rejects it once; the retry must use
+    /// the conservative compat default and the accepted ceiling must be cached
+    /// so the next turn starts there instead of paying the rejection again.
+    #[test]
+    fn a_strict_gateway_rejects_the_adaptive_allowance_and_retries_at_the_default() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_CODE_EXTRA_BODY", ""),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let too_large = r#"{"error":{"type":"invalid_request_error","message":"max_tokens is too large: 32768. This model supports at most 8192 completion tokens, whereas you provided 32768."}}"#;
+        let (base_url, server) = recorded_loopback_server(vec![
+            (400, Vec::new(), too_large.to_owned()),
+            (
+                200,
+                Vec::new(),
+                r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#.to_owned(),
+            ),
+        ]);
+        let mut settings = local_client(ApiFormat::Openai, base_url).settings_snapshot();
+        settings.config_dir = home.path().join("config");
+        settings.model = format!("tenant/strict-{}", std::process::id());
+        settings.max_tokens = None;
+        let mut client = ApiClient::new(settings).unwrap();
+        client.set_retry_policy(RetryPolicy {
+            max_retries: 2,
+            base_delay: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..RetryPolicy::default()
+        });
+        let options = RichOptions {
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let turn = client
+            .send_rich(
+                &[RichMessage::user("hi")],
+                &options,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(matches!(
+            turn.content.as_slice(),
+            [ContentBlock::Text(text)] if text == "ok"
+        ));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "the too-large 400 must be retried once");
+        assert_eq!(
+            captured_body(&requests[0])["max_tokens"],
+            json!(COMPAT_ADAPTIVE_HIGH_OUTPUT)
+        );
+        assert_eq!(
+            captured_body(&requests[1])["max_tokens"],
+            json!(COMPAT_OUTPUT_DEFAULT),
+            "the retry must lower the allowance instead of re-sending it"
+        );
+        assert_eq!(
+            client.output_token_limit(&options),
+            COMPAT_OUTPUT_DEFAULT,
+            "the accepted ceiling must be remembered for the next turn"
+        );
+    }
+
+    /// The same adaptive guess against a gateway that accepts it: one request,
+    /// at the larger allowance. Without this the test above cannot prove the
+    /// guess was ever sent (a client stuck at 8k would pass it).
+    #[test]
+    fn a_gateway_that_accepts_the_adaptive_allowance_gets_it_on_the_first_request() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_CODE_EXTRA_BODY", ""),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let (base_url, server) = recorded_loopback_server(vec![(
+            200,
+            Vec::new(),
+            r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#.to_owned(),
+        )]);
+        let mut settings = local_client(ApiFormat::Openai, base_url).settings_snapshot();
+        settings.config_dir = home.path().join("config");
+        settings.model = format!("tenant/accepting-{}", std::process::id());
+        settings.max_tokens = None;
+        let client = ApiClient::new(settings).unwrap();
+        let options = RichOptions {
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        client
+            .send_rich(
+                &[RichMessage::user("hi")],
+                &options,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            captured_body(&requests[0])["max_tokens"],
+            json!(COMPAT_ADAPTIVE_HIGH_OUTPUT)
+        );
+    }
+
+    /// A gateway that rejects a guessed allowance without naming a ceiling
+    /// still recovers: the fallback is the legacy compat default.
+    #[test]
+    fn a_rejection_without_a_named_ceiling_still_retries_at_the_default() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_CODE_EXTRA_BODY", ""),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let too_large = r#"{"error":{"type":"invalid_request_error","message":"max_tokens is too large for this deployment"}}"#;
+        let (base_url, server) = recorded_loopback_server(vec![
+            (400, Vec::new(), too_large.to_owned()),
+            (
+                200,
+                Vec::new(),
+                r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#
+                    .to_owned(),
+            ),
+        ]);
+        let mut settings = local_client(ApiFormat::OpenaiResponses, base_url).settings_snapshot();
+        settings.config_dir = home.path().join("config");
+        settings.model = format!("tenant/unnamed-{}", std::process::id());
+        settings.max_tokens = None;
+        let mut client = ApiClient::new(settings).unwrap();
+        client.set_retry_policy(RetryPolicy {
+            max_retries: 2,
+            base_delay: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..RetryPolicy::default()
+        });
+        let options = RichOptions {
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        client
+            .send_rich(
+                &[RichMessage::user("hi")],
+                &options,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            captured_body(&requests[0])["max_output_tokens"],
+            json!(COMPAT_ADAPTIVE_HIGH_OUTPUT)
+        );
+        assert_eq!(
+            captured_body(&requests[1])["max_output_tokens"],
+            json!(COMPAT_OUTPUT_DEFAULT)
+        );
+    }
+
+    /// A second rejection after the lowering must surface, not be re-read as a
+    /// context overflow (whose adjustment would RAISE the cap the gateway just
+    /// rejected and burn the remaining retries on a guaranteed 400).
+    #[test]
+    fn a_repeated_too_large_rejection_is_not_turned_into_a_raising_overflow_retry() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+            ("CLAUDE_CODE_EXTRA_BODY", ""),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let first = r#"{"error":{"type":"invalid_request_error","message":"max_tokens is too large: 32768. This model's maximum context length is 16384 tokens. However, your messages resulted in 4 tokens."}}"#;
+        let second = r#"{"error":{"type":"invalid_request_error","message":"max_tokens is too large: 8192. This model's maximum context length is 16384 tokens. However, your messages resulted in 4 tokens."}}"#;
+        let (base_url, server) = recorded_loopback_server(vec![
+            (400, Vec::new(), first.to_owned()),
+            (400, Vec::new(), second.to_owned()),
+        ]);
+        let mut settings = local_client(ApiFormat::Openai, base_url).settings_snapshot();
+        settings.config_dir = home.path().join("config");
+        settings.model = format!("tenant/repeated-{}", std::process::id());
+        settings.max_tokens = None;
+        let mut client = ApiClient::new(settings).unwrap();
+        client.set_retry_policy(RetryPolicy {
+            max_retries: 1,
+            base_delay: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..RetryPolicy::default()
+        });
+        let options = RichOptions {
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        assert!(
+            client
+                .send_rich(
+                    &[RichMessage::user("hi")],
+                    &options,
+                    &CancellationToken::new(),
+                )
+                .is_err(),
+            "a repeated rejection must surface"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the overflow parser must not raise the rejected cap into a third request"
+        );
+        assert_eq!(
+            captured_body(&requests[0])["max_tokens"],
+            json!(COMPAT_ADAPTIVE_HIGH_OUTPUT)
+        );
+        assert_eq!(
+            captured_body(&requests[1])["max_tokens"],
+            json!(COMPAT_OUTPUT_DEFAULT)
+        );
+    }
+
+    /// An operator ceiling is policy, not a guess: it is what the request
+    /// sends, and a gateway rejection of it surfaces instead of being
+    /// silently rewritten to a smaller value.
+    #[test]
+    fn an_explicit_output_allowance_wins_and_is_not_silently_lowered() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "48000"),
+            ("CLAUDE_CODE_EXTRA_BODY", ""),
+            ("CODENESS_CHAT_EFFORT_MODE", "auto"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let (base_url, server) = recorded_loopback_server(vec![(
+            200,
+            Vec::new(),
+            r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#.to_owned(),
+        )]);
+        let mut settings = local_client(ApiFormat::Openai, base_url).settings_snapshot();
+        settings.config_dir = home.path().join("config");
+        settings.model = format!("tenant/explicit-{}", std::process::id());
+        settings.max_tokens = None;
+        let client = ApiClient::new(settings.clone()).unwrap();
+        let options = RichOptions {
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        client
+            .send_rich(
+                &[RichMessage::user("hi")],
+                &options,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(
+            captured_body(&requests[0])["max_tokens"],
+            json!(48_000),
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS must beat the adaptive guess"
+        );
+
+        // A `/Settings` ceiling is honoured the same way, even when the
+        // gateway rejects it: the operator asked for that budget.
+        let mut settings = settings;
+        settings.max_tokens = Some(64_000);
+        settings.model = format!("tenant/explicit-rejected-{}", std::process::id());
+        let too_large = r#"{"error":{"type":"invalid_request_error","message":"max_tokens is too large: 64000. This model supports at most 8192 completion tokens."}}"#;
+        let (base_url, server) =
+            recorded_loopback_server(vec![(400, Vec::new(), too_large.to_owned())]);
+        settings.base_url = base_url;
+        let mut client = ApiClient::new(settings).unwrap();
+        client.set_retry_policy(RetryPolicy {
+            max_retries: 2,
+            base_delay: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..RetryPolicy::default()
+        });
+        assert!(
+            client
+                .send_rich(
+                    &[RichMessage::user("hi")],
+                    &options,
+                    &CancellationToken::new(),
+                )
+                .is_err(),
+            "an explicit ceiling the gateway rejects must surface"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1, "the explicit value must not be retried");
+        assert_eq!(captured_body(&requests[0])["max_tokens"], json!(64_000));
+    }
+
+    /// The adaptive branch exists only for the compat wires. A known Anthropic
+    /// model keeps its catalogue allowance and its thinking-budget plumbing.
+    #[test]
+    fn a_known_anthropic_model_keeps_its_catalogue_allowance() {
+        let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "");
+        let mut settings = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into())
+            .settings_snapshot();
+        settings.model = "claude-sonnet-4-6".into();
+        settings.max_tokens = None;
+        let client = ApiClient::new(settings).unwrap();
+        let options = RichOptions {
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        assert_eq!(client.output_token_limit(&options), 32_000);
+    }
+
+    #[test]
     fn overflow_retry_reclamps_the_generated_anthropic_budget() {
         let _env = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"),
@@ -20473,6 +21092,49 @@ mod tests {
             401
         );
         assert!(server.join().unwrap().contains("x-api-key: test-key"));
+    }
+
+    #[test]
+    fn default_oauth_refresh_is_bound_to_trusted_base_urls() {
+        let _environment = crate::env_guard::EnvGuard::set("USER_TYPE", "");
+        for (base_url, expected) in [
+            ("https://api.anthropic.com", true),
+            ("https://api.anthropic.com:443/v1", true),
+            ("https://api.anthropic.com/v1/", true),
+            ("http://127.0.0.1:9", false),
+            ("https://gateway.example/v1", false),
+            ("https://api.anthropic.com.attacker.example/v1", false),
+            ("https://api.anthropic.com:8443/v1", false),
+            ("https://api.anthropic.com/proxy", false),
+            ("https://api.anthropic.com/v1/proxy", false),
+        ] {
+            let mut client = local_client(ApiFormat::Anthropic, base_url.to_owned());
+            client.set_credentials("fake-explicit-bearer", true);
+            client.enable_oauth_refresh();
+            assert_eq!(client.oauth_refresh_enabled(), expected, "{base_url}");
+            assert_eq!(
+                client.credential_refresher().is_some(),
+                expected,
+                "{base_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_oauth_refresh_removes_an_explicit_refresher_on_untrusted_routes() {
+        let mut client = local_client(
+            ApiFormat::Anthropic,
+            "https://gateway.example/v1".to_owned(),
+        );
+        client.set_credentials("fake-explicit-bearer", true);
+        client.enable_oauth_refresh_with(Arc::new(|_| {
+            panic!("an untrusted route must not invoke the default refresh path")
+        }));
+        assert!(client.oauth_refresh_enabled());
+        client.enable_oauth_refresh();
+        assert!(!client.oauth_refresh_enabled());
+        assert!(client.credential_refresher().is_none());
+        assert_eq!(client.oauth_access_token(), None);
     }
 
     #[test]

@@ -1053,6 +1053,20 @@ fn chat_delta_string<'a>(field: &'a Value, label: &str) -> Result<Option<&'a str
     }
 }
 
+/// The reasoning spellings an OpenAI-compatible gateway puts on the Chat wire.
+///
+/// `reasoning_content` is the canonical one (DeepSeek, vLLM, Qwen); `reasoning`
+/// and `thinking` are emitted by gateways that grew out of other ecosystems.
+/// They are the same hidden channel, never visible text. The first non-empty
+/// string wins so a gateway that repeats the same text under two names cannot
+/// double the reasoning block.
+pub(super) fn chat_reasoning_text(value: &Value) -> Option<&str> {
+    ["reasoning_content", "reasoning", "thinking"]
+        .iter()
+        .filter_map(|field| value.get(*field).and_then(Value::as_str))
+        .find(|text| !text.is_empty())
+}
+
 // A partial member invalidates the whole batch: running its siblings before a
 // retry would make it unsafe to ask for a fresh set of calls.
 fn chat_tool_batch<'a>(
@@ -2692,7 +2706,7 @@ impl ProviderAdapter for Chat {
                 ));
             }
         }
-        if let Some(text) = message["reasoning_content"].as_str() {
+        if let Some(text) = chat_reasoning_text(message) {
             turn.content.push(ContentBlock::Reasoning(text.into()));
         }
         let output_cut = choices[0]["finish_reason"] == "length";
@@ -4395,10 +4409,7 @@ impl RichStream {
                         let key = self.text_key();
                         self.text(key, t, emit);
                     }
-                    if let Some(t) = c
-                        .pointer("/delta/reasoning_content")
-                        .and_then(Value::as_str)
-                    {
+                    if let Some(t) = chat_reasoning_text(&c["delta"]) {
                         // Chat has no provider block index, so reserve the tail of the
                         // ordering space; this also avoids duplicating it in turn.content.
                         self.reasoning(usize::MAX, t, emit);
@@ -7116,6 +7127,94 @@ mod tests {
                 .any(|e| matches!(e, RichEvent::ToolUseDelta { .. }))
         );
         assert!(RichStream::new(ApiFormat::Anthropic).finish().is_err());
+    }
+
+    /// Gateways spell the hidden reasoning channel three ways. All of them
+    /// must reach the reasoning block/events, none may leak into visible text,
+    /// and the first tool-call chunk (id/name/partial arguments) must survive
+    /// the continuation frames.
+    #[test]
+    fn chat_stream_preserves_gateway_reasoning_spellings_and_the_first_tool_chunk() {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"choices":[{"delta":{"reasoning_content":"step one "}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"step two "}}]}"#,
+            r#"{"choices":[{"delta":{"thinking":"step three"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"Read","arguments":"{\"file_path\":\""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"a\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}"#,
+            "[DONE]",
+        ] {
+            stream
+                .accept(frame, &mut |event| events.push(event))
+                .unwrap();
+        }
+        assert!(stream.is_complete());
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.text(), "", "reasoning must not become visible text");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "call-1");
+        assert_eq!(turn.tool_calls[0].name, "Read");
+        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
+        assert_eq!(turn.usage.as_ref().unwrap()["total_tokens"], 7);
+        assert!(
+            turn.content.contains(&ContentBlock::Reasoning(
+                "step one step two step three".into()
+            )),
+            "{:?}",
+            turn.content
+        );
+        let reasoning = events
+            .iter()
+            .filter_map(|event| match event {
+                RichEvent::Reasoning(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reasoning, ["step one ", "step two ", "step three"]);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RichEvent::ToolUseDelta { arguments, .. } if arguments == "{\"file_path\":\"")),
+            "the first argument chunk was lost: {events:?}"
+        );
+    }
+
+    #[test]
+    fn chat_nonstreaming_turn_reads_gateway_reasoning_aliases() {
+        let provider = adapter(ApiFormat::Openai);
+        for field in ["reasoning_content", "reasoning", "thinking"] {
+            let response = json!({
+                "choices":[{
+                    "message":{"content":"answer", field:"hidden"},
+                    "finish_reason":"stop"
+                }]
+            });
+            let turn = provider.turn(&response).unwrap();
+            assert!(
+                turn.content
+                    .contains(&ContentBlock::Reasoning("hidden".into())),
+                "{field}: {:?}",
+                turn.content
+            );
+            assert_eq!(turn.text(), "answer", "{field}");
+            let follow_up = provider
+                .rich_body(
+                    "tenant/model",
+                    8192,
+                    &[
+                        RichMessage::user("first turn"),
+                        turn.assistant_message(),
+                        RichMessage::user("continue"),
+                    ],
+                    &RichOptions::default(),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(follow_up["messages"][1]["reasoning_content"], "hidden");
+        }
     }
 
     /// Lane D (2026-11-07), mock-fixture parity: Chat tool id changing

@@ -1,4 +1,4 @@
-﻿//! 529-retry + model-fallback state machine, ported from legacy
+//! 529-retry + model-fallback state machine, ported from legacy
 //! `src/services/api/withRetry.ts` (822 lines).
 //!
 //! What is ported here is the deterministic decision logic and the loop state
@@ -250,7 +250,7 @@ use std::collections::BTreeMap;
 /// Legacy `DEFAULT_MAX_RETRIES` (`src/services/api/withRetry.ts:52`).
 pub const DEFAULT_MAX_RETRIES: usize = 10;
 /// Legacy `FLOOR_OUTPUT_TOKENS` (`:53`).
-pub const FLOOR_OUTPUT_TOKENS: i64 = 3000;
+pub use crate::api_errors::FLOOR_OUTPUT_TOKENS;
 /// Legacy `MAX_529_RETRIES` (`:54`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_529_RETRIES: usize = 3;
@@ -1316,152 +1316,115 @@ fn get_rate_limit_reset_delay_ms(error: &ApiFailure, now_ms: i64) -> Option<i64>
 // Context-overflow parsing
 // ---------------------------------------------------------------------------
 
-/// Legacy `parseMaxTokensContextOverflowError` (`withRetry.ts:550-595`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContextOverflow {
-    pub input_tokens: i64,
-    pub max_tokens: i64,
-    pub context_limit: i64,
-}
+pub use crate::api_errors::ContextOverflow;
 
-const CONTEXT_OVERFLOW_PREFIX: &str = "input length and `max_tokens` exceed context limit: ";
-
-/// Recognise the OpenAI-compatible spellings of a context overflow and recover
-/// the two numbers that matter.
-///
-/// Anthropic answers a 400 with one exact sentence, which the legacy parser
-/// below matches. Every OpenAI-compatible gateway instead reports the generic
-/// error, and the shapes vary:
-///
-/// * `This model's maximum context length is 1000000 tokens. However, your
-///   messages resulted in 1069037 tokens. Please reduce the length of the
-///   messages.` (OpenAI, vLLM, LiteLLM)
-/// * `{"error":{"code":"context_length_exceeded","message":"..."}}`
-/// * `request too large` / `prompt is too long` with only the limit published
-///
-/// Before this branch existed, none of them classified as an overflow: the
-/// request stayed non-retryable, the turn died, and the user had to start a new
-/// session by hand. The recovery is the same one the Anthropic sentence gets —
-/// re-send with a smaller `max_tokens` — so the parse feeds the same
-/// [`ContextOverflow`] shape.
-///
-/// When the message publishes the limit but not the input size, `input_tokens`
-/// is left at 0 and the caller's adjustment therefore offers the whole window;
-/// the provider's own next error then narrows it, which is still better than a
-/// dead turn.
+#[cfg(test)]
 pub fn parse_openai_context_overflow(error: &ApiFailure) -> Option<ContextOverflow> {
-    if !matches!(error.status, Some(400 | 413 | 422)) || error.message.is_empty() {
-        return None;
-    }
-    let lower = error.message.to_ascii_lowercase();
-    let named = lower.contains("context_length_exceeded")
-        || lower.contains("maximum context length")
-        || lower.contains("exceeds the context window")
-        || lower.contains("context window exceeded")
-        || lower.contains("request too large")
-        || lower.contains("reduce the length of the messages")
-        || lower.contains("too many tokens")
-        || (lower.contains("prompt is too long") && lower.contains("maximum"));
-    if !named {
-        return None;
-    }
-    let number_before = |haystack: &str, marker: &str| -> Option<i64> {
-        let index = haystack.find(marker)?;
-        let before = &haystack[..index];
-        let digits: String = before
-            .chars()
-            .rev()
-            .skip_while(|ch| ch.is_whitespace())
-            .take_while(char::is_ascii_digit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        digits.parse::<i64>().ok()
-    };
-    let number_after = |haystack: &str, marker: &str| -> Option<i64> {
-        let rest = haystack.split_once(marker)?.1;
-        let digits: String = rest
-            .trim_start()
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        digits.parse::<i64>().ok()
-    };
-    let context_limit = number_after(&lower, "maximum context length is")
-        .or_else(|| number_after(&lower, "context limit of"))
-        .or_else(|| number_after(&lower, "maximum of"))
-        .or_else(|| {
-            // `limit: 1000000` / `limit 1000000` spellings.
-            number_after(&lower, "limit:").or_else(|| number_after(&lower, "limit "))
-        })
-        // "… is 1000000 tokens": the first occurrence of ` tokens` is the
-        // published ceiling in every OpenAI-shaped message seen so far.
-        .or_else(|| number_before(&lower, " tokens"))
-        .filter(|limit| *limit > 0)?;
-    let input_tokens = number_after(&lower, "messages resulted in")
-        .or_else(|| number_after(&lower, "requested"))
-        .or_else(|| number_after(&lower, "you sent"))
-        .or_else(|| number_after(&lower, "input length"))
-        .filter(|tokens| *tokens > 0)
-        .unwrap_or(0);
-    let max_tokens = number_after(&lower, "completion tokens")
-        .or_else(|| number_after(&lower, "max_tokens"))
-        .or_else(|| number_after(&lower, "max output tokens"))
-        .filter(|tokens| *tokens > 0)
-        .unwrap_or(0);
-    Some(ContextOverflow {
-        input_tokens,
-        max_tokens,
-        context_limit,
-    })
+    crate::api_errors::parse_openai_context_overflow(error.status?, &error.message)
 }
 
 pub fn parse_max_tokens_context_overflow_error(error: &ApiFailure) -> Option<ContextOverflow> {
-    if error.status != Some(400) || error.message.is_empty() {
-        return None;
-    }
-    // The first-party prompt-too-long sentence reports the input and the
-    // window. If the input ALONE is already over the limit, lowering
-    // `max_tokens` cannot recover the request; retrying it only burns the full
-    // retry budget. Let the provider error reach prompt-too-long compaction.
-    if crate::api::is_prompt_too_long_text(&error.message) {
-        let counts = crate::api::parse_prompt_too_long_token_counts(&error.message);
-        if let (Some(actual), Some(limit)) = (counts.actual_tokens, counts.limit_tokens)
-            && actual >= limit
-        {
-            return None;
-        }
-    }
-    if !error
-        .message
-        .contains("input length and `max_tokens` exceed context limit")
-    {
-        return parse_openai_context_overflow(error);
-    }
-    let rest = error.message.split_once(CONTEXT_OVERFLOW_PREFIX)?.1;
-    let (input_tokens, rest) = take_digits(rest)?;
-    let rest = rest.strip_prefix(" + ")?;
-    let (max_tokens, rest) = take_digits(rest)?;
-    let rest = rest.strip_prefix(" > ")?;
-    let (context_limit, _) = take_digits(rest)?;
-    Some(ContextOverflow {
-        input_tokens,
-        max_tokens,
-        context_limit,
-    })
+    crate::api_errors::parse_max_tokens_context_overflow(error.status?, &error.message)
 }
 
-/// Consume a leading run of ASCII digits, returning the value and the rest.
-fn take_digits(raw: &str) -> Option<(i64, &str)> {
-    let end = raw
-        .find(|ch: char| !ch.is_ascii_digit())
-        .unwrap_or(raw.len());
-    if end == 0 {
+// ---------------------------------------------------------------------------
+// Output-allowance rejections
+// ---------------------------------------------------------------------------
+
+/// A provider's "the output allowance you asked for is larger than this
+/// deployment accepts" 400.
+///
+/// This is a different failure from the context-overflow sentence legacy
+/// parses: the input fits, only the requested completion budget is too big.
+/// Gateways spell it several ways and only some name the ceiling, so the
+/// parser reports one when it finds it and the caller falls back to the
+/// conservative compat default otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OutputCapRejection {
+    /// The ceiling the provider named, when it named one. `None` means the
+    /// rejection is real but the message did not publish a number.
+    pub ceiling: Option<u32>,
+}
+
+/// Recognise a 400/422 that rejects the requested output allowance.
+///
+/// Deliberately stricter than [`crate::api_errors::parse_openai_context_overflow`]: a message is
+/// only an output-cap rejection when it names one of the output field
+/// spellings (`max_tokens`, `max_completion_tokens`, `max_output_tokens`,
+/// `maxOutputTokens`, or "completion/output tokens") AND says that value is
+/// too large. A bare `max_tokens: Field required` is not this class, and the
+/// `input length and max_tokens exceed context limit` sentence is excluded so
+/// the existing overflow recovery keeps owning it.
+pub(crate) fn parse_max_tokens_too_large(status: u16, message: &str) -> Option<OutputCapRejection> {
+    if !matches!(status, 400 | 422) || message.is_empty() {
         return None;
     }
-    let value = raw[..end].parse::<i64>().ok()?;
-    Some((value, &raw[end..]))
+    let lower = message.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|ch| !matches!(ch, '_' | '-' | ' '))
+        .collect();
+    let names_cap = compact.contains("maxtokens")
+        || compact.contains("maxcompletiontokens")
+        || compact.contains("maxoutputtokens")
+        || lower.contains("completion tokens")
+        || lower.contains("output tokens");
+    let too_large = lower.contains("too large")
+        || lower.contains("too many")
+        || lower.contains("exceeds the maximum")
+        || lower.contains("exceed the maximum")
+        || lower.contains("exceeds the limit")
+        || lower.contains("greater than the maximum")
+        || lower.contains("maximum allowed number of")
+        || lower.contains("must be less than or equal to")
+        || lower.contains("is larger than the maximum");
+    if !names_cap || !too_large {
+        return None;
+    }
+    // The legacy overflow sentence and the OpenAI context-overflow sentence
+    // are a different recovery. `input length and … > …` is the Anthropic
+    // spelling; `maximum context length is …` alone is not enough to exclude
+    // (OpenAI appends it to its max_tokens-too-large 400), only the sentence
+    // that reports the input length is.
+    if lower.contains("context limit") || lower.contains("context_length_exceeded") {
+        return None;
+    }
+    let number_after = |haystack: &str, marker: &str| -> Option<u32> {
+        let rest = haystack.split_once(marker)?.1.trim_start();
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok().filter(|value| *value > 0)
+    };
+    let ceiling = [
+        "supports at most ",
+        "support at most ",
+        "maximum allowed number of output tokens is ",
+        "maximum number of output tokens is ",
+        "maximum completion tokens is ",
+        "maximum output tokens is ",
+        "maximum output is ",
+        "max output tokens of ",
+        "max completion tokens of ",
+        "upper limit is ",
+        "must be less than or equal to ",
+        "expected an integer <= ",
+        "expected an integer less than or equal to ",
+        "less than or equal to ",
+        "reduce the output allowance to ",
+        "reduce max_tokens to ",
+        "reduce max_completion_tokens to ",
+        "reduce max_output_tokens to ",
+        "reduce it to ",
+        "reduce to ",
+    ]
+    .iter()
+    .find_map(|marker| number_after(&lower, marker))
+    .or_else(|| {
+        // `max_tokens: 40000 > 32000` / `max_tokens 40000 exceeds 32000`:
+        // the value after the comparison is the provider's ceiling.
+        let (_, rest) = lower.split_once(" > ")?;
+        number_after(rest, "")
+    });
+    Some(OutputCapRejection { ceiling })
 }
 
 // ---------------------------------------------------------------------------
@@ -3639,6 +3602,88 @@ mod tests {
         );
         assert_eq!(observer.count("overflow_floor:1000"), 1);
         assert_eq!(script.seen.len(), 1);
+    }
+
+    /// The output-allowance 400 is a separate class from the context-overflow
+    /// sentence. Gateways name the ceiling in several shapes; the parser must
+    /// find it when present and stay out of the way when the message is a
+    /// different failure that merely mentions `max_tokens`.
+    #[test]
+    fn a_too_large_output_allowance_names_its_ceiling_when_the_provider_does() {
+        for (message, expected) in [
+            (
+                "max_tokens is too large: 32768. This model supports at most 8192 completion tokens, whereas you provided 32768.",
+                Some(8192),
+            ),
+            (
+                "max_completion_tokens is too large: 65536. This model supports at most 16384 completion tokens.",
+                Some(16384),
+            ),
+            (
+                "max_tokens: 100000 > 64000, which is the maximum allowed number of output tokens for claude-sonnet-4-5-20250929",
+                Some(64_000),
+            ),
+            (
+                "maxOutputTokens must be less than or equal to 65536",
+                Some(65_536),
+            ),
+            (
+                "The requested max_tokens exceeds the maximum number of output tokens is 32000",
+                Some(32_000),
+            ),
+            (
+                "max_tokens is too large: 64000. Model gpt-4 has max output tokens of 8192",
+                Some(8192),
+            ),
+            (
+                "Invalid 'max_completion_tokens': integer too large. Expected an integer <= 16384.",
+                Some(16_384),
+            ),
+            ("max_tokens is too large for this deployment", None),
+        ] {
+            assert_eq!(
+                parse_max_tokens_too_large(400, message).unwrap().ceiling,
+                expected,
+                "{message}"
+            );
+        }
+        // A 400 from a gateway that reports OpenAI's maximum context length
+        // alongside the rejected max_tokens is still this class; the window
+        // number is not an output ceiling.
+        assert_eq!(
+            parse_max_tokens_too_large(
+                400,
+                "max_tokens is too large: 32768. This model's maximum context length is 16384 tokens. However, your messages resulted in 4 tokens.",
+            )
+            .unwrap()
+            .ceiling,
+            None
+        );
+    }
+
+    #[test]
+    fn other_max_tokens_failures_are_not_output_allowance_rejections() {
+        for (status, message) in [
+            (
+                400,
+                "input length and `max_tokens` exceed context limit: 100000 + 20000 > 200000",
+            ),
+            (
+                400,
+                "This model's maximum context length is 1000000 tokens. However, your messages resulted in 1069037 tokens.",
+            ),
+            (400, "max_tokens: Field required"),
+            (400, "max_tokens must be greater than 0"),
+            (400, "invalid max_tokens"),
+            (500, "max_tokens is too large: 32768"),
+            (429, "max_tokens is too large: 32768"),
+        ] {
+            assert_eq!(
+                parse_max_tokens_too_large(status, message),
+                None,
+                "status {status}: {message}"
+            );
+        }
     }
 
     #[test]

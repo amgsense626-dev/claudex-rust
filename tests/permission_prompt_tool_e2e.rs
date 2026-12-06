@@ -91,10 +91,25 @@ struct Provider {
 }
 
 fn start_provider(target: &Path) -> Provider {
+    start_provider_with_writes(target, 1)
+}
+
+fn start_provider_with_writes(target: &Path, write_turns: usize) -> Provider {
+    let writes: Vec<String> = (0..write_turns)
+        .map(|index| {
+            let mut value: Value = serde_json::from_str(&write_turn(target)).unwrap();
+            value["choices"][0]["message"]["tool_calls"][0]["id"] =
+                json!(format!("write-{}", index + 1));
+            value.to_string()
+        })
+        .collect();
+    start_provider_with_replies(writes)
+}
+
+fn start_provider_with_replies(writes: Vec<String>) -> Provider {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let write = write_turn(target);
     let done = final_turn();
     let (sender, bodies) = mpsc::channel();
     let handle = thread::spawn(move || {
@@ -148,7 +163,7 @@ fn start_provider(target: &Path) -> Provider {
             }
             let body = String::from_utf8_lossy(&data[header_end..header_end + length]).into_owned();
             let _ = sender.send(body.clone());
-            let reply = if turn == 0 { &write } else { &done };
+            let reply = writes.get(turn).unwrap_or(&done);
             turn += 1;
             let _ = write!(
                 socket,
@@ -248,6 +263,16 @@ fn read_calls(log: &Path) -> Vec<Value> {
 /// Run the real binary on the given argv, stdout/stderr piped (a real
 /// non-terminal `-p` run), with every ambient provider/credential var removed.
 fn run_cli(dir: &Path, provider: &Provider, mcp_mode: &str, prompt_tool: Option<&str>) -> Run {
+    run_cli_with_tool(dir, provider, mcp_mode, prompt_tool, "Write")
+}
+
+fn run_cli_with_tool(
+    dir: &Path,
+    provider: &Provider,
+    mcp_mode: &str,
+    prompt_tool: Option<&str>,
+    tool: &str,
+) -> Run {
     let home = dir.join("home");
     std::fs::create_dir_all(home.join(".codeness")).unwrap();
     let log = dir.join("prompt-calls.jsonl");
@@ -255,7 +280,13 @@ fn run_cli(dir: &Path, provider: &Provider, mcp_mode: &str, prompt_tool: Option<
     let _ = std::fs::remove_file(&log);
     let _ = std::fs::remove_file(&target);
 
-    let args = cli_args(dir, &provider.url, mcp_mode, prompt_tool);
+    let mut args = cli_args(dir, &provider.url, mcp_mode, prompt_tool);
+    let tool_index = args
+        .iter()
+        .position(|argument| argument == "--tools")
+        .unwrap()
+        + 1;
+    args[tool_index] = tool.to_owned();
     let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .args(&args)
@@ -268,6 +299,7 @@ fn run_cli(dir: &Path, provider: &Provider, mcp_mode: &str, prompt_tool: Option<
         .env("USERPROFILE", &home)
         .env("CODENESS_API_KEY", "fixture-key")
         .env("CLAUDE_CODE_MAX_RETRIES", "0")
+        .env("CLAUDE_CODE_USE_POWERSHELL_TOOL", "1")
         .env("API_TIMEOUT_MS", "15000");
     for name in REMOVE_ENV {
         command.env_remove(name);
@@ -384,4 +416,84 @@ fn flag_on_denied_by_the_prompt_tool_does_not_run_the_tool() {
         "a denied Write must NOT run\noutput: {}",
         run.output
     );
+}
+
+#[test]
+fn prompt_session_permission_update_preapproves_the_next_model_turn() {
+    let dir = scratch("session-update");
+    let provider = start_provider_with_writes(&dir.join("prompt-target.txt"), 2);
+    let run = run_cli(&dir, &provider, "allow_session", Some(PROMPT_TOOL));
+    assert_eq!(run.code, Some(0), "{}", run.output);
+    assert_eq!(run.provider_bodies.len(), 3, "{}", run.output);
+    assert_eq!(
+        run.prompt_calls.len(),
+        1,
+        "the session grant must suppress a second prompt: {:?}",
+        run.prompt_calls
+    );
+    assert_eq!(run.written.as_deref(), Some("ORIGINAL-FROM-MODEL"));
+    assert!(
+        !dir.join("home/.codeness/settings.json").exists(),
+        "a session grant must not be persisted"
+    );
+}
+
+#[test]
+fn prompt_user_permission_update_is_saved_and_preapproves_the_next_turn() {
+    let dir = scratch("user-update");
+    let provider = start_provider_with_writes(&dir.join("prompt-target.txt"), 2);
+    let run = run_cli(&dir, &provider, "allow_user", Some(PROMPT_TOOL));
+    assert_eq!(run.code, Some(0), "{}", run.output);
+    assert_eq!(run.prompt_calls.len(), 1, "{:?}", run.prompt_calls);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("home/.codeness/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["permissions"]["allow"], json!(["Write"]));
+}
+
+#[test]
+fn shell_command_grant_cannot_read_a_path_denied_by_file_rules() {
+    const CONTENT: &str = "private-dummy-for-permission-regression";
+    for denied in [false, true] {
+        let dir = scratch(if denied {
+            "shell-deny"
+        } else {
+            "shell-control"
+        });
+        std::fs::create_dir_all(dir.join("sensitive")).unwrap();
+        std::fs::write(dir.join("sensitive/probe.txt"), CONTENT).unwrap();
+        std::fs::create_dir_all(dir.join("home/.codeness")).unwrap();
+        std::fs::write(
+            dir.join("home/.codeness/settings.json"),
+            json!({"permissions":{
+                "allow":["PowerShell(Get-Content:*)"],
+                "deny":if denied { vec!["Read(sensitive/**)"] } else { Vec::new() }
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let call = json!({"choices":[{"message":{"content":null,"tool_calls":[{
+            "id":"read-private","type":"function","function":{
+                "name":"PowerShell",
+                "arguments":json!({"command":"Get-Content -LiteralPath sensitive/probe.txt"}).to_string()
+            }
+        }]},"finish_reason":"tool_calls"}]}).to_string();
+        let provider = start_provider_with_replies(vec![call]);
+        let run = run_cli_with_tool(&dir, &provider, "allow", None, "PowerShell");
+        assert_eq!(run.code, Some(0), "{}", run.output);
+        assert_eq!(run.provider_bodies.len(), 2, "{}", run.output);
+        assert_eq!(
+            run.provider_bodies[1].contains(CONTENT),
+            !denied,
+            "{}",
+            run.provider_bodies[1]
+        );
+        if denied {
+            assert!(
+                run.provider_bodies[1].contains("denied"),
+                "{}",
+                run.provider_bodies[1]
+            );
+        }
+    }
 }

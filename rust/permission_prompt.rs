@@ -512,7 +512,7 @@ fn safe_parse_json(text: &str) -> Option<Value> {
 /// the zod array schema at `PermissionPromptToolResultSchema.ts:50-59` is
 /// wrapped in `.catch(undefined)`: one malformed entry drops the *whole* array
 /// rather than rejecting the allow.
-fn permission_update_is_valid(update: &Value) -> bool {
+pub(crate) fn permission_update_is_valid(update: &Value) -> bool {
     const DESTINATIONS: [&str; 5] = [
         "userSettings",
         "projectSettings",

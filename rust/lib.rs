@@ -49,6 +49,9 @@ compile_error!("CodeNess is Windows-only; macOS/Linux builds are unsupported.");
 /// Attributed text helpers (commit/PR authorship lines, header rendering).
 pub mod attribution;
 
+/// Provider error parsers used by live request recovery and external tests.
+pub mod api_errors;
+
 /// Lock-free and parking-lot-based concurrency primitives shared across
 /// the codebase.
 pub mod concurrency_utils;

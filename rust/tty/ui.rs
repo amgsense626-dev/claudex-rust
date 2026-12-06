@@ -598,6 +598,26 @@ pub(super) fn wrap_dialog_lines(line: Line<'static>, width: u16) -> Vec<Line<'st
     rows
 }
 
+/// [`wrap_dialog_lines`] for an indented paragraph: continuation rows keep the
+/// paragraph's indent instead of dropping to column 0, where a description
+/// continuation reads like a new option row.
+pub(super) fn wrap_dialog_lines_indented(
+    line: Line<'static>,
+    width: u16,
+    indent: &str,
+) -> Vec<Line<'static>> {
+    if indent.is_empty() {
+        return wrap_dialog_lines(line, width);
+    }
+    let indent_width = u16::try_from(Span::raw(indent).width()).unwrap_or(u16::MAX);
+    let room = width.saturating_sub(indent_width).max(1);
+    let mut rows = wrap_dialog_lines(line, room);
+    for row in &mut rows {
+        row.spans.insert(0, Span::raw(indent.to_owned()));
+    }
+    rows
+}
+
 fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLayout {
     let plan = LayoutPlan::for_state(state);
     let limit = plan.limit;
@@ -628,7 +648,16 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
         } else {
             0
         };
-    let metrics = if state.chrome && !state.help_open && !suggestions && !state.multiline.active() {
+    // Without a credential the request footer would describe a placeholder
+    // model (`Balance`) and empty usage, which competes with the one actionable
+    // startup prompt. It returns as soon as the session can authenticate.
+    let credential_missing = credential_warning(state).is_some();
+    let metrics = if state.chrome
+        && !credential_missing
+        && !state.help_open
+        && !suggestions
+        && !state.multiline.active()
+    {
         state.identity.request_footer().rows(
             &state.identity.effort,
             now,
@@ -1874,7 +1903,7 @@ fn ellipsis_style_for(theme: &crate::tty::theme::Theme) -> Style {
 /// Cut a line to `room` display columns, adding an ellipsis in `ellipsis` style
 /// when it had to drop anything. Handles wide characters correctly by measuring
 /// actual display width rather than character count.
-fn trim_line_with_style(line: &Line<'_>, room: usize, ellipsis: Style) -> Line<'static> {
+pub(super) fn trim_line_with_style(line: &Line<'_>, room: usize, ellipsis: Style) -> Line<'static> {
     let copy = |spans: &[Span<'_>]| -> Vec<Span<'static>> {
         spans
             .iter()
@@ -2724,8 +2753,11 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
     // Four rows is exactly the title, model, project and optional action row.
     // At that exact fit the action row would leave no breathing room in a
     // seven-row terminal, so keep the core identity and withhold the hint until
-    // a fifth row is genuinely available.
-    let budget = if editing_overlay || budget == 4 {
+    // a fifth row is genuinely available. The same rule applies when the
+    // session has no credential: a project tip or `Start` hint is not the next
+    // action, and the status row already carries the one sign-in prompt.
+    let credential_missing = credential_warning(state).is_some();
+    let budget = if editing_overlay || credential_missing || budget == 4 {
         budget.min(3)
     } else {
         budget
@@ -2737,7 +2769,14 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
         // fills the secondary ` · ` slot only while it is free: a provider or
         // subscription label takes precedence, which keeps the two-column
         // welcome layout from flipping to stacked when a tier is added.
-        model: state.identity.header_model_display(),
+        // A missing credential means there is no selected model either; the
+        // placeholder capability label (`Balance`) would read as a real model
+        // beside the credential prompt.
+        model: if credential_missing {
+            "Not selected".to_owned()
+        } else {
+            state.identity.header_model_display()
+        },
         billing: if state.identity.billing.is_empty() {
             state
                 .identity
@@ -2859,6 +2898,48 @@ enum StatusSeverity {
     Error,
 }
 
+/// The startup credential warning (`rust/tty.rs` sets it once when the host
+/// resolves no credential). It is rendered as one command-first prompt rather
+/// than a status line that can crowd the whole message off a narrow terminal.
+const CREDENTIAL_WARNING: &str = "No credential configured";
+
+fn credential_warning(state: &InteractiveState) -> Option<&str> {
+    state
+        .status
+        .as_deref()
+        .filter(|status| status.trim_start().starts_with(CREDENTIAL_WARNING))
+}
+
+/// The widest credential prompt that fits `room`, in priority order: the
+/// explanation first, then the two commands, then the commands alone. A narrow
+/// terminal loses the prose before it loses `/login` and `/provider`.
+fn credential_prompt(status: &str, room: usize) -> String {
+    use ratatui::text::Span;
+    let full = status.trim();
+    // A near fit keeps the whole sentence shape; `/provider` ends at column 50
+    // in the canonical warning, so below 51 (the command plus the ellipsis
+    // cell) the compact arm is used instead of truncating the second command.
+    const PROVIDER_END: usize = 51;
+    if Span::raw(full).width() > room && room >= PROVIDER_END {
+        return truncate_to_width(full, room);
+    }
+    let candidates = [
+        full.to_owned(),
+        format!("{CREDENTIAL_WARNING} \u{b7} /login or /provider"),
+        "Run /login or /provider to sign in".to_owned(),
+        "/login or /provider".to_owned(),
+        "/login \u{b7} /provider".to_owned(),
+        "/login /provider".to_owned(),
+        "/login".to_owned(),
+    ];
+    for candidate in candidates {
+        if Span::raw(candidate.as_str()).width() <= room {
+            return candidate;
+        }
+    }
+    truncate_to_width(full, room)
+}
+
 /// Classify the status row's message by the shape the CLI actually emits.
 ///
 /// The renderer receives a single untyped string, so the words are the only
@@ -2955,6 +3036,12 @@ fn status_line_with_hint(
         ]);
     }
     if let Some(status) = &state.status {
+        if credential_warning(state).is_some() {
+            return Line::from(Span::styled(
+                credential_prompt(status, room),
+                status_style(state, status),
+            ));
+        }
         return Line::from(Span::styled(status.clone(), status_style(state, status)));
     }
     if let Some(index) = state.selected_suggestion {
@@ -4473,6 +4560,29 @@ mod semantic_style_tests {
         }
     }
 
+    #[test]
+    fn credential_prompts_keep_both_commands_before_the_prose() {
+        let full =
+            "No credential configured \u{2014} run /login or /provider to start a conversation";
+        assert_eq!(credential_prompt(full, 80), full);
+        let compact = credential_prompt(full, 38);
+        assert!(
+            compact.contains("/login") && compact.contains("/provider"),
+            "{compact}"
+        );
+        assert!(!compact.contains('\u{2014}'), "{compact}");
+        for room in [19usize, 20, 23, 31, 40, 50, 51, 60] {
+            let text = credential_prompt(full, room);
+            assert!(Span::raw(text.as_str()).width() <= room, "{room}: {text:?}");
+            if room >= 19 {
+                assert!(
+                    text.contains("/login") && text.contains("/provider"),
+                    "{room}: {text:?}"
+                );
+            }
+        }
+    }
+
     /// The line painter keeps the find-hit underline at level 0 even though it
     /// drops the colour. This is the accessibility half of the colour ladder:
     /// selection/find/focus stay visible on a monochrome terminal.
@@ -4491,5 +4601,179 @@ mod semantic_style_tests {
             "level 0 must not reintroduce bold: {:?}",
             rows[0]
         );
+    }
+}
+
+#[cfg(test)]
+mod first_run_tests {
+    use super::*;
+    use crate::tty::HistoryStore;
+
+    fn no_credential_state(width: u16, height: u16) -> InteractiveState {
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("first-run", None),
+            (width, height),
+        );
+        state.chrome = true;
+        state.show_welcome = true;
+        state.show_full_logo = true;
+        state.resize(width, height);
+        state.project = r"E:\Users\Administrator\Documents\Projects\claudex-rust-main".to_owned();
+        state.welcome_tips = vec!["/init · Add project instructions to CLAUDE.md".to_owned()];
+        state.status = Some(
+            "No credential configured \u{2014} run /login or /provider to start a conversation"
+                .to_owned(),
+        );
+        state
+    }
+
+    #[test]
+    fn first_run_screen_has_one_actionable_prompt_and_no_placeholder_model() {
+        for width in [24u16, 40, 60, 80, 100, 120] {
+            let state = no_credential_state(width, 30);
+            let rows = plain_rows(&render(&state, width, Instant::now()).buffer);
+            let text = rows.join("\n");
+            assert!(text.contains("/login"), "{width}: {text}");
+            assert!(text.contains("/provider"), "{width}: {text}");
+            assert!(
+                !text.contains("Model Balance") && !text.contains("Model raccoon"),
+                "{width}: a footer model line competes with the prompt:\n{text}"
+            );
+            assert!(!text.contains("Getting started"), "{width}: {text}");
+            assert!(
+                rows.iter()
+                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                "{width}: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_in_screen_restores_the_welcome_action_and_footer_metrics() {
+        let now = Instant::now();
+        let mut state = no_credential_state(100, 30);
+        state.status = None;
+        state.identity.billing = "Claude Max".to_owned();
+        let rows = plain_rows(&render(&state, 100, now).buffer);
+        let text = rows.join("\n");
+        assert!(text.contains("Getting started"), "{text}");
+        assert!(text.contains("Model Balance"), "{text}");
+        assert!(!text.contains("No credential configured"), "{text}");
+        assert!(
+            rows.iter()
+                .all(|row| Span::raw(row.as_str()).width() <= 100)
+        );
+    }
+
+    #[test]
+    fn a_long_credential_free_input_never_hides_the_composer_or_status() {
+        let now = Instant::now();
+        for (width, height) in [(24u16, 8u16), (40, 8), (80, 6)] {
+            let mut state = no_credential_state(width, height);
+            state
+                .input
+                .set_text("first line of a long pasted prompt\nsecond line\nthird line");
+            let rendered = render(&state, width, now);
+            let rows = plain_rows(&rendered.buffer);
+            assert!(
+                rows.iter()
+                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                "{width}x{height}: {rows:?}"
+            );
+            assert!(
+                rows.last().is_some_and(|row| row.contains("/login")),
+                "{width}x{height}: the sign-in prompt fell off the frame: {rows:?}"
+            );
+            assert_eq!(rendered.buffer.area.height, viewport_height(&state, now));
+        }
+    }
+}
+
+#[cfg(test)]
+mod composer_visibility_tests {
+    use super::*;
+    use crate::git_diff::GitDiffStats;
+    use crate::tty::HistoryStore;
+    use crate::tty::diff_dialog::{DiffData, DiffDialogState};
+
+    fn state(width: u16, height: u16) -> InteractiveState {
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("composer", None),
+            (width, height),
+        );
+        state.chrome = true;
+        state.show_welcome = false;
+        state.resize(width, height);
+        state
+    }
+
+    #[test]
+    fn the_caret_stays_inside_the_frame_at_narrow_widths_and_in_multiline_input() {
+        let now = Instant::now();
+        for width in [3u16, 5, 8, 12, 24, 40] {
+            let mut state = state(width, 12);
+            state
+                .input
+                .set_text("第一行 with wide glyphs 👩‍💻\nsecond line\nthird line");
+            let rendered = render(&state, width, now);
+            let rows = plain_rows(&rendered.buffer);
+            assert!(
+                rows.iter()
+                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                "{width}: {rows:?}"
+            );
+            let (x, y) = rendered.caret.expect("composer keeps a caret");
+            assert!(x < width, "{width}: caret column {x}");
+            assert!(usize::from(y) < rows.len(), "{width}: caret row {y}");
+        }
+    }
+
+    #[test]
+    fn a_long_pasted_line_windows_around_the_caret_without_hiding_the_status() {
+        let now = Instant::now();
+        let mut state = state(24, 8);
+        state.input.set_text(&"x".repeat(500));
+        let rendered = render(&state, 24, now);
+        let rows = plain_rows(&rendered.buffer);
+        let (x, y) = rendered.caret.expect("the caret follows the paste");
+        assert!(x < 24 && usize::from(y) < rows.len(), "{rows:?}");
+        assert!(
+            rows.first()
+                .is_some_and(|row| row.starts_with('↑') || row.starts_with('↕')),
+            "the visible input window should carry the scroll marker: {rows:?}"
+        );
+        assert!(
+            usize::from(y) < 2,
+            "the caret left the two visible input rows: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("shortcuts")),
+            "the status row fell off the short frame: {rows:?}"
+        );
+        assert_eq!(rendered.buffer.area.height, viewport_height(&state, now));
+    }
+
+    #[test]
+    fn opening_and_closing_a_dialog_preserves_the_draft_and_returns_the_caret() {
+        let now = Instant::now();
+        let mut state = state(40, 12);
+        state.input.set_text("draft that must survive");
+        state.input.set_offset(6);
+        let before = render(&state, 40, now).caret;
+        assert!(before.is_some());
+        state.diff_dialog = Some(DiffDialogState::new(DiffData {
+            stats: GitDiffStats::default(),
+            files: Vec::new(),
+            hunks: Vec::new(),
+        }));
+        let dialog = render(&state, 40, now);
+        assert!(
+            dialog.caret.is_none(),
+            "the composer behind a dialog has no caret"
+        );
+        assert_eq!(state.input.text(), "draft that must survive");
+        state.diff_dialog = None;
+        let after = render(&state, 40, now);
+        assert_eq!(after.caret, before, "the caret returns to the same cell");
     }
 }

@@ -1,4 +1,4 @@
-﻿//! The interactive `AskUserQuestion` prompt.
+//! The interactive `AskUserQuestion` prompt.
 //!
 //! Ported from `src/components/permissions/AskUserQuestionPermissionRequest/`
 //! (`AskUserQuestionPermissionRequest.tsx`, `QuestionView.tsx`,
@@ -630,7 +630,7 @@ impl QuestionDialog {
     fn layout(&self, width: u16) -> ModalLayout {
         let theme = theme::current();
         if self.in_submit_view() {
-            self.submit_lines(&theme)
+            self.submit_lines(&theme, width)
         } else {
             self.question_lines(&theme, width)
         }
@@ -648,16 +648,22 @@ impl QuestionDialog {
         let permission = theme
             .style("permission")
             .unwrap_or(Style::default().fg(Color::Cyan));
+        let ellipsis = theme.style("subtle").unwrap_or(inactive);
+        let room = usize::from(width);
         let mut lines = Vec::new();
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Question {}/{} \u{00b7} {}",
-                self.index + 1,
-                self.questions.len(),
-                question.header
-            ),
-            inactive,
-        )));
+        lines.push(ui::trim_line_with_style(
+            &Line::from(Span::styled(
+                format!(
+                    "Question {}/{} \u{00b7} {}",
+                    self.index + 1,
+                    self.questions.len(),
+                    question.header
+                ),
+                inactive,
+            )),
+            room,
+            ellipsis,
+        ));
         let question_start = lines.len();
         for text in question.question.split('\n') {
             lines.extend(ui::wrap_dialog_lines(
@@ -706,13 +712,16 @@ impl QuestionDialog {
                     Style::default()
                 },
             ));
-            lines.extend(ui::wrap_dialog_lines(Line::from(spans), width));
+            // An option label is one row: wrapping it would produce an
+            // unnumbered continuation that reads like another choice.
+            lines.push(ui::trim_line_with_style(&Line::from(spans), room, ellipsis));
             if !option.description.is_empty() {
                 for text in option.description.split('\n') {
                     let indent = if width >= 16 { "      " } else { "" };
-                    lines.extend(ui::wrap_dialog_lines(
-                        Line::from(Span::styled(format!("{indent}{text}"), inactive)),
+                    lines.extend(ui::wrap_dialog_lines_indented(
+                        Line::from(Span::styled(text.to_owned(), inactive)),
                         width,
+                        indent,
                     ));
                 }
             }
@@ -775,7 +784,11 @@ impl QuestionDialog {
         } else {
             other_spans.push(Span::styled(format!(": {}", state.other), Style::default()));
         }
-        lines.push(Line::from(other_spans));
+        lines.push(ui::trim_line_with_style(
+            &Line::from(other_spans),
+            room,
+            ellipsis,
+        ));
         if question.multi_select {
             let submit_row = question.options.len() + 1;
             let focused = state.focus == submit_row;
@@ -848,7 +861,7 @@ impl QuestionDialog {
         }
     }
 
-    fn submit_lines(&self, theme: &theme::Theme) -> ModalLayout {
+    fn submit_lines(&self, theme: &theme::Theme, width: u16) -> ModalLayout {
         let inactive = theme
             .style("inactive")
             .unwrap_or(Style::default().fg(Color::DarkGray));
@@ -864,6 +877,8 @@ impl QuestionDialog {
         let success = theme
             .style("success")
             .unwrap_or(Style::default().fg(Color::Green));
+        let ellipsis = theme.style("subtle").unwrap_or(inactive);
+        let room = usize::from(width);
         let answers = self.answers();
         let mut lines = vec![Line::from(Span::styled(
             "Review your answers".to_owned(),
@@ -888,14 +903,19 @@ impl QuestionDialog {
         let context_end = lines.len();
         for (question, answer) in &answers.answers {
             lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                format!("\u{00b7} {question}"),
-                Style::default(),
-            )));
-            lines.push(Line::from(Span::styled(
-                format!("  \u{2192} {answer}"),
-                success,
-            )));
+            lines.push(ui::trim_line_with_style(
+                &Line::from(Span::styled(
+                    format!("\u{00b7} {question}"),
+                    Style::default(),
+                )),
+                room,
+                ellipsis,
+            ));
+            lines.push(ui::trim_line_with_style(
+                &Line::from(Span::styled(format!("  \u{2192} {answer}"), success)),
+                room,
+                ellipsis,
+            ));
         }
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
@@ -1891,5 +1911,46 @@ mod tests {
         assert!(bytes.contains("visible"), "{bytes:?}");
         assert!(!bytes.contains('\n'), "{bytes:?}");
         assert!(!bytes.contains("\u{1b}[1A"), "{bytes:?}");
+    }
+
+    #[test]
+    fn long_option_labels_and_cjk_headers_stay_on_one_row_per_choice() {
+        let mut long = option(
+            "\u{6a21}\u{578b}\u{90e8}\u{7f72}\u{6d4b}\u{8bd5}\u{ff1a}\u{643a}\u{5e26}\u{8def}\u{5f84}\u{7684}\u{9009}\u{9879}",
+            None,
+        );
+        long.description =
+            "\u{63cf}\u{8ff0}".repeat(40) + " plain words that can wrap with their indent";
+        let questions = vec![Question {
+            question: "Which deployment should this session use?".to_owned(),
+            header: "\u{90e8}\u{7f72}\u{9009}\u{62e9}\u{5668}".repeat(10),
+            options: vec![long, option("short", None)],
+            multi_select: true,
+        }];
+        let dialog = QuestionDialog::new(&questions);
+        for width in [24u16, 40, 60, 80, 120] {
+            let rendered = dialog.render(width);
+            let rows = ui::plain_rows(&rendered.buffer);
+            assert!(
+                rows.iter()
+                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                "{width}: {rows:?}"
+            );
+            let choices = rows
+                .iter()
+                .filter(|row| {
+                    let text = row.trim_start_matches([' ', '>']);
+                    let Some((number, _)) = text.split_once(". ") else {
+                        return false;
+                    };
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .count();
+            // Two options plus Other and Chat about this are numbered; Submit is not.
+            assert_eq!(
+                choices, 4,
+                "{width}: a label wrapped into a phantom row: {rows:?}"
+            );
+        }
     }
 }

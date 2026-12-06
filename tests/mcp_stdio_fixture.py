@@ -1,6 +1,7 @@
 """Local stdio MCP server used by CLI subprocess regression tests."""
 import json
 import sys
+import time
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "normal"
 initialized = False
@@ -265,6 +266,9 @@ for line in sys.stdin:
         }), flush=True)
         continue
     elif method == "tools/call":
+        if mode == "slow_first_tool" and not changed:
+            changed = True
+            time.sleep(2)
         result = {"content": [{"type": "text", "text": server + ":" + request["params"]["arguments"]["value"]}], "isError": mode == "tool_error"}
     elif method == "shutdown":
         result = {}

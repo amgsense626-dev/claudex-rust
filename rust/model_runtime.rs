@@ -143,11 +143,7 @@ impl ModelRuntime {
         // Only preserve CODENESS_MODEL when SettingsResolver chose it over the other sources.
         let native_env_model = env::var("CODENESS_MODEL")
             .ok()
-            .filter(|model| {
-                !kind.is_anthropic_messages()
-                    && !model.trim().is_empty()
-                    && model.trim() == settings.model
-            })
+            .filter(|model| !model.trim().is_empty() && model.trim() == settings.model)
             .map(|_| settings.model.clone());
         let allowlist = configured_allowlist(&merged);
         let allowed = |model: Option<String>| {
@@ -518,10 +514,17 @@ impl ModelRuntime {
             None => default_model(options, &providers, &defaults, &self.paths, client)?,
         };
         let route = selection.provider_id.clone().or_else(|| {
-            compat_model_route(
-                configured_provider_for_model(&model, &providers, &merged, &defaults),
-                &providers,
-            )
+            if options.base_url.is_some()
+                || options.provider.is_some()
+                || options.api_format.is_some()
+            {
+                None
+            } else {
+                compat_model_route(
+                    configured_provider_for_model(&model, &providers, &merged, &defaults),
+                    &providers,
+                )
+            }
         });
         let previous = client.settings_snapshot();
         let next_settings = if let Some(id) = route.as_deref() {
@@ -1409,6 +1412,23 @@ fn default_model(
         ) =>
         {
             let active = client.settings_snapshot();
+            // The resolver already chose this session's model
+            // (`SettingsResolver::resolve_selection`: an explicit `--model`, a
+            // `CODENESS_MODEL`, the provider row, or `settings.model`). For an
+            // Anthropic-kind route that is not the first-party endpoint,
+            // `has_native_model_defaults` is false, so this branch runs — and
+            // `without_parent(None, None, …)` has no tier, no id and no parent
+            // to inherit from, so it returns an EMPTY string. Treating that as
+            // "no model configured" overwrote a perfectly resolved model with a
+            // fatal error. Keep the resolver's answer; only a genuinely empty
+            // one falls through to the tier/route lookup below.
+            if !active.model.trim().is_empty() {
+                // Resolve like the two legs above: `settings.model` may be a
+                // capability alias (`sonnet`, a tier), and a compat deployment
+                // still owes the organization allowlist check. Returning the
+                // raw string would send an alias to a wire that never had it.
+                return defaults.resolve_profile_model(&active.model, current);
+            }
             let config =
                 crate::model_tiers::AgentModelRoutes::catalog_settings(&chain, &active, providers);
             crate::model_tiers::AgentModelRoutes::from_settings(&config, &active)
@@ -2691,6 +2711,49 @@ mod tests {
         }
     }
 
+    /// The CI regression this round opened with: a run whose model came from
+    /// the environment on a NON-first-party Anthropic endpoint (the fixture
+    /// route: `CODENESS_MODEL` plus a loopback base URL) died with "No model
+    /// configured for this compatible provider" even though the resolver had
+    /// already chosen a model.
+    ///
+    /// The loss was in `default_model`'s `has_native_model_defaults == false`
+    /// branch: it called `without_parent(None, None, …)`, which has no tier, no
+    /// id and no parent to inherit from, so it produced an empty string that the
+    /// caller turned into a fatal error. The resolver's own answer must survive
+    /// that branch. This drives `default_model` DIRECTLY — going through
+    /// `Settings::load` would only assert the resolver and never reach the code
+    /// that dropped the model.
+    #[test]
+    fn default_model_keeps_a_resolved_model_on_a_non_native_route() {
+        let _fixture = FIXTURE_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
+        let paths = paths(dir.path());
+        let active = settings(dir.path(), "http://127.0.0.1:9", "compat-route-model");
+        // Anthropic wire + a loopback endpoint: `has_native_model_defaults`
+        // is false, which is the branch that discarded the model.
+        let mut anthropic = active.clone();
+        anthropic.api_format = config::ApiFormat::Anthropic;
+        anthropic.provider = Some(ProviderKind::Anthropic);
+        assert!(!Settings::has_native_model_defaults(
+            ProviderKind::Anthropic,
+            &anthropic.base_url
+        ));
+        let client = ApiClient::new(anthropic.clone()).unwrap();
+        let providers = Settings::provider_catalog(&options).unwrap();
+        let environment = ModelEnvironment::read();
+        let defaults = account_defaults(
+            ProviderKind::Anthropic,
+            &json!({}),
+            &environment,
+            &paths.codeness_home,
+        );
+        let resolved = default_model(&options, &providers, &defaults, &paths, &client)
+            .expect("a resolved model on a non-native route must not be reported missing");
+        assert_eq!(resolved, "compat-route-model");
+    }
+
     #[test]
     fn model_metadata_readers_decrypt_oauth_records_and_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -3023,6 +3086,104 @@ mod tests {
             serde_json::from_str::<Value>(body).unwrap()["model"],
             "Lab/EnvChosen"
         );
+    }
+
+    #[test]
+    fn resolved_codeness_env_model_survives_anthropic_runtime_reconciliation() {
+        let _lock = FIXTURE_ENV.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let native_home = root.path().join("rust");
+        let legacy_home = root.path().join("doge");
+        let _model = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CODENESS_MODEL", "claude-opus-4-6"),
+            ("ANTHROPIC_MODEL", ""),
+            ("CODENESS_CONFIG_DIR", native_home.to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", legacy_home.to_str().unwrap()),
+            ("CODENESS_API_KEY", "fake-model-selection-key"),
+            ("CODENESS_PROVIDER", ""),
+        ]);
+        for base_url in ["https://api.anthropic.com", "http://127.0.0.1:9"] {
+            let options = Options::try_parse_from([
+                "codeness",
+                "--settings",
+                r#"{"api_format":"anthropic"}"#,
+                "--base-url",
+                base_url,
+            ])
+            .unwrap();
+            let initial = Settings::load(&options).unwrap();
+            assert_eq!(initial.model, "claude-opus-4-6", "{base_url}");
+            let mut runtime =
+                ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
+            assert_eq!(runtime.selected_model.as_deref(), Some("claude-opus-4-6"));
+            let mut client = ApiClient::new(initial).unwrap();
+            runtime.reconcile_client(&options, &mut client).unwrap();
+            assert_eq!(client.model(), "claude-opus-4-6", "{base_url}");
+            assert_eq!(runtime.active_model, "claude-opus-4-6", "{base_url}");
+        }
+    }
+
+    #[test]
+    fn model_name_switch_keeps_explicit_cli_transport_and_live_credential() {
+        let _lock = FIXTURE_ENV.lock().unwrap();
+        let _keys = FakeKeys::install();
+        for transport_flag in ["--base-url", "--provider", "--api-format"] {
+            let root = tempfile::tempdir().unwrap();
+            let (active_url, received) = server();
+            let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+            unused.set_nonblocking(true).unwrap();
+            let other_url = format!("http://{}", unused.local_addr().unwrap());
+            let file = provider_file(root.path(), &active_url, &other_url, false);
+            let flag_value = if transport_flag == "--base-url" {
+                active_url.as_str()
+            } else {
+                "openai"
+            };
+            let mut options = Options::try_parse_from([
+                "codeness",
+                "--settings",
+                file.to_str().unwrap(),
+                transport_flag,
+                flag_value,
+            ])
+            .unwrap();
+            let initial = Settings::load(&options).unwrap();
+            let original_format = initial.api_format;
+            let original_kind = initial.provider;
+            let mut runtime =
+                ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
+            let mut client = ApiClient::new(initial).unwrap();
+            client.set_credentials("fake-live-pinned", false);
+            runtime
+                .apply_model_name(&mut options, &mut client, "second")
+                .unwrap();
+            let switched = client.settings_snapshot();
+            assert_eq!(switched.base_url, active_url, "{transport_flag}");
+            assert_eq!(switched.api_format, original_format, "{transport_flag}");
+            assert_eq!(switched.provider, original_kind, "{transport_flag}");
+            assert_eq!(client.model(), "second", "{transport_flag}");
+            runtime.reconcile_client(&options, &mut client).unwrap();
+            assert_eq!(
+                client
+                    .send(&[Message::user("switch the model only")])
+                    .unwrap(),
+                "runtime-ok"
+            );
+            let request = received.join().unwrap();
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fake-live-pinned"),
+                "{transport_flag}"
+            );
+            assert!(!request.contains("fake-runtime-b"), "{transport_flag}");
+            assert!(request.contains("\"model\":\"second\""), "{transport_flag}");
+            assert_eq!(
+                unused.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(read_document(&file).unwrap()["current_provider_id"], "a");
+        }
     }
 
     #[test]

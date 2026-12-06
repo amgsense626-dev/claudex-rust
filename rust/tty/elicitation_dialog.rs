@@ -1083,17 +1083,20 @@ impl FormState {
         let error_style = theme
             .style("error")
             .unwrap_or(Style::default().fg(Color::Red));
+        let ellipsis = theme.style("subtle").unwrap_or(inactive);
+        let room = usize::from(width);
+        let clip = |line: Line<'static>| ui::trim_line_with_style(&line, room, ellipsis);
 
         let mut lines = Vec::new();
-        lines.push(Line::from(Span::styled(
+        lines.push(clip(Line::from(Span::styled(
             format!("MCP server \u{201c}{server}\u{201d} requests your input"),
             permission.add_modifier(Modifier::BOLD),
-        )));
+        ))));
         if !message.is_empty() {
-            lines.push(Line::from(Span::styled(
+            lines.push(clip(Line::from(Span::styled(
                 message.to_owned(),
                 Style::default(),
-            )));
+            ))));
         }
         lines.push(Line::default());
         let context = if message.is_empty() { 0..1 } else { 1..2 };
@@ -1162,18 +1165,18 @@ impl FormState {
             } else {
                 spans.extend(self.value_spans(field, state, inactive));
             }
-            lines.push(Line::from(spans));
+            lines.push(clip(Line::from(spans)));
             if let Some(description) = &field.description {
-                lines.push(Line::from(Span::styled(
+                lines.push(clip(Line::from(Span::styled(
                     format!("      {description}"),
                     inactive,
-                )));
+                ))));
             }
             if let Some(error) = &state.error {
-                lines.push(Line::from(Span::styled(
+                lines.push(clip(Line::from(Span::styled(
                     format!("      {error}"),
                     error_style,
-                )));
+                ))));
             }
             if state.expanded {
                 for (option_index, option) in field.options.iter().enumerate() {
@@ -1205,7 +1208,7 @@ impl FormState {
                         FieldKind::MultiSelect { .. } if selected => "[x]",
                         _ => "[ ]",
                     };
-                    lines.push(Line::from(vec![
+                    lines.push(clip(Line::from(vec![
                         Span::styled(
                             format!("{indent}{}", if option_focused { "> " } else { "  " }),
                             if option_focused { suggestion } else { inactive },
@@ -1222,7 +1225,7 @@ impl FormState {
                                 Style::default()
                             },
                         ),
-                    ]));
+                    ])));
                 }
             }
         }
@@ -1240,10 +1243,13 @@ impl FormState {
             error_style,
         ));
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "Enter to confirm \u{00b7} \u{2191}/\u{2193} navigate \u{00b7} Esc cancel".to_owned(),
-            inactive,
-        )));
+        let footer = "Enter to confirm \u{00b7} \u{2191}/\u{2193} navigate \u{00b7} Esc cancel";
+        let footer = if Span::raw(footer).width() <= room {
+            footer
+        } else {
+            "Enter \u{00b7} \u{2191}\u{2193} \u{00b7} Esc"
+        };
+        lines.push(clip(Line::from(Span::styled(footer.to_owned(), inactive))));
         ModalLayout {
             lines,
             focused_row,
@@ -1370,13 +1376,19 @@ impl UrlState {
         let error_style = theme
             .style("error")
             .unwrap_or(Style::default().fg(Color::Red));
+        let ellipsis = theme.style("subtle").unwrap_or(inactive);
+        let room = usize::from(width);
+        let clip = |line: Line<'static>| ui::trim_line_with_style(&line, room, ellipsis);
 
         let mut lines = vec![
-            Line::from(Span::styled(
+            clip(Line::from(Span::styled(
                 format!("MCP server \u{201c}{server}\u{201d} wants to open a URL"),
                 permission.add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(message.to_owned(), Style::default())),
+            ))),
+            clip(Line::from(Span::styled(
+                message.to_owned(),
+                Style::default(),
+            ))),
             Line::default(),
         ];
         let (before, domain, after) = split_url(&self.url);
@@ -1405,10 +1417,13 @@ impl UrlState {
             error_style,
         ));
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "Enter to confirm \u{00b7} \u{2190}/\u{2192} switch \u{00b7} Esc cancel".to_owned(),
-            inactive,
-        )));
+        let footer = "Enter to confirm \u{00b7} \u{2190}/\u{2192} switch \u{00b7} Esc cancel";
+        let footer = if Span::raw(footer).width() <= room {
+            footer
+        } else {
+            "Enter \u{00b7} \u{2190}\u{2192} \u{00b7} Esc"
+        };
+        lines.push(clip(Line::from(Span::styled(footer.to_owned(), inactive))));
         let (action, action_style) = if self.accept_focused {
             ("Accept", success)
         } else {
@@ -2171,6 +2186,25 @@ mod tests {
         let frame = dialog.render_in(25, 1);
         let rows = ui::lines_at(&frame.buffer, 0);
         assert_eq!(rows, ["> Decline example.test"]);
+    }
+
+    #[test]
+    fn narrow_consent_footers_keep_confirm_and_cancel_keys() {
+        let form_dialog = ElicitationDialog::new(
+            "fixture",
+            &form(json!({"type":"object","properties":{"name":{"type":"string"}}})),
+        );
+        let url_dialog = url_dialog();
+        for width in [24u16, 40, 60, 80, 120] {
+            for dialog in [&form_dialog, &url_dialog] {
+                let layout = dialog.layout(width);
+                let footer = layout.lines.last().expect("consent has a footer");
+                let text = footer.to_string();
+                assert!(text.contains("Enter"), "{width}: {text:?}");
+                assert!(text.contains("Esc"), "{width}: {text:?}");
+                assert!(footer.width() <= usize::from(width), "{width}: {text:?}");
+            }
+        }
     }
 
     /// A required multi-select with no `minItems` must still block Accept.

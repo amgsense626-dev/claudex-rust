@@ -22,6 +22,25 @@ impl RequestEffort {
     }
 }
 
+// The request triple the session last sent (or is about to send). `/btw`
+// answers from the slash dispatcher, which has no `ToolRegistry`, so the
+// busy-effort seam publishes the exact fields a normal turn uses here and the
+// side-question runner reads them back. Thread-local because both ends run on
+// the TUI/print loop's thread; it also keeps parallel unit tests from seeing
+// each other's session.
+thread_local! {
+    static SESSION_EFFORT: std::cell::RefCell<Option<RequestEffort>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn publish_session_effort(fields: &RequestEffort) {
+    SESSION_EFFORT.with(|slot| *slot.borrow_mut() = Some(fields.clone()));
+}
+
+pub(crate) fn session_request_effort() -> Option<RequestEffort> {
+    SESSION_EFFORT.with(|slot| slot.borrow().clone())
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct EffortMirror {
     session: RequestEffort,
@@ -35,6 +54,7 @@ impl EffortMirror {
         session: RequestEffort,
         report: impl Fn(&RichOptions) -> EffortReport,
     ) -> Self {
+        publish_session_effort(&session);
         Self::new(
             session,
             EffortEnv::from_env(),
@@ -223,6 +243,10 @@ impl PendingEffort {
         state.mirror = mirror;
         let fields = state.next();
         fields.apply(options);
+        // Publish the resolved triple, including an edit queued while a turn
+        // was busy: a `/btw` side question asked now must inherit exactly what
+        // the next main request carries.
+        publish_session_effort(&fields);
         let sent = state.mirror.reports[&fields].clone();
         state.sent = Some(sent.clone());
         sent

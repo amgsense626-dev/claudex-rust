@@ -1,4 +1,4 @@
-﻿//! The `/mcp` server manager, following doge's `MCPListPanel.tsx` and
+//! The `/mcp` server manager, following doge's `MCPListPanel.tsx` and
 //! `MCPStdioServerMenu.tsx`.
 //!
 //! Rows are supplied by the caller from the live [`crate::mcp::McpRegistry`].
@@ -425,11 +425,12 @@ impl McpDialogState {
     ) -> ui::Rendered {
         let normal = Style::default();
         let width_usize = usize::from(width.max(1));
+        let clip = |line: Line<'static>| ui::trim_line_with_style(&line, width_usize, subtle);
         let mut lines = vec![
-            Line::from(Span::styled(
+            clip(Line::from(Span::styled(
                 TITLE.to_owned(),
                 highlight.add_modifier(Modifier::BOLD),
-            )),
+            ))),
             Line::from(Span::styled(
                 format!(
                     "{} {}",
@@ -461,28 +462,46 @@ impl McpDialogState {
                     if let Some(path) = row.scope.heading_path() {
                         heading.push(Span::styled(format!(" ({path})"), subtle));
                     }
-                    lines.push(Line::from(heading));
+                    lines.push(clip(Line::from(heading)));
                     current_scope = Some(row.scope);
                 }
                 let focused = index == self.selected;
-                lines.push(Line::from(vec![
+                // The status is short and carries whether the server is
+                // usable; the name yields first so a long MCP name cannot
+                // push the status past the right edge.
+                let mut suffix = format!(" \u{b7} {}", row.status.display());
+                if 2 + Span::raw(suffix.as_str()).width() + 3 > width_usize {
+                    // Too narrow for both a name and the status word: keep the
+                    // state icon and give the name the row.
+                    suffix = format!(" \u{b7} {}", row.status.icon());
+                }
+                let name_room = width_usize
+                    .saturating_sub(2 + Span::raw(suffix.as_str()).width())
+                    .max(1);
+                let name = truncate_to_width(&row.name, name_room);
+                lines.push(clip(Line::from(vec![
                     Span::styled(
                         if focused { "\u{276f} " } else { "  " }.to_owned(),
                         selected,
                     ),
-                    Span::styled(row.name.clone(), if focused { selected } else { normal }),
-                    Span::styled(format!(" \u{b7} {}", row.status.display()), subtle),
-                ]));
+                    Span::styled(name, if focused { selected } else { normal }),
+                    Span::styled(suffix, subtle),
+                ])));
             }
         }
 
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
+        lines.push(clip(Line::from(Span::styled(
             "https://code.claude.com/docs/en/mcp for help".to_owned(),
             subtle,
-        )));
+        ))));
+        let footer = if Span::raw(LIST_FOOTER).width() <= width_usize {
+            LIST_FOOTER
+        } else {
+            "\u{2191}\u{2193} \u{b7} Enter \u{b7} Esc"
+        };
         lines.push(Line::from(Span::styled(
-            truncate_to_width(LIST_FOOTER, width_usize),
+            truncate_to_width(footer, width_usize),
             subtle.add_modifier(Modifier::ITALIC),
         )));
         picker_frame(lines, width)
@@ -522,8 +541,14 @@ impl McpDialogState {
         ];
         let mut lines = rounded_card(content, width, subtle, normal);
         lines.push(Line::default());
+        let footer_room = usize::from(width.max(1));
+        let footer = if Span::raw(DETAIL_FOOTER).width() <= footer_room {
+            DETAIL_FOOTER
+        } else {
+            "Enter \u{b7} Esc"
+        };
         lines.push(Line::from(Span::styled(
-            truncate_to_width(DETAIL_FOOTER, usize::from(width.max(1))),
+            truncate_to_width(footer, footer_room),
             subtle.add_modifier(Modifier::ITALIC),
         )));
         picker_frame(lines, width)
@@ -723,5 +748,37 @@ mod tests {
             .position(|line| line == "  Built-in MCPs (always available)")
             .expect("built-in heading");
         assert!(project < user && user < built_in);
+    }
+
+    #[test]
+    fn narrow_list_rows_clip_the_name_and_keep_the_status() {
+        let name = "\u{670d}\u{52a1}\u{5668}".repeat(20) + "-mcp-with-a-very-long-name";
+        let state = McpDialogState::load(vec![
+            McpDialogRow::new(name, McpScope::Project, McpStatus::Connected)
+                .with_config_location("E:\\\u{9879}\u{76ee}\\mcp.json"),
+            McpDialogRow::new(
+                "needs-auth-server-with-a-long-name",
+                McpScope::User,
+                McpStatus::NeedsAuth,
+            ),
+        ]);
+        for width in [24u16, 40, 60, 80, 120] {
+            let rows = ui::plain_rows(&state.render(width, &Theme::from_name("dark")).buffer);
+            let text = rows.join("\n");
+            assert!(
+                rows.iter()
+                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                "{width}: {rows:?}"
+            );
+            assert!(
+                text.contains('\u{2713}'),
+                "{width}: connected status lost: {text}"
+            );
+            assert!(
+                text.contains('\u{26a0}'),
+                "{width}: auth status lost: {text}"
+            );
+            assert!(text.contains("Esc"), "{width}: Esc hint lost: {text}");
+        }
     }
 }

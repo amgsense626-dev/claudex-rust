@@ -4690,7 +4690,7 @@ pub fn bundled_definitions() -> Vec<BundledDefinition> {
         BundledDefinition {
             skill: BundledSkill {
                 name: "update-config",
-                description: "Use this skill to configure the Claude Code harness via settings.json. Automated behaviors (\"from now on when X\", \"each time X\", \"whenever X\", \"before/after X\") require hooks configured in settings.json - the harness executes these, not Claude, so memory/preferences cannot fulfill them. Also use for: permissions (\"allow X\", \"add permission\", \"move permission to\"), env vars (\"set X=Y\"), hook troubleshooting, or any changes to settings.json/settings.local.json files. Examples: \"allow npm commands\", \"add bq permission to global settings\", \"move permission to user settings\", \"set DEBUG=true\", \"when claude stops show X\". For simple settings like theme/model, use Config tool.",
+                description: "Use this skill to configure the CodeNess client via settings.json. Automated behaviors (\"from now on when X\", \"each time X\", \"whenever X\", \"before/after X\") require hooks configured in settings.json - the harness executes these, not the model, so memory/preferences cannot fulfill them. Also use for: permissions (\"allow X\", \"add permission\", \"move permission to\"), env vars (\"set X=Y\"), hook troubleshooting, or any changes to settings.json/settings.local.json files. Examples: \"allow npm commands\", \"add bq permission to global settings\", \"move permission to user settings\", \"set DEBUG=true\", \"when CodeNess stops show X\". For simple settings like theme/model, use Config tool.",
                 argument_hint: None,
                 allowed_tools: &["Read"],
                 user_invocable: true,
@@ -5268,7 +5268,7 @@ fn render_debug(arguments: &str) -> String {
     let settings_root = home.unwrap_or_else(|| PathBuf::from("~/.codeness"));
     let cwd = std::env::current_dir().unwrap_or_default();
     let just_enabled_section = format!(
-        "\n## Debug Logging Just Enabled\n\nDebug logging was OFF for this session until now. Nothing prior to this /debug invocation was captured.\n\nTell the user that debug logging is now active at `{debug_log_path}`, ask them to reproduce the issue, then re-read the log. If they can't reproduce, they can also restart with `claude --debug` to capture logs from startup.\n"
+        "\n## Debug Logging Just Enabled\n\nDebug logging was OFF for this session until now. Nothing prior to this /debug invocation was captured.\n\nTell the user that debug logging is now active at `{debug_log_path}`, ask them to reproduce the issue, then re-read the log. If they can't reproduce, they can also restart with `codeness --debug` to capture logs from startup.\n"
     );
     let issue = if arguments.trim().is_empty() {
         "The user did not describe a specific issue. Read the debug log and summarize any errors, warnings, or notable issues.".to_owned()
@@ -5276,7 +5276,7 @@ fn render_debug(arguments: &str) -> String {
         arguments.to_owned()
     };
     format!(
-        "# Debug Skill\n\nHelp the user debug an issue they're encountering in this current Claude Code session.\n{just_enabled_section}\n## Session Debug Log\n\nThe debug log for the current session is at: `{debug_log_path}`\n\nNo debug log exists yet — logging was just enabled.\n\nFor additional context, grep for [ERROR] and [WARN] lines across the full file.\n\n## Issue Description\n\n{issue}\n\n## Settings\n\nRemember that settings are in:\n* user - {user}\n* project - {project}\n* local - {local}\n\n## Instructions\n\n1. Review the user's issue description\n2. The last {DEFAULT_DEBUG_LINES_READ} lines show the debug file format. Look for [ERROR] and [WARN] entries, stack traces, and failure patterns across the file\n3. Consider launching the claude-code-guide subagent to understand the relevant Claude Code features\n4. Explain what you found in plain language\n5. Suggest concrete fixes or next steps\n",
+        "# Debug Skill\n\nHelp the user debug an issue they're encountering in this current CodeNess session.\n{just_enabled_section}\n## Session Debug Log\n\nThe debug log for the current session is at: `{debug_log_path}`\n\nNo debug log exists yet — logging was just enabled.\n\nFor additional context, grep for [ERROR] and [WARN] lines across the full file.\n\n## Issue Description\n\n{issue}\n\n## Settings\n\nRemember that settings are in:\n* user - {user}\n* project - {project}\n* local - {local}\n\n## Instructions\n\n1. Review the user's issue description\n2. The last {DEFAULT_DEBUG_LINES_READ} lines show the debug file format. Look for [ERROR] and [WARN] entries, stack traces, and failure patterns across the file\n3. Consider launching the claude-code-guide subagent to understand the relevant CodeNess features\n4. Explain what you found in plain language\n5. Suggest concrete fixes or next steps\n",
         user = settings_root.join("settings.json").display(),
         project = cwd.join(".codeness/settings.json").display(),
         local = cwd.join(".codeness/settings.local.json").display(),
@@ -5700,7 +5700,7 @@ pub fn render_update_config(arguments: &str) -> String {
 
 pub const UPDATE_CONFIG_PROMPT: &str = r#"# Update Config Skill
 
-Modify Claude Code configuration by updating settings.json files.
+Modify CodeNess configuration by updating settings.json files.
 
 ## When Hooks Are Required (Not Memory)
 
@@ -5864,7 +5864,7 @@ Plugin syntax: `plugin-name@source` where source is `claude-code-marketplace`, `
 
 pub const HOOKS_DOCS: &str = r#"## Hooks Configuration
 
-Hooks run commands at specific points in Claude Code's lifecycle.
+Hooks run commands at specific points in CodeNess's lifecycle.
 
 ### Hook Structure
 ```json
@@ -7006,6 +7006,33 @@ pub(crate) mod tests {
         fs::write(&path, "---\nname: plain\ndescription: d\n---\nbody\n").unwrap();
         let plain = load_document(&path).unwrap();
         assert_eq!(plain.metadata.hooks, None);
+    }
+
+    #[test]
+    fn model_facing_bundled_descriptions_use_the_codeness_identity() {
+        let update = bundled_definitions()
+            .into_iter()
+            .find(|definition| definition.skill.name == "update-config")
+            .unwrap();
+        // This description is rendered into every skill listing, so a
+        // `Claude Code` identity there reaches the model on the first request.
+        assert!(
+            update.skill.description.contains("CodeNess"),
+            "{}",
+            update.skill.description
+        );
+        assert!(!update.skill.description.contains("Claude Code"));
+        assert!(!update.skill.description.contains("not Claude"));
+        assert!(
+            UPDATE_CONFIG_PROMPT.starts_with(
+                "# Update Config Skill\n\nModify CodeNess configuration by updating settings.json files."
+            )
+        );
+        assert!(HOOKS_DOCS.contains("CodeNess's lifecycle"));
+        let debug = render_debug("");
+        assert!(debug.contains("current CodeNess session"), "{debug}");
+        assert!(debug.contains("codeness --debug"), "{debug}");
+        assert!(!debug.contains("Claude Code"), "{debug}");
     }
 
     // -- wave-3: the bundled set -------------------------------------------

@@ -339,6 +339,14 @@ fn validate_oauth_authorize_destination(value: &str) -> Result<reqwest::Url> {
 /// (`src/services/oauth/client.ts:349`): 5 minutes.
 const OAUTH_EXPIRY_BUFFER_SECS: u64 = 5 * 60;
 
+/// A non-secret tombstone under the native state dir. `auth logout` cannot
+/// delete Claude Code's store (it is not ours), so this marker is what makes
+/// the next lookup ignore a borrowed upstream sign-in until a new login.
+const UPSTREAM_OAUTH_DISABLED_MARKER: &str = "upstream-oauth-disabled";
+const UPSTREAM_OAUTH_DISABLED_CONTENTS: &str = "disabled by `codeness auth logout`\n";
+pub(crate) const LOGOUT_COMPLETION_MARKER: &str =
+    "Claude Code credentials will not be reused until the next CodeNess login.";
+
 #[cfg(test)]
 use std::cell::RefCell;
 
@@ -454,6 +462,34 @@ impl std::fmt::Debug for StoredOAuth {
             .field("account", &self.account)
             .finish()
     }
+}
+
+/// Where an OAuth record came from. The native store stays writable; an
+/// upstream record is read-only input to the request/refresh paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OAuthProvenance {
+    NativeOauthJson,
+    ClaudeCodeOauthJson,
+    ClaudeCodeCredentialsJson,
+}
+
+impl OAuthProvenance {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NativeOauthJson => "Rust oauth.json",
+            Self::ClaudeCodeOauthJson | Self::ClaudeCodeCredentialsJson => "Claude Code oauth",
+        }
+    }
+
+    fn is_upstream(self) -> bool {
+        !matches!(self, Self::NativeOauthJson)
+    }
+}
+
+#[derive(Clone)]
+struct LocatedOAuth {
+    record: StoredOAuth,
+    provenance: OAuthProvenance,
 }
 
 fn redacted_presence(value: &str) -> &'static str {
@@ -682,7 +718,7 @@ fn legacy_auth_method(status: &AuthStatus, provider: LegacyApiProvider) -> Strin
     if let Some(source) = status.oauth_token_source.as_deref() {
         // `inspect` names the Rust store where legacy's claude.ai keychain
         // token would be; the claude.ai records are the stored subscriber.
-        return if source == "Rust oauth.json" {
+        return if matches!(source, "Rust oauth.json" | "Claude Code oauth") {
             "claude.ai".to_owned()
         } else {
             "oauth_token".to_owned()
@@ -797,7 +833,9 @@ fn text_account_info(status: &AuthStatus, stored: Option<&StoredOAuth>) -> TextA
             // would report the claude.ai login; the property table is a legacy
             // surface, so use legacy's name when the record is a Claude.ai
             // inference token.
-            if source == "Rust oauth.json" && stored_claude_ai_token(stored) {
+            if matches!(source.as_str(), "Rust oauth.json" | "Claude Code oauth")
+                && stored_claude_ai_token(stored)
+            {
                 "claude.ai".to_owned()
             } else {
                 source
@@ -2681,7 +2719,11 @@ fn persist_account_info(config_dir: &Path, stored: &StoredOAuth) -> Result<()> {
 }
 
 fn persist_oauth(stored: &StoredOAuth) -> Result<()> {
-    persist_account_info(&config_dir()?, stored)
+    let config_dir = config_dir()?;
+    persist_account_info(&config_dir, stored)?;
+    // Any successful login/authenticate path writes through here, so it is the
+    // one place that must lift the logout tombstone.
+    clear_upstream_oauth_logged_out(&config_dir)
 }
 
 /// `authLogout` (`src/cli/handlers/auth.ts:321-329`) calls `performLogout`,
@@ -2697,11 +2739,13 @@ fn logout_command(args: &[String]) -> Result<()> {
     }
 
     let env_sources = configured_environment_sources();
-    let oauth_path = config_dir()?.join("oauth.json");
+    let config_dir = config_dir()?;
+    let oauth_path = config_dir.join("oauth.json");
     let removed = oauth_path.is_file();
     if removed {
         fs::remove_file(&oauth_path)?;
     }
+    mark_upstream_oauth_logged_out(&config_dir)?;
     if let Ok(paths) = crate::config::SettingsPaths::resolve() {
         let remote = crate::remote_settings_sync::settings_path(&paths.legacy_home);
         let _ = crate::remote_settings_sync::delete_settings_file(&remote);
@@ -2719,6 +2763,7 @@ fn logout_command(args: &[String]) -> Result<()> {
             "No Rust-persistent credentials are currently managed by CodeNess."
         }
     );
+    println!("{LOGOUT_COMPLETION_MARKER}");
     if !env_sources.is_empty() {
         println!(
             "Environment credentials remain configured in the parent shell: {}",
@@ -2733,8 +2778,12 @@ fn logout_command(args: &[String]) -> Result<()> {
 pub fn inspect() -> Result<AuthStatus> {
     let config_dir = config_dir()?;
     let provider = read_provider(&config_dir)?;
-    let stored = read_stored_oauth(&config_dir).ok();
-    let persistent_credentials = stored.as_ref().is_some_and(stored_oauth_is_usable);
+    // A Claude Code sign-in at the standard location is a usable credential
+    // too; report it so `auth status` and the first-run banner agree with the
+    // request path.
+    let stored_record = usable_oauth_record(&config_dir);
+    let stored = stored_record.as_ref().map(|(record, _)| record);
+    let persistent_credentials = stored.is_some();
 
     let mut candidates = vec!["CODENESS_API_KEY"];
     if let Some(name) = provider.api_key_env.as_deref() {
@@ -2773,8 +2822,11 @@ pub fn inspect() -> Result<AuthStatus> {
     } else {
         ("none".to_owned(), false)
     };
-    let oauth_token_source =
-        oauth_token_source.or_else(|| persistent_credentials.then(|| "Rust oauth.json".to_owned()));
+    let oauth_token_source = oauth_token_source.or_else(|| {
+        stored_record
+            .as_ref()
+            .map(|(_, source)| (*source).to_owned())
+    });
     let oauth_supported = oauth_token_source.is_some();
 
     // Legacy `auth status --json` only attaches `subscriptionType` to the
@@ -2829,6 +2881,180 @@ fn stored_oauth_is_usable(value: &StoredOAuth) -> bool {
     !value.access_token.trim().is_empty() && !oauth_expired_with_buffer(value.expires_at)
 }
 
+/// Claude Code's own config home, read-only.
+///
+/// `$CLAUDE_CONFIG_DIR` is Claude Code's documented relocation knob and wins
+/// outright. With it unset, the default `~/.claude` is consulted only when this
+/// process is not pinned to an isolated CodeNess home: `$CODENESS_CONFIG_DIR`
+/// means "do not borrow another user's default home", the same rule
+/// `SettingsResolver::doge_root` applies to `~/.doge`.
+fn upstream_claude_config_home() -> Option<PathBuf> {
+    if let Some(value) = env::var_os("CLAUDE_CONFIG_DIR") {
+        let path = PathBuf::from(value);
+        if !path.as_os_str().is_empty() {
+            return Some(path);
+        }
+    }
+    if env::var_os("CODENESS_CONFIG_DIR").is_some() {
+        return None;
+    }
+    #[cfg(test)]
+    if TEST_CONFIG_DIR.with(|value| value.borrow().is_some()) {
+        // Tests pin the credential home through `TEST_CONFIG_DIR`; never let a
+        // developer's real `~/.claude` decide a fixture's outcome.
+        return None;
+    }
+    crate::config::home_dir().map(|home| home.join(".claude"))
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    let normalize = |path: &Path| {
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    normalize(left) == normalize(right)
+}
+
+fn upstream_oauth_disabled(config_dir: &Path) -> bool {
+    config_dir.join(UPSTREAM_OAUTH_DISABLED_MARKER).is_file()
+}
+
+/// Persist the native tombstone that keeps a later process from borrowing
+/// Claude Code's credential again after `auth logout`.
+pub(crate) fn mark_upstream_oauth_logged_out(config_dir: &Path) -> Result<()> {
+    fs::create_dir_all(config_dir).with_context(|| {
+        format!(
+            "could not create the native config directory {}",
+            config_dir.display()
+        )
+    })?;
+    let path = config_dir.join(UPSTREAM_OAUTH_DISABLED_MARKER);
+    fs::write(&path, UPSTREAM_OAUTH_DISABLED_CONTENTS)
+        .with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Clear the native tombstone after a successful login/authenticate path.
+pub(crate) fn clear_upstream_oauth_logged_out(config_dir: &Path) -> Result<()> {
+    let path = config_dir.join(UPSTREAM_OAUTH_DISABLED_MARKER);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("could not remove {}", path.display())),
+    }
+}
+
+fn usable_for_inference(record: &StoredOAuth) -> bool {
+    stored_oauth_is_usable(record) && should_use_claude_ai_auth(&record.scopes)
+}
+
+/// Parse every record Claude Code keeps in `home`, preserving its file
+/// provenance. Readers apply usability checks before selecting a record; this
+/// is what prevents an expired/empty `oauth.json` from masking a valid wrapped
+/// `.credentials.json`.
+fn read_upstream_oauth_records(home: &Path) -> Vec<LocatedOAuth> {
+    let mut records = Vec::new();
+    for (name, provenance) in [
+        ("oauth.json", OAuthProvenance::ClaudeCodeOauthJson),
+        (
+            ".credentials.json",
+            OAuthProvenance::ClaudeCodeCredentialsJson,
+        ),
+    ] {
+        let path = home.join(name);
+        let Ok(contents) = read_private_credential_file(
+            &path,
+            MAX_STORED_OAUTH_BYTES,
+            "Claude Code credentials",
+            "sign in with Claude Code again",
+        ) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&contents) else {
+            continue;
+        };
+        let value = if provenance == OAuthProvenance::ClaudeCodeCredentialsJson {
+            value.get("claudeAiOauth").cloned().unwrap_or(value)
+        } else {
+            value
+        };
+        if let Ok(record) = serde_json::from_value::<StoredOAuth>(value) {
+            records.push(LocatedOAuth { record, provenance });
+        }
+    }
+    records
+}
+
+fn find_upstream_oauth_record(
+    home: &Path,
+    usable: impl Fn(&StoredOAuth) -> bool,
+) -> Option<LocatedOAuth> {
+    read_upstream_oauth_records(home)
+        .into_iter()
+        .find(|located| usable(&located.record))
+}
+
+/// The first usable upstream record, respecting the native logout tombstone.
+fn upstream_oauth_record(
+    config_dir: &Path,
+    usable: impl Fn(&StoredOAuth) -> bool,
+) -> Option<LocatedOAuth> {
+    if upstream_oauth_disabled(config_dir) {
+        return None;
+    }
+    let home = upstream_claude_config_home()?;
+    if same_path(&home, config_dir) {
+        return None;
+    }
+    find_upstream_oauth_record(&home, usable)
+}
+
+/// The native record plus every upstream candidate, native first. Refresh uses
+/// this to adopt a concurrent refresh or to exchange the first refreshable
+/// record without duplicating the file-order/usability rules.
+fn oauth_candidates(config_dir: &Path) -> Vec<LocatedOAuth> {
+    let mut candidates = Vec::new();
+    if let Ok(record) = read_stored_oauth(config_dir) {
+        candidates.push(LocatedOAuth {
+            record,
+            provenance: OAuthProvenance::NativeOauthJson,
+        });
+    }
+    if !upstream_oauth_disabled(config_dir)
+        && let Some(home) = upstream_claude_config_home()
+        && !same_path(&home, config_dir)
+    {
+        candidates.extend(read_upstream_oauth_records(&home));
+    }
+    candidates
+}
+
+/// The first usable OAuth record for this session, with its provenance.
+///
+/// The Rust-native `oauth.json` in [`config_dir`] owns the credential when it
+/// has one. Otherwise an existing Claude Code sign-in at
+/// [`upstream_claude_config_home`] is reused, so a user who already
+/// authenticated Claude Code is not asked to sign in again.
+fn usable_oauth_record(config_dir: &Path) -> Option<(StoredOAuth, &'static str)> {
+    if let Ok(record) = read_stored_oauth(config_dir) {
+        if stored_oauth_is_usable(&record) {
+            return Some((record, "Rust oauth.json"));
+        }
+    }
+    let located = upstream_oauth_record(config_dir, usable_for_inference)?;
+    Some((located.record, located.provenance.label()))
+}
+
+/// An access token inherited from Claude Code's config home, if any.
+///
+/// `SettingsResolver` uses this after its own `oauth.json` read so the request
+/// credential matches what [`turn_has_credential`] already accepted.
+pub(crate) fn upstream_oauth_token(config_dir: &Path) -> Option<String> {
+    upstream_oauth_record(config_dir, usable_for_inference)
+        .map(|located| located.record.access_token)
+}
+
 /// Legacy `getBridgeAccessToken` (`src/bridge/bridgeConfig.ts:38-40`): the
 /// ant-only `CLAUDE_BRIDGE_OAUTH_TOKEN` override first, then the stored
 /// OAuth access token. `None` means "not logged in" — callers must fail
@@ -2840,8 +3066,7 @@ pub(crate) fn stored_access_token(config_dir: &Path) -> Option<String> {
     {
         return Some(token);
     }
-    let stored = read_stored_oauth(config_dir).ok()?;
-    stored_oauth_is_usable(&stored).then_some(stored.access_token)
+    usable_oauth_record(config_dir).map(|(record, _)| record.access_token)
 }
 
 /// The Claude OAuth token that may be placed in a repository secret for CI.
@@ -2891,8 +3116,7 @@ pub(crate) fn settings_sync_oauth_tokens(config_dir: &Path) -> Option<(String, V
     {
         return Some((token, vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()]));
     }
-    let stored = read_stored_oauth(config_dir).ok()?;
-    stored_oauth_is_usable(&stored).then_some((stored.access_token, stored.scopes))
+    usable_oauth_record(config_dir).map(|(record, _)| (record.access_token, record.scopes))
 }
 
 fn oauth_expired(expires_at: Option<u64>) -> bool {
@@ -3218,6 +3442,50 @@ fn adoptable_credential(
     })
 }
 
+fn adoptable_candidate(
+    candidates: &[LocatedOAuth],
+    failed_access_token: &str,
+) -> Option<RefreshedCredential> {
+    let current = candidates.iter().find(|located| {
+        (!located.provenance.is_upstream() || should_use_claude_ai_auth(&located.record.scopes))
+            && !located.record.access_token.trim().is_empty()
+            && (located.record.access_token == failed_access_token
+                || !oauth_expired(located.record.expires_at))
+    })?;
+    adoptable_credential(&current.record, failed_access_token)
+}
+
+fn refreshable_candidate<'a>(
+    candidates: &'a [LocatedOAuth],
+    failed_access_token: &str,
+) -> Option<&'a LocatedOAuth> {
+    let refreshable = |located: &LocatedOAuth| {
+        located
+            .record
+            .refresh_token
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            && should_use_claude_ai_auth(&located.record.scopes)
+            && oauth_expired_with_buffer(located.record.expires_at)
+    };
+    if let Some(current) = candidates
+        .iter()
+        .find(|located| located.record.access_token == failed_access_token)
+    {
+        return refreshable(current).then_some(current);
+    }
+    candidates.iter().find(|located| refreshable(located))
+}
+
+fn candidate_with_provenance(
+    candidates: &[LocatedOAuth],
+    provenance: OAuthProvenance,
+) -> Option<&LocatedOAuth> {
+    candidates
+        .iter()
+        .find(|located| located.provenance == provenance)
+}
+
 /// Legacy `isOAuthTokenExpired` (`src/services/oauth/client.ts:344-353`): a
 /// token counts as expired **5 minutes before** its stated expiry, so a request
 /// in flight never races the boundary. Deliberately separate from
@@ -3278,7 +3546,8 @@ fn subscriber_flags_for(
     // Accept both the array form and a space-joined string (see
     // `config::deserialize_scopes`); a string record previously read as
     // "no scopes" and silently lost subscriber status.
-    let scopes: Vec<String> = match account.get("scopes") {
+    let scopes_value = record.get("scopes").or_else(|| account.get("scopes"));
+    let scopes: Vec<String> = match scopes_value {
         Some(serde_json::Value::Array(values)) => values
             .iter()
             .filter_map(serde_json::Value::as_str)
@@ -3290,15 +3559,18 @@ fn subscriber_flags_for(
         _ => Vec::new(),
     };
     let subscriber = should_use_claude_ai_auth(&scopes);
-    let enterprise = account
+    let enterprise = record
         .get("subscriptionType")
+        .or_else(|| record.get("subscription_type"))
+        .or_else(|| account.get("subscriptionType"))
         .or_else(|| account.get("subscription_type"))
         .and_then(serde_json::Value::as_str)
         == Some("enterprise");
     (subscriber, subscriber && enterprise)
 }
 
-/// [`subscriber_flags_for`] over the stored `oauth.json` in `config_dir`.
+/// [`subscriber_flags_for`] over the native or borrowed OAuth record in
+/// `config_dir`.
 /// A missing or corrupt record is `(false, false)` — legacy's answer for an
 /// API-key session — never an error, so this is safe to call on every retry
 /// decision without an IO failure path.
@@ -3311,14 +3583,8 @@ pub(crate) fn stored_subscriber_flags(config_dir: &Path) -> (bool, bool) {
     .iter()
     .any(|name| js_truthy_env(name).is_some());
     let external_token = std::env::var("ANTHROPIC_AUTH_TOKEN").is_ok_and(|value| !value.is_empty());
-    let record = read_private_credential_file(
-        &config_dir.join("oauth.json"),
-        MAX_STORED_OAUTH_BYTES,
-        "OAuth credentials",
-        "run `codeness auth login` to replace the file",
-    )
-    .ok()
-    .and_then(|contents| serde_json::from_slice::<serde_json::Value>(&contents).ok());
+    let record =
+        usable_oauth_record(config_dir).and_then(|(record, _)| serde_json::to_value(record).ok());
     subscriber_flags_for(record.as_ref(), three_p, external_token)
 }
 
@@ -3480,8 +3746,13 @@ fn auth_token_source(
     // `getAuthTokenSource`'s claude.ai arm (`auth.ts:201-204`) checks only
     // `shouldUseClaudeAIAuth(scopes)` plus an access token; the
     // `isAnthropicAuthEnabled` gates belong to `isClaudeAISubscriber` and are
-    // applied by [`stored_claude_ai_subscriber`] instead.
-    if stored_claude_ai_token(read_stored_oauth(config_dir).ok().as_ref()) {
+    // applied by [`stored_claude_ai_subscriber`] instead. The record may live
+    // in this CLI's `oauth.json` or in an existing Claude Code sign-in.
+    if stored_claude_ai_token(
+        usable_oauth_record(config_dir)
+            .map(|(record, _)| record)
+            .as_ref(),
+    ) {
         return "claude.ai".to_owned();
     }
     "none".to_owned()
@@ -3496,12 +3767,13 @@ pub const NOT_LOGGED_IN_MESSAGE: &str = "Not logged in · Please run /login";
 ///
 /// This is the gate the turn start consults BEFORE building a request. It
 /// answers legacy's `isAnthropicAuthEnabled` / `getAuthTokenSource` /
-/// `getAnthropicApiKeyWithSource` composition — not "did `Settings::load`
-/// resolve some key", because this port also reads two credential names legacy
-/// does not (`ANTHROPIC_API_KEY`, `CODENESS_API_KEY`). In the TUI audit's
-/// environment only those two were set, so Rust issued a request and painted a
-/// spinner while legacy refused the turn with [`NOT_LOGGED_IN_MESSAGE`] and
-/// opened no connection.
+/// `getAnthropicApiKeyWithSource` composition, with one deliberate CodeNess
+/// extension: the two credential names this port documents for its own users
+/// — `CODENESS_API_KEY` and `ANTHROPIC_API_KEY` — count as authentication.
+/// The legacy audit refused them because the fork it was compared against read
+/// only `DOGE_API_KEY`; for a standalone CodeNess install, a user who exported
+/// one of those keys must not be told "Not logged in" after the TUI painted
+/// "Ready".
 ///
 /// Accepted, in legacy's order:
 /// 1. a custom-provider credential (`custom_provider`): the active provider
@@ -3509,16 +3781,17 @@ pub const NOT_LOGGED_IN_MESSAGE: &str = "Not logged in · Please run /login";
 ///    custom-endpoint key analogue;
 /// 2. any [`auth_token_source`] other than `none`: `ANTHROPIC_AUTH_TOKEN`,
 ///    `CLAUDE_CODE_OAUTH_TOKEN`, or a stored Claude.ai OAuth record
-///    (`auth.ts:160-206`);
+///    (`auth.ts:160-206`) from this CLI's `oauth.json` or an existing Claude
+///    Code sign-in;
 /// 3. any [`anthropic_api_key_with_source`] other than `none`: an approved
 ///    `DOGE_API_KEY`/stored key, print mode's `preferThirdPartyAuthentication`
 ///    key, a configured `apiKeyHelper`, or the `/login` managed key
-///    (`auth.ts:227-352`).
+///    (`auth.ts:227-352`);
+/// 4. a non-empty `CODENESS_API_KEY` or `ANTHROPIC_API_KEY` (see above).
 ///
-/// Anything else — including `ANTHROPIC_API_KEY` or `CODENESS_API_KEY` alone —
-/// is legacy's "not logged in": no request may be built. The CI/test branch's
-/// throw is folded into the same refusal, since neither legacy nor this port
-/// would reach the wire.
+/// A bare `OPENAI_API_KEY`/`GEMINI_API_KEY` is not accepted here: it only
+/// belongs to a route the caller selected, and that route already resolves the
+/// key into the live client (`turn_credentials_present` checks it first).
 pub fn turn_has_credential(
     bare: bool,
     prefer_third_party: bool,
@@ -3532,9 +3805,16 @@ pub fn turn_has_credential(
     if auth_token_source(bare, paths, config_dir) != "none" {
         return true;
     }
-    anthropic_api_key_with_source(bare, prefer_third_party, paths)
+    if anthropic_api_key_with_source(bare, prefer_third_party, paths)
         .map(|resolved| resolved.source != "none")
         .unwrap_or(false)
+    {
+        return true;
+    }
+    !bare
+        && ["CODENESS_API_KEY", "ANTHROPIC_API_KEY"]
+            .iter()
+            .any(|name| js_truthy_env(name).is_some())
 }
 
 /// `getClaudeAIOAuthTokens()`'s subscriber leg: a stored access token carrying
@@ -3753,31 +4033,14 @@ fn refresh_stored_oauth_with_wait(
         flight
     };
 
-    let stored = match read_stored_oauth(config_dir) {
-        Ok(stored) => stored,
-        // No credential file at all: nothing to refresh, and reading it again
-        // would not change that.
-        Err(_) => return Ok(None),
-    };
-
-    if let Some(credential) = adoptable_credential(&stored, failed_access_token) {
+    let candidates = oauth_candidates(config_dir);
+    if let Some(credential) = adoptable_candidate(&candidates, failed_access_token) {
         return Ok(Some(credential));
     }
 
-    // The token itself is re-read under the lock; here only its presence (and
-    // the local gates) decide whether a network exchange is even possible.
-    let Some(_refresh_token) = stored
-        .refresh_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(None);
-    };
-    if !should_use_claude_ai_auth(&stored.scopes) {
-        return Ok(None);
-    }
-    if !oauth_expired_with_buffer(stored.expires_at) {
+    // The source is re-read under each lock; here its presence, freshness, and
+    // inference scopes decide whether a network exchange is even possible.
+    if refreshable_candidate(&candidates, failed_access_token).is_none() {
         return Ok(None);
     }
 
@@ -3792,11 +4055,8 @@ fn refresh_stored_oauth_with_wait(
     // Second read under the in-process flight lock. While this call waited, a
     // caller in this process may have completed the exchange; adopt that token
     // rather than posting again.
-    let stored = match read_stored_oauth(config_dir) {
-        Ok(stored) => stored,
-        Err(_) => return Ok(None),
-    };
-    if let Some(credential) = adoptable_credential(&stored, failed_access_token) {
+    let candidates = oauth_candidates(config_dir);
+    if let Some(credential) = adoptable_candidate(&candidates, failed_access_token) {
         return Ok(Some(credential));
     }
 
@@ -3806,13 +4066,15 @@ fn refresh_stored_oauth_with_wait(
     // re-read, the exchange and the persist run under it; the early returns
     // above and the failure recovery below do not.
     let process_lock = acquire_refresh_file_lock(config_dir, lock_wait);
-    let stored = match read_stored_oauth(config_dir) {
-        Ok(stored) => stored,
-        Err(_) => return Ok(None),
-    };
-    if let Some(credential) = adoptable_credential(&stored, failed_access_token) {
+    let candidates = oauth_candidates(config_dir);
+    if let Some(credential) = adoptable_candidate(&candidates, failed_access_token) {
         return Ok(Some(credential));
     }
+    let Some(candidate) = refreshable_candidate(&candidates, failed_access_token) else {
+        return Ok(None);
+    };
+    let stored = candidate.record.clone();
+    let provenance = candidate.provenance;
     let Some(refresh_token) = stored
         .refresh_token
         .as_deref()
@@ -3821,12 +4083,6 @@ fn refresh_stored_oauth_with_wait(
     else {
         return Ok(None);
     };
-    if !should_use_claude_ai_auth(&stored.scopes) {
-        return Ok(None);
-    }
-    if !oauth_expired_with_buffer(stored.expires_at) {
-        return Ok(None);
-    }
 
     let outcome = match request_token_refresh(refresh_token, &stored.scopes) {
         Ok(fresh) => {
@@ -3842,10 +4098,12 @@ fn refresh_stored_oauth_with_wait(
             // neither the one this call failed on nor the one just minted, so it
             // wins and this stale response is discarded instead of overwriting
             // it.
-            let current = read_stored_oauth(config_dir).ok();
-            if let Some(current) = current.as_ref()
-                && current.access_token != fresh.access_token
-                && let Some(credential) = adoptable_credential(current, failed_access_token)
+            let current_candidates = oauth_candidates(config_dir);
+            if let Some(current) = candidate_with_provenance(&current_candidates, provenance)
+                && current.record.access_token != fresh.access_token
+                && (!current.provenance.is_upstream()
+                    || should_use_claude_ai_auth(&current.record.scopes))
+                && let Some(credential) = adoptable_credential(&current.record, failed_access_token)
             {
                 return Ok(Some(credential));
             }
@@ -3907,10 +4165,12 @@ fn refresh_stored_oauth_with_wait(
                 // atomic for other refreshers without holding the lock across
                 // the network calls above.
                 let _enrich_lock = acquire_refresh_file_lock(config_dir, lock_wait);
-                let current = read_stored_oauth(config_dir).ok();
-                if let Some(current) = current.as_ref()
-                    && current.access_token != fresh.access_token
-                    && let Some(credential) = adoptable_credential(current, failed_access_token)
+                let current_candidates = oauth_candidates(config_dir);
+                if let Some(current) =
+                    candidate_with_provenance(&current_candidates, OAuthProvenance::NativeOauthJson)
+                    && current.record.access_token != fresh.access_token
+                    && let Some(credential) =
+                        adoptable_credential(&current.record, failed_access_token)
                 {
                     return Ok(Some(credential));
                 }
@@ -3930,34 +4190,18 @@ fn refresh_stored_oauth_with_wait(
             // Legacy does not give up on the exchange error: it re-reads
             // storage, because a concurrent process may have completed a
             // refresh in the meantime (`src/utils/auth.ts:1549-1560`).
-            match read_stored_oauth(config_dir) {
-                Ok(current) => match adoptable_credential(&current, failed_access_token) {
-                    Some(credential) => Ok(Some(credential)),
-                    None => {
-                        // The provider's `error_description` is attacker-adjacent
-                        // text that can land in a captured stderr/log; scrub
-                        // credential shapes before printing it.
-                        eprintln!(
-                            "codeness: OAuth token refresh failed: {}",
-                            crate::error_log::redact_credentials(&format!("{error:#}"))
-                        );
-                        Ok(None)
-                    }
-                },
-                // Nothing recoverable. The provider's own 401/403 is the real
-                // failure (legacy logs this and returns false), so it is
-                // reported by the caller rather than thrown from here.
-                _ => {
-                    // The provider's `error_description` is attacker-adjacent
-                    // text that can land in a captured stderr/log; scrub
-                    // credential shapes before printing it.
-                    eprintln!(
-                        "codeness: OAuth token refresh failed: {}",
-                        crate::error_log::redact_credentials(&format!("{error:#}"))
-                    );
-                    Ok(None)
-                }
+            let candidates = oauth_candidates(config_dir);
+            if let Some(credential) = adoptable_candidate(&candidates, failed_access_token) {
+                return Ok(Some(credential));
             }
+            // Nothing recoverable. The provider's own 401/403 is the real
+            // failure (legacy logs this and returns false), so it is reported
+            // by the caller rather than thrown from here.
+            eprintln!(
+                "codeness: OAuth token refresh failed: {}",
+                crate::error_log::redact_credentials(&format!("{error:#}"))
+            );
+            Ok(None)
         }
     }
 }
@@ -10711,26 +10955,496 @@ mod tests {
         assert_eq!(NOT_LOGGED_IN_MESSAGE.len(), 34);
     }
 
-    /// The TUI audit's environment: both Rust-native key names set, no legacy
-    /// source. Legacy shows the refusal and opens no connection; the gate must
-    /// agree, or the spinner keeps painting (the measured Rust defect).
+    /// A standalone CodeNess install documents `CODENESS_API_KEY` and
+    /// `ANTHROPIC_API_KEY`; either one must authorize a turn. The port used to
+    /// inherit the legacy fork's refusal here, which made the TUI paint
+    /// "Ready" and then answer the first prompt with "Not logged in".
     #[test]
-    fn turn_gate_refuses_the_tui_audit_credentials() {
+    fn turn_gate_accepts_codeness_and_anthropic_env_keys() {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let dirs = ProvenanceDirs::new();
-        let old_node = env::var_os("NODE_ENV");
-        let old_ci = env::var_os("CI");
-        unsafe {
-            env::remove_var("NODE_ENV");
-            env::remove_var("CI");
-            env::set_var("ANTHROPIC_API_KEY", "sk-ant-fake-tui-parity");
-            env::set_var("CODENESS_API_KEY", "sk-ant-fake-tui-parity");
+        for name in ["CODENESS_API_KEY", "ANTHROPIC_API_KEY"] {
+            unsafe { env::set_var(name, "sk-ant-fake-tui-parity") };
+            let allowed =
+                turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
+            unsafe { env::remove_var(name) };
+            assert!(allowed, "{name} must authorize a turn");
         }
-        let allowed = turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
-        restore_env("NODE_ENV", old_node);
-        restore_env("CI", old_ci);
-        assert!(!allowed, "Rust-only env keys are not a legacy credential");
+        // Bare mode keeps its explicit, narrower contract: only DOGE_API_KEY
+        // and a flag-source helper.
+        unsafe { env::set_var("CODENESS_API_KEY", "sk-ant-fake-tui-parity") };
+        let bare = turn_has_credential(true, false, &dirs.paths(), dirs.codeness.path(), false);
+        unsafe { env::remove_var("CODENESS_API_KEY") };
+        assert!(!bare, "bare mode must not adopt the generic env keys");
+    }
+
+    /// `$CLAUDE_CONFIG_DIR/.credentials.json` is Claude Code's standard
+    /// credential store on this host. A user who already signed in there must
+    /// not be asked to sign in again; an expired record must not be used.
+    #[test]
+    fn turn_gate_reuses_a_claude_code_sign_in() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let dirs = ProvenanceDirs::new();
+        let claude = dirs.cwd.path().join("claude-home");
+        fs::create_dir_all(&claude).unwrap();
+        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        fs::write(
+            claude.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "claude-code-token",
+                    "expiresAt": expires_at,
+                    "scopes": ["user:inference", "user:profile"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(turn_has_credential(
+            false,
+            false,
+            &dirs.paths(),
+            dirs.codeness.path(),
+            false
+        ));
+        assert_eq!(
+            upstream_oauth_token(dirs.codeness.path()).as_deref(),
+            Some("claude-code-token")
+        );
+
+        // The same shape with a past expiry is not authentication.
+        fs::write(
+            claude.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "expired-token",
+                    "expiresAt": 1_000,
+                    "scopes": ["user:inference"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!turn_has_credential(
+            false,
+            false,
+            &dirs.paths(),
+            dirs.codeness.path(),
+            false
+        ));
+        assert_eq!(upstream_oauth_token(dirs.codeness.path()), None);
+    }
+
+    /// The Rust-native record owns the session; Claude Code's sign-in is only
+    /// a fallback, never an override.
+    #[test]
+    fn codeness_oauth_record_wins_over_claude_code_home() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let dirs = ProvenanceDirs::new();
+        let claude = dirs.cwd.path().join("claude-home");
+        fs::create_dir_all(&claude).unwrap();
+        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        fs::write(
+            claude.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "claude-code-token",
+                    "expiresAt": expires_at,
+                    "scopes": ["user:inference"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dirs.codeness.path().join("oauth.json"),
+            serde_json::json!({
+                "access_token": "codeness-token",
+                "expires_at": expires_at / 1000,
+                "scopes": ["user:inference"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (record, source) = usable_oauth_record(dirs.codeness.path()).unwrap();
+        assert_eq!(source, "Rust oauth.json");
+        assert_eq!(record.access_token, "codeness-token");
+        assert_eq!(
+            upstream_oauth_token(dirs.codeness.path()).as_deref(),
+            Some("claude-code-token"),
+            "the upstream reader stays independent of the local record"
+        );
+    }
+
+    #[test]
+    fn a_rejected_native_credential_does_not_adopt_or_refresh_another_upstream_account() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let server = CountingOauthServer::start();
+        unsafe {
+            env::set_var(
+                "CLAUDE_CODE_OAUTH_TOKEN_URL",
+                format!("{}/v1/oauth/token", server.base_url),
+            );
+            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for native_expired in [false, true] {
+            for upstream_expired in [false, true] {
+                let dirs = ProvenanceDirs::new();
+                let upstream = dirs.cwd.path().join("claude-home");
+                fs::create_dir_all(&upstream).unwrap();
+                unsafe { env::set_var("CLAUDE_CONFIG_DIR", &upstream) };
+                let native_path = dirs.codeness.path().join("oauth.json");
+                let native = serde_json::json!({
+                    "access_token":"rejected-native-account",
+                    "expires_at":if native_expired { 1 } else { now + 3600 },
+                    "scopes":["user:inference"]
+                })
+                .to_string();
+                fs::write(&native_path, &native).unwrap();
+                let upstream_path = upstream.join(".credentials.json");
+                let upstream_record = serde_json::json!({"claudeAiOauth":{
+                    "accessToken":"unrelated-upstream-account",
+                    "refreshToken":"unrelated-upstream-refresh",
+                    "expiresAt":if upstream_expired { 1 } else { (now + 3600) * 1000 },
+                    "scopes":["user:inference"]
+                }})
+                .to_string();
+                fs::write(&upstream_path, &upstream_record).unwrap();
+                assert_eq!(
+                    refresh_stored_oauth(dirs.codeness.path(), "rejected-native-account").unwrap(),
+                    None
+                );
+                assert_eq!(server.posts(), 0);
+                assert_eq!(fs::read_to_string(native_path).unwrap(), native);
+                assert_eq!(fs::read_to_string(upstream_path).unwrap(), upstream_record);
+            }
+        }
+    }
+
+    #[test]
+    fn an_expired_native_account_refreshes_instead_of_adopting_an_upstream_account() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let server = CountingOauthServer::start();
+        unsafe {
+            env::set_var(
+                "CLAUDE_CODE_OAUTH_TOKEN_URL",
+                format!("{}/v1/oauth/token", server.base_url),
+            );
+            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
+        }
+        let dirs = ProvenanceDirs::new();
+        let upstream = dirs.cwd.path().join("claude-home");
+        fs::create_dir_all(&upstream).unwrap();
+        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &upstream) };
+        write_oauth_for_lock_test(dirs.codeness.path(), "expired-native-account", 1);
+        let upstream_path = upstream.join(".credentials.json");
+        let upstream_record = serde_json::json!({"claudeAiOauth":{
+            "accessToken":"unrelated-upstream-account",
+            "expiresAt":u64::MAX,
+            "scopes":["user:inference"]
+        }})
+        .to_string();
+        fs::write(&upstream_path, &upstream_record).unwrap();
+        let refreshed = refresh_stored_oauth(dirs.codeness.path(), "expired-native-account")
+            .unwrap()
+            .expect("the native account has its own refresh credential");
+        assert_eq!(refreshed.access_token, "minted-token");
+        assert_eq!(server.posts(), 1);
+        assert_eq!(
+            read_stored_oauth(dirs.codeness.path())
+                .unwrap()
+                .access_token,
+            "minted-token"
+        );
+        assert_eq!(fs::read_to_string(upstream_path).unwrap(), upstream_record);
+    }
+
+    /// `auth logout` cannot delete Claude Code's own credential file, so it
+    /// must leave a native tombstone that suppresses the borrowed sign-in until
+    /// a login persists a new credential.
+    #[test]
+    fn logout_suppresses_upstream_credentials_until_relogin_clears_the_marker() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let dirs = ProvenanceDirs::new();
+        let claude = dirs.cwd.path().join("claude-home");
+        fs::create_dir_all(&claude).unwrap();
+        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
+        let expires_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        let credentials = claude.join(".credentials.json");
+        fs::write(
+            &credentials,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "borrowed-logout-token",
+                    "refreshToken": "borrowed-refresh",
+                    "expiresAt": expires_at_ms,
+                    "scopes": ["user:inference"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(
+            usable_oauth_record(dirs.codeness.path())
+                .is_some_and(|(record, _)| record.access_token == "borrowed-logout-token")
+        );
+        with_config_dir(dirs.codeness.path(), || logout_command(&[])).unwrap();
+
+        let marker = dirs.codeness.path().join(UPSTREAM_OAUTH_DISABLED_MARKER);
+        assert!(marker.is_file(), "logout must persist the native tombstone");
+        let marker_text = fs::read_to_string(&marker).unwrap();
+        assert!(
+            !marker_text.contains("borrowed-logout-token"),
+            "the marker may not carry credential material: {marker_text}"
+        );
+        assert!(
+            credentials.is_file(),
+            "logout must not delete Claude Code's unowned credential file"
+        );
+        assert_eq!(upstream_oauth_token(dirs.codeness.path()), None);
+        assert_eq!(stored_access_token(dirs.codeness.path()), None);
+        assert_eq!(
+            stored_subscriber_flags(dirs.codeness.path()),
+            (false, false)
+        );
+        let status = with_config_dir(dirs.codeness.path(), inspect).unwrap();
+        assert!(!status.logged_in);
+        assert_eq!(status.auth_method, "none");
+        assert!(!status.persistent_credentials);
+
+        let relogin = StoredOAuth {
+            access_token: "relogin-token".to_owned(),
+            refresh_token: Some("relogin-refresh".to_owned()),
+            expires_at: Some(expires_at_ms / 1000),
+            scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
+            subscription_type: None,
+            rate_limit_tier: None,
+            account: None,
+        };
+        with_config_dir(dirs.codeness.path(), || persist_oauth(&relogin)).unwrap();
+
+        assert!(
+            !marker.exists(),
+            "a successful login/authenticate write must clear the tombstone"
+        );
+        assert_eq!(
+            read_stored_oauth(dirs.codeness.path())
+                .unwrap()
+                .access_token,
+            "relogin-token"
+        );
+        let status = with_config_dir(dirs.codeness.path(), inspect).unwrap();
+        assert!(status.logged_in);
+        assert_eq!(status.auth_method, "stored_credentials");
+    }
+
+    /// The bridge and subscriber readers used to look only at the native
+    /// `oauth.json`. A Claude Code-only inference credential must satisfy both,
+    /// and the same source must be refreshable when it expires.
+    #[test]
+    fn upstream_credentials_are_visible_to_bridge_subscriber_and_refresh_paths() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let server = CountingOauthServer::start();
+        unsafe {
+            env::set_var(
+                "CLAUDE_CODE_OAUTH_TOKEN_URL",
+                format!("{}/v1/oauth/token", server.base_url),
+            );
+            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
+        }
+        let dirs = ProvenanceDirs::new();
+        let claude = dirs.cwd.path().join("claude-home");
+        fs::create_dir_all(&claude).unwrap();
+        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
+        let credentials = claude.join(".credentials.json");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        fs::write(
+            &credentials,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "upstream-bridge-token",
+                    "refreshToken": "upstream-refresh",
+                    "expiresAt": now_ms + 3_600_000,
+                    "scopes": ["user:inference"],
+                    "subscriptionType": "max"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            stored_access_token(dirs.codeness.path()).as_deref(),
+            Some("upstream-bridge-token"),
+            "the bridge token reader must accept a Claude Code-only sign-in"
+        );
+        assert_eq!(
+            stored_subscriber_flags(dirs.codeness.path()),
+            (true, false),
+            "the subscriber gate must derive the tier/source from the upstream record"
+        );
+
+        fs::write(
+            &credentials,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "upstream-expired-token",
+                    "refreshToken": "upstream-refresh",
+                    "expiresAt": 1_000,
+                    "scopes": ["user:inference"],
+                    "subscriptionType": "max"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let refreshed = refresh_stored_oauth(dirs.codeness.path(), "upstream-expired-token")
+            .unwrap()
+            .expect("a Claude Code-only credential must be refreshable");
+        assert_eq!(refreshed.access_token, "minted-token");
+        assert_eq!(
+            stored_access_token(dirs.codeness.path()).as_deref(),
+            Some("minted-token"),
+            "the refreshed token must be visible to the bridge reader"
+        );
+        assert_eq!(
+            stored_subscriber_flags(dirs.codeness.path()),
+            (true, false),
+            "the refreshed native record must remain subscriber-visible"
+        );
+        assert_eq!(
+            server.posts(),
+            1,
+            "one upstream refresh should perform exactly one token exchange"
+        );
+    }
+
+    /// A parsed upstream record without `user:inference` is not a request
+    /// credential, a bridge credential, or a subscriber.
+    #[test]
+    fn upstream_credentials_require_the_inference_scope() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let dirs = ProvenanceDirs::new();
+        let claude = dirs.cwd.path().join("claude-home");
+        fs::create_dir_all(&claude).unwrap();
+        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
+        let expires_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        fs::write(
+            claude.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "profile-only-token",
+                    "expiresAt": expires_at_ms,
+                    "scopes": ["user:profile"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(upstream_oauth_token(dirs.codeness.path()), None);
+        assert_eq!(stored_access_token(dirs.codeness.path()), None);
+        assert_eq!(
+            stored_subscriber_flags(dirs.codeness.path()),
+            (false, false)
+        );
+        assert!(!turn_has_credential(
+            false,
+            false,
+            &dirs.paths(),
+            dirs.codeness.path(),
+            false
+        ));
+    }
+
+    /// The standalone upstream `oauth.json` is consulted first by filename, but
+    /// a parsed-but-unusable record must not shadow a valid wrapped record in
+    /// `.credentials.json`.
+    #[test]
+    fn unusable_upstream_oauth_json_does_not_mask_credentials_json() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let dirs = ProvenanceDirs::new();
+        let claude = dirs.cwd.path().join("claude-home");
+        fs::create_dir_all(&claude).unwrap();
+        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &claude) };
+        let expires_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        fs::write(
+            claude.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "wrapped-valid-token",
+                    "expiresAt": expires_at_ms,
+                    "scopes": ["user:inference"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        for stale in [
+            serde_json::json!({
+                "access_token": "stale-expired-token",
+                "expires_at": 1,
+                "scopes": ["user:inference"]
+            }),
+            serde_json::json!({
+                "access_token": "   ",
+                "expires_at": expires_at_ms / 1000,
+                "scopes": ["user:inference"]
+            }),
+            serde_json::json!({
+                "access_token": "stale-no-scope-token",
+                "expires_at": expires_at_ms / 1000,
+                "scopes": ["user:profile"]
+            }),
+        ] {
+            fs::write(claude.join("oauth.json"), stale.to_string()).unwrap();
+            assert_eq!(
+                upstream_oauth_token(dirs.codeness.path()).as_deref(),
+                Some("wrapped-valid-token"),
+                "a parsed-but-unusable oauth.json must not outrank the wrapped record"
+            );
+        }
     }
 
     #[test]
@@ -10828,11 +11542,11 @@ mod tests {
         ));
     }
 
-    /// "Before any request": the refusal decision itself must not touch the
-    /// network. The listener stands in for the dead provider; an accepted
-    /// connection means the gate leaked a request.
+    /// "Before any request": neither the refusal nor the acceptance decision
+    /// may touch the network. The listener stands in for the provider; an
+    /// accepted connection means the gate leaked a request.
     #[test]
-    fn turn_gate_refusal_opens_no_socket() {
+    fn turn_gate_decision_opens_no_socket() {
         let _guard = env_guard();
         let _scrub = scrub_env();
         let dirs = ProvenanceDirs::new();
@@ -10844,17 +11558,20 @@ mod tests {
         unsafe {
             env::remove_var("NODE_ENV");
             env::remove_var("CI");
-            env::set_var("ANTHROPIC_API_KEY", "sk-ant-fake");
             env::set_var("ANTHROPIC_BASE_URL", format!("http://{addr}"));
         }
-        let allowed = turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
+        let refused = turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
+        unsafe { env::set_var("ANTHROPIC_API_KEY", "sk-ant-fake") };
+        let accepted =
+            turn_has_credential(false, false, &dirs.paths(), dirs.codeness.path(), false);
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let accepted = listener.accept();
+        let connected = listener.accept();
         restore_env("NODE_ENV", old_node);
         restore_env("CI", old_ci);
-        assert!(!allowed);
+        assert!(!refused, "no credential must refuse the turn");
+        assert!(accepted, "an env key must authorize the turn");
         assert!(
-            accepted.is_err(),
+            connected.is_err(),
             "the gate must not connect to the provider"
         );
     }

@@ -99,9 +99,19 @@ impl DispatchStatus {
 pub struct DispatchResult {
     pub result: ToolResult,
     pub status: DispatchStatus,
+    /// Validated host permission updates for the orchestrator to apply.
+    pub permission_updates: Vec<Value>,
 }
 
 impl DispatchResult {
+    fn new(result: ToolResult, status: DispatchStatus) -> Self {
+        Self {
+            result,
+            status,
+            permission_updates: Vec::new(),
+        }
+    }
+
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_success(&self) -> bool {
         self.status == DispatchStatus::Completed
@@ -188,11 +198,11 @@ pub fn dispatch_one(
             } else {
                 DispatchStatus::Completed
             };
-            DispatchResult { result, status }
+            DispatchResult::new(result, status)
         }
         _ => {
             let (result, status) = denied_result(call, decision);
-            DispatchResult { result, status }
+            DispatchResult::new(result, status)
         }
     }
 }
@@ -348,6 +358,7 @@ pub fn dispatch_call_with_permission_prompt(
     if resolved_prompt_tool.is_none() {
         if let Err(error) = find_tool() {
             return DispatchResult {
+                permission_updates: Vec::new(),
                 result: ToolResult::failure(call.id.clone(), error.message()),
                 status: DispatchStatus::Denied,
             };
@@ -368,6 +379,7 @@ pub fn dispatch_call_with_permission_prompt(
             Ok(answer) => answer,
             Err(error) => {
                 return DispatchResult {
+                    permission_updates: Vec::new(),
                     result: ToolResult::failure(call.id.clone(), error.message()),
                     status: DispatchStatus::Denied,
                 };
@@ -395,9 +407,14 @@ pub fn dispatch_call_with_permission_prompt(
             } else {
                 DispatchStatus::Completed
             };
-            DispatchResult { result, status }
+            DispatchResult {
+                result,
+                status,
+                permission_updates: answer.updated_permissions().to_vec(),
+            }
         }
         CanUseToolAnswer::Deny { .. } | CanUseToolAnswer::Aborted { .. } => DispatchResult {
+            permission_updates: Vec::new(),
             result: ToolResult::failure(
                 call.id.clone(),
                 answer.message(&call.name, &call.input).unwrap_or_default(),
@@ -448,6 +465,7 @@ pub fn dispatch_call_via_sdk_permission(
     }
     if is_aborted() {
         return DispatchResult {
+            permission_updates: Vec::new(),
             result: ToolResult::failure(call.id.clone(), ABORTED_MESSAGE),
             status: DispatchStatus::Denied,
         };
@@ -478,6 +496,7 @@ pub fn dispatch_call_via_sdk_permission(
                 other => other.message(),
             };
             return DispatchResult {
+                permission_updates: Vec::new(),
                 result: ToolResult::failure(
                     call.id.clone(),
                     format!("Tool permission request failed: {detail}"),
@@ -488,6 +507,7 @@ pub fn dispatch_call_via_sdk_permission(
     };
     if is_aborted() {
         return DispatchResult {
+            permission_updates: Vec::new(),
             result: ToolResult::failure(call.id.clone(), ABORTED_MESSAGE),
             status: DispatchStatus::Denied,
         };
@@ -510,13 +530,18 @@ pub fn dispatch_call_via_sdk_permission(
             } else {
                 DispatchStatus::Completed
             };
-            DispatchResult { result, status }
+            DispatchResult {
+                result,
+                status,
+                permission_updates: answer.updated_permissions().to_vec(),
+            }
         }
         CanUseToolAnswer::Deny { .. } | CanUseToolAnswer::Aborted { .. } => {
             if answer.aborts_session() {
                 abort_session();
             }
             DispatchResult {
+                permission_updates: Vec::new(),
                 result: ToolResult::failure(
                     call.id.clone(),
                     answer.message(&call.name, &call.input).unwrap_or_default(),
@@ -590,6 +615,7 @@ impl DispatchOptions {
 
 fn cancelled_result(call: &ToolCall) -> DispatchResult {
     DispatchResult {
+        permission_updates: Vec::new(),
         result: ToolResult::failure(&call.id, "tool execution cancelled"),
         status: DispatchStatus::Cancelled,
     }
@@ -605,6 +631,7 @@ fn timed_out_result(call: &ToolCall, timeout: Option<Duration>) -> DispatchResul
         None => format!("tool {} timed out", call.name),
     };
     DispatchResult {
+        permission_updates: Vec::new(),
         result: ToolResult::failure(&call.id, message),
         status: DispatchStatus::TimedOut,
     }
@@ -640,7 +667,7 @@ fn run_parallel_chunk(
             } else {
                 DispatchStatus::Completed
             };
-            let _ = tx.send((index, DispatchResult { result, status }, fork));
+            let _ = tx.send((index, DispatchResult::new(result, status), fork));
         });
     }
     drop(tx);
@@ -778,6 +805,7 @@ pub fn normalize_results(calls: &[ToolCall], results: Vec<DispatchResult>) -> Ve
         .enumerate()
         .map(|(index, slot)| {
             slot.unwrap_or_else(|| DispatchResult {
+                permission_updates: Vec::new(),
                 result: ToolResult::failure(
                     &calls[index].id,
                     format!("no result was produced for tool {}", calls[index].name),
@@ -964,6 +992,7 @@ mod tests {
         let normalized = normalize_results(
             &calls,
             vec![DispatchResult {
+                permission_updates: Vec::new(),
                 result: ToolResult::success("b", "second"),
                 status: DispatchStatus::Completed,
             }],
@@ -984,10 +1013,12 @@ mod tests {
             &calls,
             vec![
                 DispatchResult {
+                    permission_updates: Vec::new(),
                     result: ToolResult::success("zz", "extra"),
                     status: DispatchStatus::Completed,
                 },
                 DispatchResult {
+                    permission_updates: Vec::new(),
                     result: ToolResult::success("a", "first"),
                     status: DispatchStatus::Completed,
                 },

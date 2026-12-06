@@ -19265,7 +19265,7 @@ pub(crate) fn record_scrollback_entry(mut entry: TranscriptEntry) {
     record_transcript(entry);
 }
 
-pub fn record_transcript(entry: TranscriptEntry) {
+pub fn record_transcript(mut entry: TranscriptEntry) {
     // Keep the per-agent record in step with the rows themselves: the call row
     // carries the input `AgentProgressLine` renders, and the result row is what
     // makes `isResolved` true. Doing it here means a host that reports rows
@@ -19284,6 +19284,12 @@ pub fn record_transcript(entry: TranscriptEntry) {
     );
     if is_tool_activity {
         let committed = commit_tool_entry_to_band(&mut io::stdout(), &entry).unwrap_or(false);
+        // The band is the main view's only painter of tool rows. When it
+        // printed this entry, the row already exists in scrollback and the
+        // idle prompt's transcript preview must not paint it again. Held
+        // collapsed rows are marked when their badge is flushed; see
+        // [`LiveBand::commit_collapse_rows_with`].
+        entry.in_scrollback |= committed;
         // A tool commit erases the whole band block — answer rows *and* the
         // busy draft it printed under them. The pump only repaints on its own
         // keystrokes, so nudge it here: without this the draft disappears for
@@ -19318,6 +19324,35 @@ pub fn record_transcript(entry: TranscriptEntry) {
         sink.entries.drain(0..overflow);
     }
     sink.revision = sink.revision.wrapping_add(1);
+}
+
+/// Mark the sink's copy of an entry the band printed as already in scrollback.
+///
+/// Tool entries are reported with [`record_transcript`], which pushes them into
+/// the ctrl+O transcript regardless of who painted the main-view row. The band
+/// paints tool rows from a *held* collapsed run, so the sink copy is often
+/// pushed before the badge is flushed; marking it here at flush time is what
+/// stops the idle prompt's transcript preview from painting the same tool rows
+/// a second time after an interrupted or errored turn.
+fn mark_transcript_in_scrollback(entry: &TranscriptEntry) {
+    let Ok(mut sink) = transcript_sink().lock() else {
+        return;
+    };
+    let stored = match entry.id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => sink
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|stored| stored.kind == entry.kind && stored.id.as_deref() == Some(id)),
+        None => sink
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|stored| stored.kind == entry.kind && stored.text == entry.text),
+    };
+    if let Some(stored) = stored {
+        stored.in_scrollback = true;
+    }
 }
 
 /// Finish the live turn and commit a local slash-command result.
@@ -19788,9 +19823,11 @@ impl TurnFrame {
 pub(crate) const TURN_TICK_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The production band checks for a resize during a turn by asking crossterm
-/// for the terminal size. That is a console/ioctl call on every streamed
-/// delta; a 100 ms cadence still catches a resize before the next idle frame
-/// while removing the syscall from each token's repaint path.
+/// for the terminal size. Non-destructive callers throttle that probe to this
+/// cadence; every paint and every destructive path instead forces it
+/// ([`LiveBand::sync_terminal_size_force`]), because a paint that draws at a
+/// width different from the one the terminal actually has is what corrupts the
+/// erase count.
 const TERMINAL_SIZE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 
 fn terminal_size_probe_due(last: Option<Instant>, now: Instant) -> bool {
@@ -20109,6 +20146,14 @@ impl LiveBand {
         match event {
             TurnEvent::ProviderRequestStarted => {
                 self.finish_thinking(out)?;
+                // A new request is the boundary at which a collapsed run can no
+                // longer grow: the tools that produced it have all reported. It
+                // must be committed *before* the text buffer is cleared below,
+                // because the prose that preceded the tool calls lives in that
+                // buffer and is the first half of the assistant block. Deferring
+                // the flush to the release path printed the badge with no prose,
+                // and after any answer that followed.
+                self.commit_pending_collapse(out)?;
                 let now = Instant::now();
                 if let Some(chrome) = self.turn_chrome.as_mut() {
                     chrome.next_request(now);
@@ -20122,6 +20167,11 @@ impl LiveBand {
             }
             TurnEvent::TurnFinished => {
                 self.finish_thinking(out)?;
+                // A turn may end on a tool run (cancelled/errored after the
+                // result, or a final tool batch). Commit it while the prose
+                // preceding those calls is still in the buffer; the release
+                // path cannot recover it after this event clears the band.
+                self.commit_pending_collapse(out)?;
                 let now = Instant::now();
                 if let Some(chrome) = self.turn_chrome.as_ref() {
                     // Pin the rate *and* park the snapshot before the chrome is
@@ -20288,8 +20338,31 @@ impl LiveBand {
     /// rows we would otherwise leave alone. Only the emission changes, never
     /// the visible bytes: the same final rows are on screen either way.
     fn repaint_at<W: Write>(&mut self, out: &mut W, level: i8) -> io::Result<()> {
-        self.sync_terminal_size(out)?;
+        // Probe before every paint, not on the streaming throttle: a resize
+        // that lands between the last probe and this paint would make the rows
+        // below wrap at the NEW terminal width while `self.width` (and so the
+        // block layout) still describes the old one. The next destructive path
+        // would then reflow rows the terminal had already reflowed, and the
+        // erase count would land above or below the block — the stale live
+        // band the handoff must never leave behind. A size query is one cheap
+        // console call; a delta is far more expensive to repaint than to
+        // measure.
+        self.sync_terminal_size_force(out)?;
         let painted = self.block_parts();
+        // A row wider than the terminal soft-wraps into a second screen row
+        // that `visible` never counts, which makes the next erase walk back one
+        // row too few and leaves the wrapped tail in scrollback. Every row
+        // source clips to `self.width`, so this is an invariant, not a policy.
+        debug_assert!(
+            self.width == 0
+                || painted
+                    .rows
+                    .iter()
+                    .all(|row| row.width() <= usize::from(self.width)),
+            "a band row wider than {} columns: {:?}",
+            self.width,
+            painted.rows.iter().map(Line::to_string).collect::<Vec<_>>()
+        );
         let attributes = self.kind.attributes_at(level);
         if self.printed.as_ref().is_some_and(|last| {
             last.0 == self.kind
@@ -20629,8 +20702,13 @@ fn commit_tool_activity<W: Write>(
     if entry.kind == TranscriptKind::ToolResult && band.frame.is_some() {
         rows.push(Line::default());
     }
+    // A pending `ToolUse` with a live frame stores the call for its result and
+    // prints nothing yet; it must not report a written row (the caller marks
+    // the entry as already in scrollback, and the idle preview would then never
+    // show a call whose result never arrived).
+    let printed_entry = !rows.is_empty();
     band.commit_activity_lines(out, &rows, level)?;
-    Ok(true)
+    Ok(printed_entry)
 }
 
 /// What [`LiveBand::note_collapse_entry`] decided about one entry.
@@ -20852,6 +20930,10 @@ impl LiveBand {
         let outputs = self.collapse_outputs_with(env, fullscreen);
         let run = std::mem::take(&mut self.collapsed_run);
         let held = std::mem::take(&mut self.collapsed_held);
+        // Kept for the preview bookkeeping below: every held entry whose badge
+        // (or own row) is written is now in scrollback, and the idle prompt
+        // must not paint it again.
+        let printed_entries = held.clone();
         // Pair the port's `Pass` items back with the entries that carry their
         // display text, positionally rather than by id.
         //
@@ -20918,6 +21000,18 @@ impl LiveBand {
         // Any entry the port neither absorbed nor passed has already been
         // accounted for by a badge row; dropping it with the run is what keeps a
         // swallowed tool_result from printing a second time.
+        if wrote {
+            for entry in &printed_entries {
+                // An errored result is deliberately left out: the collapse
+                // model has no error input, so its badge cannot distinguish a
+                // failed call. Keeping the entry unmarked lets the idle preview
+                // surface the failure instead of hiding it behind "Read 1
+                // file".
+                if !entry.error {
+                    mark_transcript_in_scrollback(entry);
+                }
+            }
+        }
         Ok(wrote)
     }
 
@@ -20925,6 +21019,22 @@ impl LiveBand {
     /// held row must never be dropped silently.
     pub(crate) fn collapse_pending(&self) -> bool {
         !self.collapsed_run.is_empty()
+    }
+
+    /// Commit a held run at a boundary where it can no longer grow.
+    ///
+    /// The two boundaries that matter are the start of the next provider
+    /// request (all tools from the previous round have reported) and the end of
+    /// the turn (a run may have been left open when the turn was cancelled or
+    /// ended on a tool batch). Both must run before [`Self::text`] is cleared:
+    /// [`Self::commit_collapse_rows`] reprints the live prose ahead of the
+    /// badge, which is the first half of the assistant block those tool calls
+    /// belong to.
+    fn commit_pending_collapse<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if self.collapse_pending() {
+            self.commit_collapse_rows(out)?;
+        }
+        Ok(())
     }
 }
 
@@ -20945,6 +21055,12 @@ fn collapse_message_for(
         AssistantBody, AssistantContent, RenderableMessage, UserBody, UserContent,
     };
     match entry.kind {
+        // A failed result is not a candidate for the success-tense "Read N
+        // files" badge: the collapse model cannot see the error, so absorbing
+        // it here would hide the failure behind a badge that still claims the
+        // call succeeded. Breaking the run lets `FlushAndPass` commit the badge
+        // for any earlier calls and then print this failure's own row.
+        TranscriptKind::ToolResult if entry.error => None,
         TranscriptKind::ToolUse => {
             let name = entry.tool_name.as_deref()?;
             let input = entry.input.clone()?;
@@ -34671,7 +34787,9 @@ mod interactive_tests {
             "the busy row is in the committed set: {committed_set:?}"
         );
         let mut out = Vec::new();
-        assert!(commit_tool_activity(&mut out, &mut band, &entry).unwrap());
+        // With a live frame the call is stored for pairing with its result and
+        // is not printed yet, so the commit reports no scrollback row.
+        assert!(!commit_tool_activity(&mut out, &mut band, &entry).unwrap());
         assert!(band.pending_tools.contains_key("toolu_commit"));
         assert_eq!(
             strip_ansi(&String::from_utf8(std::mem::take(&mut out)).unwrap())

@@ -334,7 +334,19 @@ fn rust_with_credentials(
         // The compat/custom-endpoint route requires a model once it has a base
         // URL. These cases pin error/pre-provider surfaces, so give the route a
         // concrete id instead of stopping at model resolution first.
-        .env("ANTHROPIC_MODEL", "claude-sonnet-4-6")
+        //
+        // The native name, not `ANTHROPIC_MODEL`: startup DELETES an inherited
+        // `ANTHROPIC_MODEL` (`config::reset_persisted_provider_env`, porting
+        // `managedEnv.ts:207-209`), so a value that must reach provider
+        // resolution has to arrive on a name the reset does not own.
+        // `CODENESS_MODEL` survives and ranks above it in the resolver anyway.
+        .env("CODENESS_MODEL", "claude-sonnet-4-6")
+        // Every case here pins an error or pre-provider surface. A resolved
+        // model makes the run reach the dead loopback provider, and the default
+        // ten-retry backoff would spend half a minute per case (the whole target
+        // went from ~2 s to ~400 s). One attempt still produces the failure
+        // these rows assert.
+        .env("CLAUDE_CODE_MAX_RETRIES", "0")
         .env_remove("NODE_ENV")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
@@ -460,82 +472,58 @@ fn fork_session_without_resume_is_not_rejected_by_validation() {
     );
 }
 
-/// §5 非交互 slash 拒绝: `/login` gated by `DISABLE_LOGIN_COMMAND`
-/// (`src/commands/login/index.ts:11`, `slash.rs:323-331`) and `/mobile` with an
-/// argument (`mobile.tsx:271` is `call(onDone)` with no parameter,
-/// `commands.rs:14068-14077`).
+/// §5 非交互 slash 拒绝. A headless `-p` run advertises and DISPATCHES only the
+/// fourteen commands in `slash::HEADLESS_SLASH_COMMANDS`; every other
+/// command-shaped prompt — `/login`, `/mobile`, `/status`, … — takes the
+/// unknown-skill path (`result: "Unknown skill: <name>"`, rc 0), probed against
+/// legacy's `src/bootstrap-entry.ts` on 2026-11-24 (`rust/main.rs:3257`,
+/// `rust/slash.rs:30`). The gate/arity refusals for `/login` and `/mobile` are
+/// dispatch-level behaviour, covered by `slash::tests` and `commands::tests`
+/// against the dispatcher directly; a `-p` run never reaches them, so this test
+/// pins the surface boundary instead of a handler sentence it cannot produce.
 ///
-/// Both are `bail!`s from `slash::dispatch`, so they surface as run errors
-/// (`codeness: …`) rather than validation errors. The exact sentence is the last
-/// stderr line: startup may log `[Bootstrap] Skipped: …` before dispatch, and
-/// that line is unrelated to the refusal.
+/// Control: `/mobile` (no argument, which dispatch would serve locally) takes the
+/// same unknown-skill path, proving the reduced headless surface — not a broken
+/// dispatcher — is what answers these prompts.
 #[test]
 fn non_interactive_slash_refusals_name_their_cause() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
 
-    let login = rust_with_credentials(&work, &[("DISABLE_LOGIN_COMMAND", "1")], &["-p", "/login"]);
-    assert_eq!(
-        login.status.code(),
-        Some(1),
-        "gated /login must exit 1; stdout={:?} stderr={:?}",
-        stdout(&login),
-        stderr(&login)
-    );
-    assert!(
-        stdout(&login).is_empty(),
-        "a refused slash command must not write stdout: {:?}",
-        stdout(&login)
-    );
-    assert_eq!(
-        stderr(&login).lines().last(),
-        Some("codeness: /login is unavailable: DISABLE_LOGIN_COMMAND is set"),
-        "the login gate must report its own cause; stderr={:?}",
-        stderr(&login)
-    );
-
-    let mobile = rust_with_credentials(&work, &[], &["-p", "/mobile android"]);
-    assert_eq!(
-        mobile.status.code(),
-        Some(1),
-        "`/mobile <arg>` must exit 1; stdout={:?} stderr={:?}",
-        stdout(&mobile),
-        stderr(&mobile)
-    );
-    assert!(
-        stdout(&mobile).is_empty(),
-        "a refused slash command must not write stdout: {:?}",
-        stdout(&mobile)
-    );
-    assert_eq!(
-        stderr(&mobile).lines().last(),
-        Some(
-            "codeness: /mobile does not accept arguments: legacy /mobile takes none \
-             (src/commands/mobile/mobile.tsx:271 is call(onDone)). Pick the store with the \
-             command name instead: /ios or /android."
+    for (label, extra_env, prompt) in [
+        (
+            "gated /login",
+            &[("DISABLE_LOGIN_COMMAND", "1")][..],
+            "/login",
         ),
-        "the argument refusal must explain the legacy arity; stderr={:?}",
-        stderr(&mobile)
-    );
-
-    // Control: the same command with NO argument is served locally, so the two
-    // refusals above are the argument/gate branches and not "slash never ran".
-    // Without this, a port that stopped dispatching and fell through to the
-    // provider would still satisfy the rejection assertions with a transport
-    // error.
-    let control = rust_with_credentials(&work, &[], &["-p", "/mobile"]);
-    assert_eq!(
-        control.status.code(),
-        Some(0),
-        "bare /mobile must answer locally; stderr={:?}",
-        stderr(&control)
-    );
-    let report = stdout(&control);
-    assert!(
-        report.contains("Claude mobile app — ios") && report.contains("apps.apple.com"),
-        "the slash arm must still render /mobile: {report:?}"
-    );
+        ("/mobile android", &[][..], "/mobile android"),
+        ("bare /mobile", &[][..], "/mobile"),
+    ] {
+        let output = rust_with_credentials(&work, extra_env, &["-p", prompt]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{label}: a command outside the headless surface exits 0; stdout={:?} stderr={:?}",
+            stdout(&output),
+            stderr(&output)
+        );
+        let name = prompt
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_eq!(
+            stdout(&output).trim(),
+            format!("Unknown skill: {name}"),
+            "{label}: the headless surface must answer with legacy's unknown-skill line"
+        );
+        assert_eq!(
+            stderr(&output).trim(),
+            "",
+            "{label}: an unknown skill is not an error on stderr"
+        );
+    }
 }
 
 /// `--session-id` parity (`src/main.tsx:1291-1305`): must be a UUID, and a

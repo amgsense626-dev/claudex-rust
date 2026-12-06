@@ -530,10 +530,24 @@ impl ModelPickerState {
         let total = self.catalog.options.len();
         let max_index_width = total.to_string().len();
         let index_width = max_index_width + 2;
+        // A label is one row of its own. The global cell-based fallback would
+        // wrap an over-wide label onto an unindented row that reads like a new
+        // option, so clip it here instead; the description column below is
+        // measured from the clipped width so both still fit.
+        let label_room = usize::from(width.max(1)).saturating_sub(PANE_PADDING + 2 + index_width);
         // Avoid cloning the range - iterate directly
         let labels = (self.visible.start..self.visible.end)
             .map(|index| match self.catalog.options.get(index) {
-                Some(option) => (single_line(&option.label), self.selected == Some(index)),
+                Some(option) => {
+                    let selected = self.selected == Some(index);
+                    let room = label_room
+                        .saturating_sub(if selected { 2 } else { 0 })
+                        .max(1);
+                    (
+                        super::truncate_to_width(&single_line(&option.label), room),
+                        selected,
+                    )
+                }
                 None => (String::new(), false),
             })
             .collect::<Vec<_>>();
@@ -769,6 +783,21 @@ impl ModelPickerState {
                     "exit"
                 }
             )
+        };
+        // On a narrow pane the exit key is the part users need; clip the
+        // confirmation prose first instead of the tail that names it.
+        let footer_room = usize::from(width.max(1)).saturating_sub(PANE_PADDING);
+        let footer = if Span::raw(footer.as_str()).width() <= footer_room {
+            footer
+        } else if footer.starts_with("Press ") {
+            super::truncate_to_width(&footer, footer_room)
+        } else {
+            let compact = format!("Enter \u{b7} {}", single_line(cancel_shortcut));
+            if Span::raw(compact.as_str()).width() <= footer_room {
+                compact
+            } else {
+                super::truncate_to_width(&single_line(cancel_shortcut), footer_room)
+            }
         };
         lines.push(Line::from(vec![
             Span::raw(indent_str),
@@ -2029,6 +2058,64 @@ mod tests {
         let selected = select(&mut picker, PickerInput::Numeric("100".to_owned()));
         assert_eq!(selected.model.as_deref(), Some("model-99"));
         assert!(picker.visible.contains(&picker.focused.unwrap()));
+    }
+
+    #[test]
+    fn long_option_labels_are_one_row_and_never_overflow_at_narrow_widths() {
+        let mut catalog = ModelPickerCatalog {
+            options: (0..6)
+                .map(|index| {
+                    let mut option = option(
+                        Some("raccoon/sn-deepseek-v4-1-flash-1017"),
+                        None,
+                        EffortLevel::High,
+                    );
+                    option.label = if index == 0 {
+                        "\u{6a21}\u{578b}👩‍💻".repeat(24)
+                    } else {
+                        format!("deployment-{index}-with-a-very-long-label")
+                    };
+                    option.description = "provider description ".repeat(8);
+                    option
+                })
+                .collect(),
+            ..Default::default()
+        };
+        catalog.options[2].model = Some("same".into());
+        catalog.options[2].provider_id = Some("p".into());
+        let picker = ModelPickerState::new(catalog, ModelPickerOrigin::SlashCommand);
+        for width in [24u16, 40, 60, 80, 120] {
+            let rows = plain_rows(&render(&picker, width));
+            assert!(
+                rows.iter()
+                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                "{width}: {rows:?}"
+            );
+            assert_eq!(
+                option_rows(&rows).len(),
+                picker.visible.len(),
+                "{width}: a wrapped label became a phantom option: {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains('\u{2026}') || row.contains('\u{6a21}')),
+                "{width}: long labels vanished: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_footer_keeps_the_configured_cancel_shortcut() {
+        let picker = picker(3);
+        for shortcut in ["Ctrl+Q", "Alt+Backspace"] {
+            for width in [16u16, 24, 40, 60, 80, 120] {
+                let rows = plain_rows(&picker.render_with_theme(width, shortcut, &dark()));
+                let footer = rows.last().expect("the picker has a footer");
+                assert!(footer.contains(shortcut), "{width}: {footer:?}");
+                assert!(!footer.contains("Esc"), "{width}: {footer:?}");
+                assert!(Span::raw(footer.as_str()).width() <= usize::from(width));
+            }
+        }
     }
 
     #[test]

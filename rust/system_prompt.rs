@@ -52,7 +52,7 @@ fn text(name: &str) -> String {
         .to_owned()
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PromptInput {
     pub bare: bool,
     /// Chat, Responses and Gemini receive the identity of the local client.
@@ -70,6 +70,25 @@ pub struct PromptInput {
     pub repl: bool,
     pub embedded_search: bool,
     pub fork: bool,
+    /// `isToolSearchEnabledOptimistic()` for this request.
+    ///
+    /// `None` keeps the caller-compatible inference from the advertised set
+    /// (`tools.contains("ToolSearch")`), which is what a hand-built prompt and
+    /// the source oracle mean. Production should pass `Some(registry
+    /// .search_enabled)`: the tool table contains `ToolSearch` even when the
+    /// request filter removes it (a third-party base URL without
+    /// `ENABLE_TOOL_SEARCH`, or a model without tool-search support), and the
+    /// prompt must describe the request that will actually be sent. Passing the
+    /// raw table was what emitted "load it with ToolSearch" next to no
+    /// `ToolSearch` tool, and suppressed the task-tool guidance for deferred
+    /// task tools that the disabled path advertises directly.
+    pub tool_search_enabled: Option<bool>,
+    /// `areExplorePlanAgentsEnabled()`. Legacy reads this build-time gate inside
+    /// `getSystemPrompt`; the Rust capture passes it as input, so the production
+    /// seam is [`Default`]. It must follow
+    /// [`crate::agents::BUILTIN_EXPLORE_PLAN_AGENTS_ENABLED`], or the prompt tells
+    /// the model it has `Explore`/`Plan` agents in the Agent roster while omitting
+    /// the session guidance that says when to delegate to them.
     pub explore: bool,
     pub global_cache: bool,
     pub environment: String,
@@ -79,6 +98,49 @@ pub struct PromptInput {
     pub ant_suffix: Option<String>,
     pub scratchpad: Option<String>,
     pub mcp_delta: bool,
+}
+
+impl Default for PromptInput {
+    fn default() -> Self {
+        Self {
+            bare: false,
+            compatible_provider: false,
+            cwd: String::new(),
+            date: String::new(),
+            internal_user: false,
+            undercover: false,
+            interactive: false,
+            tools: HashSet::new(),
+            deferred_tools: HashSet::new(),
+            has_skills: false,
+            repl: false,
+            embedded_search: false,
+            fork: false,
+            tool_search_enabled: None,
+            // The production capture builds its input with
+            // `..PromptInput::default()` (`main.rs::capture_default_prompt`), so
+            // this is where the legacy in-function gate belongs. Leaving it false
+            // silently dropped the Explore/Plan delegation bullets from every
+            // request even though both agents are advertised.
+            explore: crate::agents::BUILTIN_EXPLORE_PLAN_AGENTS_ENABLED,
+            global_cache: false,
+            environment: String::new(),
+            language: None,
+            output_style: None,
+            memory: None,
+            ant_suffix: None,
+            scratchpad: None,
+            mcp_delta: false,
+        }
+    }
+}
+
+impl PromptInput {
+    /// Whether this request advertises `ToolSearch` and defers tool schemas.
+    pub fn tool_search_active(&self) -> bool {
+        self.tool_search_enabled
+            .unwrap_or_else(|| self.tools.contains("ToolSearch"))
+    }
 }
 
 /// A `prependBullets` item: a plain string becomes `" - item"`, while an array
@@ -138,10 +200,9 @@ pub fn actions_section() -> String {
 /// `getUsingYourToolsSection`: REPL mode hides the dedicated-tool guidance and
 /// an empty REPL-without-task-tool section stays empty, exactly as legacy.
 pub fn using_your_tools_section(input: &PromptInput) -> String {
-    let directly_available = |name: &str| {
-        input.tools.contains(name)
-            && !(input.tools.contains("ToolSearch") && input.deferred_tools.contains(name))
-    };
+    let search = input.tool_search_active();
+    let directly_available =
+        |name: &str| input.tools.contains(name) && !(search && input.deferred_tools.contains(name));
     let task = if directly_available("TaskCreate") {
         "TaskCreate"
     } else if directly_available("TodoWrite") {
@@ -192,7 +253,7 @@ pub fn session_specific_guidance_section(input: &PromptInput) -> Option<String> 
     if input.has_skills && input.tools.contains("Skill") {
         items.push(text("session_skills"));
     }
-    if input.tools.contains("ToolSearch") {
+    if input.tool_search_active() {
         let deferred: Vec<&str> = ["TaskCreate", "TaskUpdate", "TodoWrite"]
             .into_iter()
             .filter(|name| input.tools.contains(*name) && input.deferred_tools.contains(*name))
@@ -359,8 +420,28 @@ pub fn enhance_subagent_system_prompt(
     system_prompt: &str,
     environment: &PromptEnvironmentInput,
 ) -> String {
-    enhance_system_prompt_with_env_details(&[system_prompt.to_owned()], environment, None)
-        .join("\n\n")
+    enhance_subagent_system_prompt_with_instructions(system_prompt, environment, None)
+}
+
+/// [`enhance_subagent_system_prompt`] with the project instructions the child
+/// definition did not opt out of (`omitClaudeMd`).
+///
+/// Legacy assembles a child prompt as `agent prompt + CLAUDE.md` and then runs
+/// `enhanceSystemPromptWithEnvDetails` over it, which appends the operating
+/// notes and the captured environment. Explore/Plan set `omitClaudeMd`, so they
+/// pass `None`; every other agent passes the rendered memory files. Without
+/// this the child starts with the agent body only and never learns the project
+/// rules the parent conversation already loaded.
+pub fn enhance_subagent_system_prompt_with_instructions(
+    system_prompt: &str,
+    environment: &PromptEnvironmentInput,
+    instructions: Option<&str>,
+) -> String {
+    let mut existing = vec![system_prompt.to_owned()];
+    if let Some(instructions) = instructions.filter(|text| !text.trim().is_empty()) {
+        existing.push(instructions.to_owned());
+    }
+    enhance_system_prompt_with_env_details(&existing, environment, None).join("\n\n")
 }
 
 /// `getSystemPrompt`'s section assembly. The legacy name is kept for parity;
@@ -1038,6 +1119,59 @@ The scratchpad directory is session-specific, isolated from the user's project, 
     }
 
     #[test]
+    fn subagent_instructions_sit_between_the_agent_body_and_the_notes() {
+        let environment = environment();
+        let prompt = enhance_subagent_system_prompt_with_instructions(
+            "agent body",
+            &environment,
+            Some("Contents of CLAUDE.md: PROJECT-RULE"),
+        );
+        let body = prompt.find("agent body").unwrap();
+        let instructions = prompt.find("PROJECT-RULE").unwrap();
+        let notes = prompt.find("Notes:\n").unwrap();
+        let env = prompt.find("Working directory:").unwrap();
+        assert!(
+            body < instructions && instructions < notes && notes < env,
+            "{prompt}"
+        );
+        // An omitted (or blank) instruction file must not leave an empty section.
+        let plain = enhance_subagent_system_prompt_with_instructions(
+            "agent body",
+            &environment,
+            Some("  \n"),
+        );
+        assert_eq!(
+            plain,
+            enhance_subagent_system_prompt("agent body", &environment)
+        );
+    }
+
+    /// The production capture relies on `PromptInput::default()` for the
+    /// build-time `areExplorePlanAgentsEnabled()` gate; without it the Agent
+    /// roster advertises `Explore`/`Plan` while the session guidance never says
+    /// when to use them.
+    #[test]
+    fn default_input_keeps_the_built_in_explore_plan_guidance() {
+        assert_eq!(
+            PromptInput::default().explore,
+            crate::agents::BUILTIN_EXPLORE_PLAN_AGENTS_ENABLED
+        );
+        let mut input = fixture_input();
+        input.tools.insert("Agent".into());
+        let guidance = session_specific_guidance_section(&input).expect("agent guidance");
+        assert!(
+            guidance.contains("use the Glob or Grep directly"),
+            "{guidance}"
+        );
+        assert!(guidance.contains("subagent_type=Explore"), "{guidance}");
+        // The gate is still an input: a caller that models the feature-off cell
+        // must get the legacy prompt for that cell.
+        input.explore = false;
+        let gated = session_specific_guidance_section(&input).expect("agent guidance");
+        assert!(!gated.contains("subagent_type=Explore"), "{gated}");
+    }
+
+    #[test]
     fn environment_helpers_delegate_to_prompt_environment() {
         let environment = environment();
         assert_eq!(
@@ -1156,6 +1290,55 @@ The scratchpad directory is session-specific, isolated from the user's project, 
         assert!(
             tools.contains("with the TaskCreate tool"),
             "without ToolSearch the request sends the deferred tool directly: {tools}"
+        );
+    }
+
+    /// The production tool table contains `ToolSearch` even when the request
+    /// filter removes it. The prompt must describe the request, not the table:
+    /// with search off the deferred task tool is sent directly (so its guidance
+    /// must be present) and no `ToolSearch` instruction may be emitted.
+    #[test]
+    fn the_request_tool_search_gate_overrides_the_raw_table() {
+        let input = PromptInput {
+            tools: HashSet::from(["ToolSearch".into(), "TaskCreate".into(), "TodoWrite".into()]),
+            deferred_tools: HashSet::from(["TaskCreate".into(), "TodoWrite".into()]),
+            tool_search_enabled: Some(false),
+            ..PromptInput::default()
+        };
+        let result = sections(&input, &[]);
+        let tools = result
+            .iter()
+            .find(|section| section.starts_with("# Using your tools"))
+            .unwrap();
+        assert!(
+            tools.contains("with the TaskCreate tool"),
+            "search-off advertises TaskCreate directly: {tools}"
+        );
+        assert!(
+            !result
+                .iter()
+                .any(|section| section.contains("tool schemas are deferred")),
+            "{result:?}"
+        );
+
+        let mut enabled = input.clone();
+        enabled.tool_search_enabled = Some(true);
+        let result = sections(&enabled, &[]);
+        let tools = result
+            .iter()
+            .find(|section| section.starts_with("# Using your tools"))
+            .unwrap();
+        assert!(
+            !tools.contains("with the TaskCreate tool"),
+            "search-on defers the task tool: {tools}"
+        );
+        let guidance = result
+            .iter()
+            .find(|section| section.starts_with("# Session-specific guidance"))
+            .expect("deferred guidance");
+        assert!(
+            guidance.contains("query \"select:TaskCreate\""),
+            "{guidance}"
         );
     }
 

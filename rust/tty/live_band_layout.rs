@@ -413,7 +413,10 @@ impl LiveBand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tty::{TurnEvent, TurnFrame, band_width, colour, theme};
+    use crate::tty::{
+        TranscriptEntry, TurnEvent, TurnFrame, band_width, colour, theme,
+        write_interactive_answer_at,
+    };
     use std::time::Instant;
 
     fn fixture(width: u16, budget: usize) -> LiveBand {
@@ -805,5 +808,352 @@ mod tests {
             .unwrap();
         assert!(!band.page(Direction::Older));
         assert!(band.review.is_none());
+    }
+
+    /// A minimal terminal grid, so a handoff test can assert on the FACE of
+    /// the screen instead of on row counts or raw escape bytes. The band's
+    /// sequences are a small subset of CSI: cursor moves, erase-down/line, SGR.
+    struct FakeScreen {
+        width: usize,
+        cells: Vec<Vec<char>>,
+        row: usize,
+        col: usize,
+    }
+
+    impl FakeScreen {
+        fn new(width: usize, height: usize) -> Self {
+            Self {
+                width,
+                cells: vec![vec![' '; width]; height],
+                row: 0,
+                col: 0,
+            }
+        }
+
+        fn feed(&mut self, bytes: &[u8]) {
+            let text = String::from_utf8_lossy(bytes);
+            let chars: Vec<char> = text.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch == '\u{1b}' {
+                    match chars.get(i + 1) {
+                        Some('[') => {
+                            let mut j = i + 2;
+                            while j < chars.len() && !('@'..='~').contains(&chars[j]) {
+                                j += 1;
+                            }
+                            if j >= chars.len() {
+                                break;
+                            }
+                            let body: String = chars[i + 2..j].iter().collect();
+                            let final_byte = chars[j];
+                            i = j + 1;
+                            self.csi(&body, final_byte);
+                        }
+                        Some(']') => {
+                            let mut j = i + 2;
+                            while j < chars.len() {
+                                if chars[j] == '\u{7}' {
+                                    j += 1;
+                                    break;
+                                }
+                                if chars[j] == '\u{1b}' && chars.get(j + 1) == Some(&'\\') {
+                                    j += 2;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            i = j;
+                        }
+                        _ => i += 2,
+                    }
+                    continue;
+                }
+                match ch {
+                    '\r' => self.col = 0,
+                    '\n' => self.newline(),
+                    '\u{8}' => self.col = self.col.saturating_sub(1),
+                    ch if ch.is_control() => {}
+                    ch => {
+                        let cell = ch.to_string();
+                        let width = band_width(&cell).max(1);
+                        if self.col + width > self.width {
+                            self.col = 0;
+                            self.newline();
+                        }
+                        self.cells[self.row][self.col] = ch;
+                        for offset in 1..width {
+                            if self.col + offset < self.width {
+                                self.cells[self.row][self.col + offset] = '\0';
+                            }
+                        }
+                        self.col += width;
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        fn csi(&mut self, body: &str, final_byte: char) {
+            let params: Vec<usize> = body
+                .trim_start_matches('?')
+                .split(';')
+                .map(|part| part.parse().unwrap_or(0))
+                .collect();
+            let first = |index: usize, default: usize| {
+                params
+                    .get(index)
+                    .copied()
+                    .filter(|value| *value > 0)
+                    .unwrap_or(default)
+            };
+            match final_byte {
+                'A' => self.row = self.row.saturating_sub(first(0, 1)),
+                'B' => self.row = (self.row + first(0, 1)).min(self.cells.len() - 1),
+                'C' => self.col = (self.col + first(0, 1)).min(self.width - 1),
+                'D' => self.col = self.col.saturating_sub(first(0, 1)),
+                'G' => self.col = (first(0, 1) - 1).min(self.width - 1),
+                'H' | 'f' => {
+                    self.row = (first(0, 1) - 1).min(self.cells.len() - 1);
+                    self.col = (first(1, 1) - 1).min(self.width - 1);
+                }
+                'K' => match params.first().copied().unwrap_or(0) {
+                    1 => self.cells[self.row][..=self.col.min(self.width - 1)].fill(' '),
+                    2 => self.cells[self.row].fill(' '),
+                    _ => self.cells[self.row][self.col.min(self.width - 1)..].fill(' '),
+                },
+                'J' => match params.first().copied().unwrap_or(0) {
+                    1 => {
+                        for row in &mut self.cells[..self.row] {
+                            row.fill(' ');
+                        }
+                        self.cells[self.row][..=self.col.min(self.width - 1)].fill(' ');
+                    }
+                    2 => {
+                        for row in &mut self.cells {
+                            row.fill(' ');
+                        }
+                    }
+                    _ => {
+                        self.cells[self.row][self.col.min(self.width - 1)..].fill(' ');
+                        for row in &mut self.cells[self.row + 1..] {
+                            row.fill(' ');
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        fn newline(&mut self) {
+            if self.row + 1 >= self.cells.len() {
+                self.cells.remove(0);
+                self.cells.push(vec![' '; self.width]);
+            } else {
+                self.row += 1;
+            }
+        }
+
+        fn text(&self) -> String {
+            let mut lines: Vec<String> = self
+                .cells
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .filter(|c| **c != '\0')
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect();
+            while lines.last().is_some_and(|line| line.is_empty()) {
+                lines.pop();
+            }
+            lines.join("\n")
+        }
+    }
+
+    fn offline_collapse_env() -> crate::collapse_read_search::FrameCollapseEnv {
+        crate::collapse_read_search::FrameCollapseEnv {
+            fullscreen: crate::collapse_read_search::Fullscreen(false),
+            ..Default::default()
+        }
+    }
+
+    /// Fill the band's pending run with one collapsible Read call + result.
+    fn hold_one_read(band: &mut LiveBand) {
+        let env = offline_collapse_env();
+        let call = TranscriptEntry::tool_call("Read", &serde_json::json!({"file_path": "/x/a.ts"}))
+            .with_id("call-a");
+        let result = TranscriptEntry::tool_result("contents").with_id("call-a");
+        for entry in [&call, &result] {
+            assert_eq!(
+                band.note_collapse_entry_with(entry, &env, env.fullscreen),
+                crate::tty::CollapseStep::Hold
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_boundary_commits_the_pre_tool_prose_with_its_badge() {
+        // Regression: the run was held until release, and the next request's
+        // `ProviderRequestStarted` cleared the prose first. The badge therefore
+        // reached scrollback without the assistant text that introduced the
+        // tool calls, and after any answer that followed them.
+        let mut band = fixture(80, 10);
+        band.apply(
+            &mut Vec::new(),
+            &TurnEvent::AssistantText("I will read the file first.".into()),
+        )
+        .unwrap();
+        hold_one_read(&mut band);
+        assert!(band.collapse_pending());
+
+        let mut out = Vec::new();
+        band.apply(&mut out, &TurnEvent::ProviderRequestStarted)
+            .unwrap();
+        let printed = crate::tty::strip_ansi_sequences(&String::from_utf8_lossy(&out));
+        let prose = printed
+            .find("I will read the file first.")
+            .unwrap_or_else(|| panic!("the pre-tool prose was dropped: {printed:?}"));
+        let badge = printed
+            .find("Read 1 file")
+            .unwrap_or_else(|| panic!("the badge was not committed: {printed:?}"));
+        assert!(prose < badge, "prose must precede its badge: {printed:?}");
+        assert_eq!(
+            printed.matches("I will read the file first.").count(),
+            1,
+            "{printed:?}"
+        );
+        assert!(!band.collapse_pending(), "the boundary must drain the run");
+    }
+
+    #[test]
+    fn turn_finished_commits_a_held_run_and_leaves_no_status_or_prompt_rows() {
+        // The screenshot defect class: the live answer/footer/prompt stayed in
+        // scrollback and the committed answer was painted under them. Commit
+        // the held run while the prose is still live, erase the rest, and only
+        // then let the host write the answer.
+        let mut band = fixture(80, 12);
+        band.apply(
+            &mut Vec::new(),
+            &TurnEvent::AssistantText("I will read the file first.".into()),
+        )
+        .unwrap();
+        hold_one_read(&mut band);
+
+        let mut out = Vec::new();
+        band.apply(&mut out, &TurnEvent::TurnFinished).unwrap();
+        write_interactive_answer_at("The final answer.", 80, colour::LEVEL_NONE, &mut out).unwrap();
+
+        let mut screen = FakeScreen::new(80, 30);
+        screen.feed(&out);
+        let text = screen.text();
+        let prose = text
+            .find("I will read the file first.")
+            .unwrap_or_else(|| panic!("the pre-tool prose was dropped: {text:?}"));
+        let badge = text
+            .find("Read 1 file")
+            .unwrap_or_else(|| panic!("the tool badge was dropped: {text:?}"));
+        let answer = text
+            .find("The final answer.")
+            .unwrap_or_else(|| panic!("the committed answer was dropped: {text:?}"));
+        assert!(
+            prose < badge && badge < answer,
+            "committed order must be prose, badge, answer: {text:?}"
+        );
+        assert_eq!(text.matches("I will read the file first.").count(), 1);
+        assert_eq!(text.matches("Read 1 file").count(), 1);
+        assert_eq!(text.matches("The final answer.").count(), 1);
+        assert!(
+            !text.contains("Working"),
+            "the busy footer was committed into scrollback: {text:?}"
+        );
+        assert!(
+            !text.contains('\u{276f}') && !text.contains('\u{2500}'),
+            "the composer tail was committed into scrollback: {text:?}"
+        );
+        assert!(band.block_rows().is_empty(), "{:?}", band.block_rows());
+        assert_eq!(band.visible_rows(), 0);
+    }
+
+    #[test]
+    fn turn_finished_erases_status_and_tail_without_a_held_run() {
+        // Priority-2 pin: even with nothing to flush, the final paint must not
+        // leave the busy/status/footer or the pinned composer in scrollback.
+        let mut band = fixture(80, 10);
+        band.apply(
+            &mut Vec::new(),
+            &TurnEvent::AssistantText("streamed answer".into()),
+        )
+        .unwrap();
+        band.refresh_footer(Instant::now());
+        let mut out = Vec::new();
+        band.apply(&mut out, &TurnEvent::TurnFinished).unwrap();
+        write_interactive_answer_at("streamed answer", 80, colour::LEVEL_NONE, &mut out).unwrap();
+
+        let mut screen = FakeScreen::new(80, 30);
+        screen.feed(&out);
+        let text = screen.text();
+        assert_eq!(text.matches("streamed answer").count(), 1, "{text:?}");
+        assert!(!text.contains("Working"), "{text:?}");
+        assert!(!text.contains('\u{276f}'), "{text:?}");
+        assert!(!text.contains('\u{2500}'), "{text:?}");
+    }
+
+    #[test]
+    fn a_resize_during_streaming_keeps_the_finish_erase_aligned_with_the_screen() {
+        // Priority-4 pin at the unit seam: the erase count must follow every
+        // reflow, and the handoff must still end with exactly one answer row.
+        let mut band = fixture(80, 12);
+        let first = (1..=18)
+            .map(|i| format!("stream row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        band.apply(&mut Vec::new(), &TurnEvent::AssistantText(first.clone()))
+            .unwrap();
+        let mut resized = Vec::new();
+        band.resize_for(&mut resized, 40, 24).unwrap();
+        assert_eq!(band.visible_rows(), 0, "a resize restarts the erase count");
+        band.apply(
+            &mut Vec::new(),
+            &TurnEvent::AssistantText(format!("\n{first}\nlast chunk")),
+        )
+        .unwrap();
+        band.resize_for(&mut resized, 120, 30).unwrap();
+        band.apply(
+            &mut Vec::new(),
+            &TurnEvent::AssistantText("\nfinal chunk".into()),
+        )
+        .unwrap();
+        let rows = band.block_rows();
+        assert_eq!(band.visible_rows(), rows.len());
+        assert!(rows.iter().all(|row| band_width(row) <= 120));
+
+        let mut out = Vec::new();
+        band.apply(&mut out, &TurnEvent::TurnFinished).unwrap();
+        write_interactive_answer_at(
+            &format!("{first}\nlast chunk\nfinal chunk"),
+            120,
+            colour::LEVEL_NONE,
+            &mut out,
+        )
+        .unwrap();
+        let mut screen = FakeScreen::new(120, 40);
+        screen.feed(&out);
+        let text = screen.text();
+        // `stream row 1` is a substring of `stream row 10`..`stream row 18`.
+        // Count the exact logical row, not the prefix.
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.ends_with("stream row 1"))
+                .count(),
+            1,
+            "{text:?}"
+        );
+        assert_eq!(text.matches("last chunk").count(), 1, "{text:?}");
+        assert_eq!(text.matches("final chunk").count(), 1, "{text:?}");
+        assert!(!text.contains('\u{276f}'), "prompt tail survived: {text:?}");
     }
 }

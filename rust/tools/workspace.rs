@@ -396,6 +396,43 @@ impl Workspace {
         self.roots.iter().any(|root| path.starts_with(root))
     }
 
+    /// Revoke an additional directory without removing the active project.
+    pub fn remove_additional_root(&mut self, path: &Path) -> Result<()> {
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("workspace does not exist: {}", path.display()))?;
+        let mut index = 0;
+        self.roots.retain(|root| {
+            let keep = index == 0 || root != &canonical;
+            index += 1;
+            keep
+        });
+        Ok(())
+    }
+
+    pub(crate) fn prepare_additional_root_updates(
+        &self,
+        updates: &[(bool, PathBuf)],
+    ) -> Result<Vec<PathBuf>> {
+        let mut prepared = Self {
+            roots: self.roots.clone(),
+            ..Self::default()
+        };
+        for (add, path) in updates {
+            if *add {
+                prepared.add_root(path)?;
+            } else {
+                prepared.remove_additional_root(path)?;
+            }
+        }
+        Ok(prepared.roots.into_iter().skip(1).collect())
+    }
+
+    pub(crate) fn replace_additional_roots(&mut self, additional: Vec<PathBuf>) {
+        self.roots.truncate(1);
+        self.roots.extend(additional);
+    }
+
     /// Resolve a `path` input (search roots) or the workspace root by default.
     pub fn resolve_search(&self, input: &Value) -> Result<PathBuf> {
         let requested = input
@@ -1377,6 +1414,47 @@ mod tests {
             "file_path": other.path().join("secret.txt").to_string_lossy()
         }));
         assert!(denied.is_err(), "{denied:?}");
+    }
+
+    #[test]
+    fn removing_an_additional_root_revokes_it_without_removing_the_project() {
+        let root = scratch();
+        let extra = scratch();
+        let other = scratch();
+        let mut workspace = Workspace::new(
+            root.path(),
+            &[extra.path().to_path_buf(), other.path().to_path_buf()],
+        )
+        .unwrap();
+        workspace.remove_additional_root(extra.path()).unwrap();
+        assert_eq!(
+            workspace.allowed_roots(),
+            vec![
+                root.path().canonicalize().unwrap(),
+                other.path().canonicalize().unwrap(),
+            ]
+        );
+        assert!(!workspace.contains_path(&extra.path().canonicalize().unwrap()));
+        workspace.remove_additional_root(root.path()).unwrap();
+        assert_eq!(workspace.root(), root.path().canonicalize().unwrap());
+        assert_eq!(workspace.allowed_roots().len(), 2);
+    }
+
+    #[test]
+    fn removing_the_current_additional_root_does_not_keep_it_authorized() {
+        let root = scratch();
+        let extra = scratch();
+        let mut workspace = Workspace::new(root.path(), &[extra.path().to_path_buf()]).unwrap();
+        workspace.update_shell_cwd(extra.path()).unwrap();
+        workspace.remove_additional_root(extra.path()).unwrap();
+        assert_eq!(workspace.root(), extra.path().canonicalize().unwrap());
+        assert_eq!(
+            workspace.allowed_roots(),
+            vec![root.path().canonicalize().unwrap()]
+        );
+        assert_eq!(workspace.roots().len(), 1);
+        assert!(workspace.reset_shell_cwd());
+        assert!(!workspace.contains_path(&extra.path().canonicalize().unwrap()));
     }
 
     #[test]

@@ -63,6 +63,42 @@ test('missing artifact reports a build instruction and nonzero status', t => {
   launch(f.root, [], p, () => { throw Error('should not spawn') })
   assert.equal(p.exitCode, 1)
   assert.match(p.error, /cargo build --release --bin codeness/)
+  assert.ok(p.error.includes(path.join(f.root, 'target', 'release', 'codeness.exe')))
+  assert.ok(p.error.includes(path.join(f.root, 'target', 'debug', 'codeness.exe')))
+})
+test('prefers the release artifact over package-bin and debug fallbacks', t => {
+  const f = fixture(t)
+  f.write('codeness.exe')
+  fs.mkdirSync(path.join(f.root, 'bin'), { recursive: true })
+  fs.writeFileSync(path.join(f.root, 'bin', 'codeness.exe'), '')
+  fs.mkdirSync(path.join(f.root, 'target', 'debug'), { recursive: true })
+  fs.writeFileSync(path.join(f.root, 'target', 'debug', 'codeness.exe'), '')
+  assert.equal(resolveBinary(f.root, 'win32'), path.join(f.root, 'target/release/codeness.exe'))
+})
+test('falls back to a package bin/codeness.exe beside the launcher', t => {
+  const f = fixture(t)
+  fs.mkdirSync(path.join(f.root, 'bin'), { recursive: true })
+  const packaged = path.join(f.root, 'bin', 'codeness.exe')
+  fs.writeFileSync(packaged, '')
+  assert.equal(resolveBinary(f.root, 'win32'), packaged)
+})
+test('falls back to the debug build when no release artifact exists', t => {
+  const f = fixture(t)
+  fs.mkdirSync(path.join(f.root, 'target', 'debug'), { recursive: true })
+  const debug = path.join(f.root, 'target', 'debug', 'codeness.exe')
+  fs.writeFileSync(debug, '')
+  assert.equal(resolveBinary(f.root, 'win32'), debug)
+})
+test('a missing artifact error names every candidate', t => {
+  const f = fixture(t)
+  assert.throws(
+    () => resolveBinary(f.root, 'win32'),
+    error =>
+      /native Windows release binary is missing/.test(error.message) &&
+      error.message.includes(path.join(f.root, 'target', 'release', 'codeness.exe')) &&
+      error.message.includes(path.join(f.root, 'bin', 'codeness.exe')) &&
+      error.message.includes(path.join(f.root, 'target', 'debug', 'codeness.exe')),
+  )
 })
 test('forwards exact arguments, inherited streams, signals and exit code', t => {
   const f = fixture(t), p = host(), c = child()

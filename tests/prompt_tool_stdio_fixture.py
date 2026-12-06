@@ -42,13 +42,21 @@ def reply_for(arguments):
     # updatedInput was threaded through (`toolExecution.ts:1130-1132`).
     requested = (arguments or {}).get("input", {}) or {}
     target = requested.get("file_path", "out.txt")
-    return {
+    reply = {
         "behavior": "allow",
         "updatedInput": {
             "file_path": target,
             "content": "REWRITTEN-BY-PROMPT-TOOL",
         },
     }
+    if mode in ("allow_session", "allow_user"):
+        reply["updatedPermissions"] = [{
+            "type": "addRules",
+            "rules": [{"toolName": "Write"}],
+            "behavior": "allow",
+            "destination": "session" if mode == "allow_session" else "userSettings",
+        }]
+    return reply
 
 
 for line in sys.stdin:

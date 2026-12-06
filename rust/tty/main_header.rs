@@ -83,6 +83,61 @@ pub fn truncate_path(path: &str, max_length: usize) -> String {
     }
 }
 
+/// Keep both ends of an identifier that does not fit, because a model id's
+/// deployment suffix is what distinguishes it from its siblings, while the
+/// provider prefix still says where the id came from.
+///
+/// The right half gets half the available cells (rounded up), so a one-cell
+/// width still renders `…` and a two-cell width renders `…c` rather than a
+/// clipped prefix that hides every distinguishing character.
+pub(super) fn elide_middle(text: &str, max_width: usize) -> String {
+    use ratatui::style::Style;
+    use ratatui::text::Span;
+    if max_width == 0 {
+        return String::new();
+    }
+    let span = Span::raw(text);
+    if span.width() <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "\u{2026}".to_owned();
+    }
+    let glyphs: Vec<&str> = span
+        .styled_graphemes(Style::default())
+        .map(|glyph| glyph.symbol)
+        .collect();
+    let available = max_width - 1;
+    let mut right_width = available.div_ceil(2);
+    let mut right_start = glyphs.len();
+    let mut used = 0;
+    while right_start > 0 {
+        let glyph_width = Span::raw(glyphs[right_start - 1]).width();
+        if used + glyph_width > right_width {
+            break;
+        }
+        used += glyph_width;
+        right_start -= 1;
+    }
+    right_width = used;
+    let left_room = available - right_width;
+    let mut left = String::new();
+    let mut left_used = 0;
+    for glyph in &glyphs[..right_start] {
+        let glyph_width = Span::raw(*glyph).width();
+        if left_used + glyph_width > left_room {
+            break;
+        }
+        left.push_str(glyph);
+        left_used += glyph_width;
+    }
+    let right = glyphs[right_start..].concat();
+    format!("{left}\u{2026}{right}")
+}
+
+/// The identity cell's priority order: the model id first, the provider or
+/// subscription label second. A narrow terminal drops the label whole, then
+/// middle-elides the id so its prefix *and* deployment suffix survive.
 fn session_line(model_and_billing: &str, width: usize) -> String {
     use ratatui::text::Span;
     if Span::raw(model_and_billing).width() <= width {
@@ -91,7 +146,11 @@ fn session_line(model_and_billing: &str, width: usize) -> String {
     let model = model_and_billing
         .split_once(" · ")
         .map_or(model_and_billing, |(model, _)| model);
-    super::truncate_to_width(model, width)
+    if Span::raw(model).width() <= width {
+        model.to_owned()
+    } else {
+        elide_middle(model, width)
+    }
 }
 
 fn truncate_prefix(text: &str, max_width: usize) -> String {
@@ -282,6 +341,53 @@ mod tests {
         assert_eq!(git_badge("main", 0), "main");
         assert_eq!(git_badge("main", 1), "main ±1");
         assert_eq!(git_badge("dev", 12), "dev ±12");
+    }
+
+    #[test]
+    fn long_model_ids_keep_their_deployment_suffix_at_every_width() {
+        const ID: &str = "raccoon/sn-deepseek-v4-1-flash-1017";
+        for width in 2..=ID.chars().count() + 4 {
+            let elided = elide_middle(ID, width);
+            assert!(
+                ratatui::text::Span::raw(elided.as_str()).width() <= width,
+                "{width}: {elided:?}"
+            );
+        }
+        assert_eq!(ratatui::text::Span::raw(elide_middle(ID, 24)).width(), 24);
+        assert!(
+            elide_middle(ID, 24).ends_with("1017"),
+            "{}",
+            elide_middle(ID, 24)
+        );
+        assert!(
+            elide_middle(ID, 24).starts_with("raccoon"),
+            "{}",
+            elide_middle(ID, 24)
+        );
+        assert_eq!(elide_middle("abc", 1), "\u{2026}");
+        assert_eq!(elide_middle("abc", 2), "\u{2026}c");
+        assert_eq!(elide_middle("日本語", 4), "\u{2026}語");
+    }
+
+    #[test]
+    fn the_welcome_model_row_fits_and_keeps_the_tail_at_every_width() {
+        const ID: &str = "raccoon/sn-deepseek-v4-1-flash-1017";
+        let identity = format!("{ID} · Work gateway provider with a very long display name");
+        for width in [40u16, 60, 80, 100, 120] {
+            let rows = rows("1", &identity, r"E:\work", width);
+            for row in &rows {
+                assert!(
+                    ratatui::text::Span::raw(row.as_str()).width() <= usize::from(width),
+                    "{width}: {rows:?}"
+                );
+            }
+            if width >= 40 {
+                assert!(
+                    rows[1].contains("raccoon/") && rows[1].contains("1017"),
+                    "{width}: {rows:?}"
+                );
+            }
+        }
     }
 
     #[test]

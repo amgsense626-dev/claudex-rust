@@ -205,6 +205,14 @@ fn same_path(left: &Path, right: &Path) -> bool {
     key(left) == key(right)
 }
 
+/// Project config directories that may carry an `output-styles/` tree.
+///
+/// `.codeness` is this product's own home and must win the same way it does for
+/// project skills, commands and settings (`skills::PROJECT_CONFIG_DIRS`). The
+/// legacy `.claude` generation stays readable, and its entries are assigned
+/// first so a `.codeness` style of the same name replaces it.
+const PROJECT_STYLE_CONFIG_DIRS: [&str; 2] = [".claude", ".codeness"];
+
 fn project_directories(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     let git_root = crate::tools::find_git_root(cwd);
     let mut directories = Vec::new();
@@ -212,9 +220,11 @@ fn project_directories(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
         if home.is_some_and(|home| same_path(current, home)) {
             break;
         }
-        let directory = current.join(".claude/output-styles");
-        if directory.is_dir() {
-            directories.push(directory);
+        for config_dir in PROJECT_STYLE_CONFIG_DIRS {
+            let directory = current.join(config_dir).join("output-styles");
+            if directory.is_dir() {
+                directories.push(directory);
+            }
         }
         if git_root
             .as_ref()
@@ -225,10 +235,15 @@ fn project_directories(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     }
     if let Some(root) = git_root {
         let canonical = canonical_git_root(&root);
-        if !same_path(&canonical, &root) && !root.join(".claude/output-styles").is_dir() {
-            let fallback = canonical.join(".claude/output-styles");
-            if !directories.contains(&fallback) {
-                directories.push(fallback);
+        if !same_path(&canonical, &root) {
+            for config_dir in PROJECT_STYLE_CONFIG_DIRS {
+                if root.join(config_dir).join("output-styles").is_dir() {
+                    continue;
+                }
+                let fallback = canonical.join(config_dir).join("output-styles");
+                if !directories.contains(&fallback) {
+                    directories.push(fallback);
+                }
             }
         }
     }
@@ -671,6 +686,28 @@ mod tests {
             "ancestor"
         );
         assert!(get("outside", &paths, &[SettingSource::Project], &[]).is_none());
+    }
+
+    #[test]
+    fn codeness_project_styles_load_and_win_over_claude_in_the_same_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        write(&paths.cwd.join(".claude/output-styles/s.md"), "claude");
+        write(&paths.cwd.join(".codeness/output-styles/s.md"), "codeness");
+        assert_eq!(
+            get("s", &paths, &[SettingSource::Project], &[])
+                .unwrap()
+                .prompt,
+            "codeness"
+        );
+        // A style only the legacy generation defines stays readable.
+        write(&paths.cwd.join(".claude/output-styles/legacy.md"), "legacy");
+        assert_eq!(
+            get("legacy", &paths, &[SettingSource::Project], &[])
+                .unwrap()
+                .prompt,
+            "legacy"
+        );
     }
 
     #[test]

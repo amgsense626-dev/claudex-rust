@@ -13,31 +13,47 @@ const SIGNAL_EXIT_CODES = {
 };
 const FORWARDED_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
+function binaryCandidates(packageRoot, env = process.env) {
+  const explicit =
+    env.CODENESS_BINARY ||
+    env.CODENESS_NATIVE_BINARY ||
+    env.CLAUDEX_BINARY ||
+    env.CLAUDEX_NATIVE_BINARY;
+  if (explicit) {
+    return [path.resolve(explicit)];
+  }
+  // Ordered by freshness. A source checkout has `target/release`; a package
+  // that shipped the image beside the launcher has `bin/codeness.exe`; a
+  // developer-only checkout may have only the debug build. Never search PATH:
+  // a same-named `codeness`/`codeness.cmd` earlier on PATH is a hijack vector.
+  return [
+    path.join(packageRoot, 'target', 'release', 'codeness.exe'),
+    path.join(packageRoot, 'bin', 'codeness.exe'),
+    path.join(packageRoot, 'target', 'debug', 'codeness.exe'),
+  ];
+}
+
 function resolveBinary(root, platform = process.platform, env = process.env) {
   if (platform !== 'win32') {
     throw new Error('codeness is Windows-only');
   }
 
   const packageRoot = path.resolve(root || path.resolve(__dirname, '..'));
-  const explicit =
-    env.CODENESS_BINARY ||
-    env.CODENESS_NATIVE_BINARY ||
-    env.CLAUDEX_BINARY ||
-    env.CLAUDEX_NATIVE_BINARY;
-  const binary = explicit
-    ? path.resolve(explicit)
-    : path.join(packageRoot, 'target', 'release', 'codeness.exe');
-
-  let runnable = false;
-  try {
-    runnable = fs.statSync(binary).isFile();
-  } catch {
-    runnable = false;
+  const candidates = binaryCandidates(packageRoot, env);
+  for (const candidate of candidates) {
+    let runnable = false;
+    try {
+      runnable = fs.statSync(candidate).isFile();
+    } catch {
+      runnable = false;
+    }
+    if (runnable) {
+      return candidate;
+    }
   }
-  if (!runnable) {
-    throw new Error(`native Windows release binary is missing: ${binary}`);
-  }
-  return binary;
+  throw new Error(
+    `native Windows release binary is missing; checked: ${candidates.join(', ')}`,
+  );
 }
 
 function removeSignalHandlers(parent, handlers) {
@@ -115,4 +131,4 @@ if (require.main === module) {
   launch(path.resolve(__dirname, '..'), undefined, process);
 }
 
-module.exports = { launch, resolveBinary };
+module.exports = { launch, resolveBinary, binaryCandidates };

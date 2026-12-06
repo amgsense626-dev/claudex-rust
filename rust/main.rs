@@ -11,6 +11,7 @@ mod agents;
 mod agents_file;
 mod analytics;
 mod api;
+use codeness::api_errors;
 mod attachments;
 mod attribution;
 mod auth;
@@ -131,6 +132,7 @@ mod native_installer;
 mod output;
 mod output_styles;
 mod permission_prompt;
+mod permission_updates;
 mod permissions;
 // Performance monitoring system: metrics collection, storage, dashboard, alerting, diagnostics
 mod perf;
@@ -5724,6 +5726,14 @@ fn emit_unknown_skill(
 /// `src/services/api/errors.ts:156`), which is why the TUI never paints a
 /// working spinner in that state.
 fn turn_credentials_present(options: &Options, client: &ApiClient) -> bool {
+    // The live client is the authority on what the next request will send.
+    // `Settings` has already resolved an env key, provider profile, OAuth
+    // token, or request signer by this point; a credential that reached the
+    // client must not be refused by a provenance replay that is narrower than
+    // the resolver (for example a selected OpenAI-compatible route).
+    if resolved_key_is_present(&client.api_key()) || client.request_signer().is_some() {
+        return true;
+    }
     let settings = client.settings_snapshot();
     let Ok(paths) = config::SettingsPaths::resolve_with_settings(options.settings.as_deref())
     else {
@@ -5932,6 +5942,19 @@ fn mark_onboarding_complete_if_configured(configured: bool) {
 fn reload_session_after_login(
     options: &Options,
 ) -> Result<(ApiClient, model_runtime::ModelRuntime)> {
+    reload_session_after_credential_change(options, true)
+}
+
+fn reload_session_after_logout(
+    options: &Options,
+) -> Result<(ApiClient, model_runtime::ModelRuntime)> {
+    reload_session_after_credential_change(options, false)
+}
+
+fn reload_session_after_credential_change(
+    options: &Options,
+    require_credential: bool,
+) -> Result<(ApiClient, model_runtime::ModelRuntime)> {
     // Use the same tolerant session load the interactive startup uses: a
     // stale provider row must not make a successful login un-adoptable in this
     // process (the next launch would repair it, but the current editor should
@@ -5943,7 +5966,7 @@ fn reload_session_after_login(
     }
     .with_fast_mode(Some(persisted_fast_mode_intent()));
     candidate.enable_oauth_refresh();
-    if !session_has_credential(&candidate) {
+    if require_credential && !session_has_credential(&candidate) {
         bail!(
             "the completed login did not persist a usable credential; run /login again or restart codeness"
         );
@@ -6176,11 +6199,74 @@ mod turn_credential_tests {
         assert!(!super::turn_credentials_present(&options, &client));
     }
 
+    /// The live-client short-circuit in `turn_credentials_present` must not
+    /// treat a non-inference borrowed upstream token as a credential. The
+    /// resolver has to leave `api_key` empty first, and the provenance gate has
+    /// to reject the same record second.
     #[test]
-    fn rust_only_generic_key_does_not_authorize_a_turn() {
+    fn upstream_credentials_without_inference_scope_do_not_authorize_a_turn() {
         let _serial = crate::test_support::process_env_guard();
         let _restore = EnvRestore::new();
-        let dir = scratch("rust-only-generic-key");
+        let dir = scratch("upstream-no-scope");
+        let home = dir.path().join("home");
+        let codeness = home.join(".codeness");
+        let legacy = home.join(".claude");
+        std::fs::create_dir_all(&codeness).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
+            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
+            for name in [
+                "CODENESS_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+                "DOGE_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_MODEL",
+                "CODENESS_MODEL",
+            ] {
+                std::env::remove_var(name);
+            }
+        }
+        let expires_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        std::fs::write(
+            legacy.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "profile-only-upstream-token",
+                    "expiresAt": expires_at_ms,
+                    "scopes": ["user:profile"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let options = super::Options::try_parse_from(["codeness"]).unwrap();
+        let settings = super::Settings::load_for_interactive(&options).unwrap();
+        assert_eq!(
+            settings.api_key, "",
+            "a non-inference upstream record must not populate the request bearer"
+        );
+        let client = super::ApiClient::new(settings).unwrap();
+        assert!(
+            !super::turn_credentials_present(&options, &client),
+            "the live-client short-circuit must not accept the rejected upstream token"
+        );
+    }
+
+    #[test]
+    fn generic_env_key_authorizes_a_turn() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = EnvRestore::new();
+        let dir = scratch("generic-env-key");
         let home = dir.path().join("home");
         let codeness = dir.path().join("codeness");
         let legacy = dir.path().join("legacy");
@@ -6204,8 +6290,8 @@ mod turn_credential_tests {
         assert_eq!(settings.api_key, "dummy-generic-key");
         let client = super::ApiClient::new(settings).unwrap();
         assert!(
-            !super::turn_credentials_present(&options, &client),
-            "a Rust-only generic key is not legacy authentication"
+            super::turn_credentials_present(&options, &client),
+            "a documented CodeNess env key must authorize the turn"
         );
     }
 
@@ -7903,6 +7989,9 @@ fn handle_action(
             Ok(())
         }
         slash::Action::Message(message) => {
+            let logged_out = message
+                .lines()
+                .any(|line| line == auth::LOGOUT_COMPLETION_MARKER);
             // A headless print run must never leak a local command's text as a
             // bare stdout line: legacy frames it as an assistant message plus a
             // terminal `result` (probed for `/release-notes` and `/heapdump`).
@@ -7915,6 +8004,39 @@ fn handle_action(
             } else {
                 if options.print {
                     println!("{message}");
+                } else if logged_out {
+                    print_tui_system_message(&message);
+                    // `/logout` deletes the persisted credential but cannot
+                    // reach this client directly. Rebuild it from the now-empty
+                    // store so the next prompt in this editor cannot keep using
+                    // the credential that was just removed.
+                    match reload_session_after_logout(options) {
+                        Ok((candidate, next_models)) => {
+                            *client = candidate;
+                            *models = next_models;
+                            registry.fallback_policy = models.fallback_policy(options);
+                            registry.effort = models.request_effort();
+                            if let Some(session) = state.session.as_ref() {
+                                client.set_session_id(session.id.clone());
+                            }
+                            if let Err(error) = install_child_runner(
+                                registry,
+                                client,
+                                permissions,
+                                state,
+                                shutdown,
+                                queue,
+                                models,
+                            ) {
+                                println!(
+                                    "codeness: logged out, but child agents were not reconfigured: {error:#}"
+                                );
+                            }
+                        }
+                        Err(error) => println!(
+                            "codeness: logged out, but this session could not drop the prior credential: {error:#}. Restart codeness."
+                        ),
+                    }
                 } else {
                     print_tui_system_message(&message);
                 }
@@ -8683,6 +8805,7 @@ fn dump_system_prompt(argv: &[String]) -> Result<()> {
         &model,
         provider,
         HashSet::new(),
+        crate::tools::tool_search_enabled_for_session(),
         false,
         &options.plugin_dir,
         false,
@@ -10856,6 +10979,15 @@ fn load_default_prompt(
             .iter()
             .map(|tool| tool.name.clone())
             .collect(),
+        // `isToolSearchEnabledOptimistic()` for the request this session will
+        // send, not merely "the table contains ToolSearch". The table keeps the
+        // tool even when the request filter removes it (a third-party base URL
+        // without `ENABLE_TOOL_SEARCH`, a model without tool-search support), so
+        // deriving the prompt from the raw table emitted "load it with
+        // ToolSearch" beside no ToolSearch tool and suppressed the directly-sent
+        // task-tool guidance. `capture_default_prompt` passes this straight to
+        // `PromptInput::tool_search_enabled`.
+        crate::tools::tool_search_enabled_for_session(),
         has_skills,
         plugin_dirs,
         is_worktree,
@@ -10875,6 +11007,7 @@ fn capture_default_prompt(
     model: &str,
     provider: api::ProviderKind,
     tools: HashSet<String>,
+    tool_search_enabled: bool,
     has_skills: bool,
     plugin_dirs: &[std::path::PathBuf],
     is_worktree: bool,
@@ -10904,6 +11037,10 @@ fn capture_default_prompt(
         tools,
         deferred_tools,
         has_skills,
+        // The production prompt must describe the request that will be sent.
+        // `None` is the hand-built/source-oracle inference from the raw tool
+        // set, which is wrong exactly when the request filter strips the tool.
+        tool_search_enabled: Some(tool_search_enabled),
         ..system_prompt::PromptInput::default()
     };
     if input.bare {
@@ -13687,6 +13824,7 @@ struct SessionApprovals {
     /// Set by the `AllEdits` persist answer — legacy's `setMode acceptEdits`
     /// suggestion (`filesystem.ts:1448-1451`).
     mode: Option<permissions::PermissionMode>,
+    updates: Vec<permission_updates::PermissionUpdate>,
 }
 
 /// Layer the durable session approvals over the turn's policy.
@@ -13702,6 +13840,9 @@ fn fold_session_grants(base: &Permissions, session: &SessionApprovals) -> Permis
     }
     if !session.grants.is_empty() {
         folded = folded.with_grants(session.grants.iter().cloned());
+    }
+    for update in &session.updates {
+        update.apply_to_policy(&mut folded);
     }
     folded
 }
@@ -13760,6 +13901,182 @@ mod session_approval_tests {
         permissions
             .decide_call(&call(tool, input), &PermissionContext::default())
             .outcome()
+    }
+
+    fn host_updates(
+        values: impl IntoIterator<Item = serde_json::Value>,
+    ) -> Vec<permission_updates::PermissionUpdate> {
+        values
+            .into_iter()
+            .map(|value| permission_updates::PermissionUpdate::parse(&value).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn invalid_directory_updates_leave_settings_roots_and_approvals_unchanged() {
+        let _env = crate::test_support::process_env_guard();
+        for split_updates in [false, true] {
+            for invalid_is_file in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let project = dir.path().join("project");
+                let valid = dir.path().join("valid");
+                let invalid = dir.path().join("invalid");
+                std::fs::create_dir(&project).unwrap();
+                std::fs::create_dir(&valid).unwrap();
+                if invalid_is_file {
+                    std::fs::write(&invalid, "not a directory").unwrap();
+                }
+                let paths = config::SettingsPaths::from_parts(
+                    dir.path().join("user"),
+                    dir.path().join("legacy"),
+                    &project,
+                    dir.path().join("managed"),
+                );
+                std::fs::create_dir_all(&paths.codeness_home).unwrap();
+                let settings_file = paths.user_settings_file();
+                let original_settings =
+                    br#"{"model":"keep","permissions":{"deny":["Read(private/**)"]}}"#;
+                std::fs::write(&settings_file, original_settings).unwrap();
+                let mut registry = crate::command_queue_turn_tests::test_registry(&project);
+                let controls =
+                    tty::LiveControls::new(permissions::PermissionMode::Default, false, true);
+                registry.live_controls = Some(controls.clone());
+                let original_roots = registry.local.workspace().allowed_roots();
+                let mut values = vec![
+                    serde_json::json!({"type":"addRules","destination":"userSettings","behavior":"allow","rules":[{"toolName":"Write"}]}),
+                    serde_json::json!({"type":"setMode","destination":"session","mode":"acceptEdits"}),
+                ];
+                if split_updates {
+                    values.push(serde_json::json!({"type":"addDirectories","destination":"userSettings","directories":[valid]}));
+                    values.push(serde_json::json!({"type":"addDirectories","destination":"userSettings","directories":[invalid]}));
+                } else {
+                    values.push(serde_json::json!({"type":"addDirectories","destination":"userSettings","directories":[valid,invalid]}));
+                }
+                let result = registry.apply_host_permission_updates_with_paths(
+                    host_updates(values),
+                    &paths,
+                    false,
+                );
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(&settings_file).unwrap(), original_settings);
+                assert_eq!(registry.local.workspace().allowed_roots(), original_roots);
+                assert!(registry.approvals.lock().unwrap().updates.is_empty());
+                assert_eq!(controls.mode(), permissions::PermissionMode::Default);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_write_failure_does_not_commit_prepared_roots_or_approvals() {
+        let _env = crate::test_support::process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let extra = dir.path().join("extra");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        let paths = config::SettingsPaths::from_parts(
+            dir.path().join("blocked-user-home"),
+            dir.path().join("legacy"),
+            &project,
+            dir.path().join("managed"),
+        );
+        std::fs::write(&paths.codeness_home, "not a directory").unwrap();
+        let mut registry = crate::command_queue_turn_tests::test_registry(&project);
+        let original_roots = registry.local.workspace().allowed_roots();
+        let result = registry.apply_host_permission_updates_with_paths(
+            host_updates([
+                serde_json::json!({"type":"addDirectories","destination":"session","directories":[extra]}),
+                serde_json::json!({"type":"addRules","destination":"userSettings","behavior":"allow","rules":[{"toolName":"Write"}]}),
+            ]),
+            &paths,
+            false,
+        );
+        assert!(result.is_err());
+        assert_eq!(registry.local.workspace().allowed_roots(), original_roots);
+        assert!(registry.approvals.lock().unwrap().updates.is_empty());
+        assert_eq!(
+            std::fs::read(&paths.codeness_home).unwrap(),
+            b"not a directory"
+        );
+    }
+
+    #[test]
+    fn directory_updates_commit_together_and_revoke_the_current_additional_root() {
+        let _env = crate::test_support::process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let extra = dir.path().join("extra");
+        let other = dir.path().join("other");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let paths = config::SettingsPaths::from_parts(
+            dir.path().join("user"),
+            dir.path().join("legacy"),
+            &project,
+            dir.path().join("managed"),
+        );
+        let mut registry = crate::command_queue_turn_tests::test_registry(&project);
+        let read = project.join("notes.txt");
+        std::fs::write(&read, "read snapshot").unwrap();
+        registry
+            .local
+            .workspace_mut()
+            .record_read(read.clone(), "read snapshot".to_owned());
+        registry
+            .local
+            .workspace_mut()
+            .enqueue_instruction_read_target(read.clone());
+        registry
+            .apply_host_permission_updates_with_paths(
+                host_updates([serde_json::json!({"type":"addDirectories","destination":"userSettings","directories":[extra,other]})]),
+                &paths,
+                false,
+            )
+            .unwrap();
+        assert_eq!(registry.local.workspace().allowed_roots().len(), 3);
+        assert_eq!(
+            registry.local.workspace().snapshot(&read),
+            Some("read snapshot")
+        );
+        assert_eq!(
+            registry
+                .local
+                .workspace_mut()
+                .drain_instruction_read_targets()
+                .len(),
+            1
+        );
+        registry
+            .local
+            .workspace_mut()
+            .update_shell_cwd(&extra)
+            .unwrap();
+        registry
+            .apply_host_permission_updates_with_paths(
+                host_updates([serde_json::json!({"type":"removeDirectories","destination":"userSettings","directories":[extra]})]),
+                &paths,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            registry.local.workspace().root(),
+            extra.canonicalize().unwrap()
+        );
+        assert_eq!(
+            registry.local.workspace().allowed_roots(),
+            vec![
+                project.canonicalize().unwrap(),
+                other.canonicalize().unwrap()
+            ]
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.user_settings_file()).unwrap()).unwrap();
+        assert_eq!(
+            saved["permissions"]["additionalDirectories"],
+            serde_json::json!([other])
+        );
+        assert_eq!(registry.approvals.lock().unwrap().updates.len(), 2);
     }
 
     #[test]
@@ -14328,6 +14645,14 @@ impl ToolRegistry {
     ///
     fn live_call_policy(&self, base: &Permissions, session: &SessionApprovals) -> Permissions {
         let mut policy = fold_session_grants(&self.turn_permissions(base), session);
+        policy = policy.with_working_directories(
+            self.local
+                .workspace()
+                .allowed_roots()
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+        );
         if let Some(control) = &self.live_controls {
             let mode = control.mode();
             if policy.mode() != mode || policy.plan_mode() != mode.is_plan() {
@@ -14335,6 +14660,89 @@ impl ToolRegistry {
             }
         }
         policy
+    }
+
+    fn apply_host_permission_updates(&mut self, updates: &[serde_json::Value]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let updates = updates
+            .iter()
+            .map(permission_updates::PermissionUpdate::parse)
+            .collect::<Result<Vec<_>>>()?;
+        let paths = config::SettingsPaths::resolve_with_settings(
+            commands::settings_override_argument().as_deref(),
+        )?;
+        let enabled = config::enabled_setting_sources();
+        let managed = config::local_policy_sources(&paths);
+        let merged = config::load_settings_with_errors(&paths, &enabled, &managed, None).settings;
+        let disable_bypass = merged["permissions"]["disableBypassPermissionsMode"].as_str()
+            == Some("disable")
+            || tty::bypass_remote_environment();
+        self.apply_host_permission_updates_with_paths(updates, &paths, disable_bypass)
+    }
+
+    fn apply_host_permission_updates_with_paths(
+        &mut self,
+        updates: Vec<permission_updates::PermissionUpdate>,
+        paths: &config::SettingsPaths,
+        disable_bypass: bool,
+    ) -> Result<()> {
+        let mut directory_updates = Vec::new();
+        let cwd = self.local.workspace().root();
+        for update in &updates {
+            anyhow::ensure!(
+                update.mode() != Some(permissions::PermissionMode::BypassPermissions)
+                    || !disable_bypass,
+                "permission update cannot enable bypass when disabled by policy or the session environment"
+            );
+            if let Some((add, directories)) = update.directories() {
+                for directory in directories {
+                    let path = std::path::Path::new(directory);
+                    let path = if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        cwd.join(path)
+                    };
+                    directory_updates.push((add, path));
+                }
+            }
+        }
+        let additional = if directory_updates.is_empty() {
+            None
+        } else {
+            Some(
+                self.local
+                    .workspace()
+                    .prepare_additional_root_updates(&directory_updates)?,
+            )
+        };
+        for update in &updates {
+            // A failed settings write must not silently become a session-only grant.
+            update.persist(paths)?;
+        }
+        if let Some(additional) = additional {
+            self.local
+                .workspace_mut()
+                .replace_additional_roots(additional);
+        }
+        for update in updates {
+            if let Some(mode) = update.mode()
+                && let Some(control) = &self.live_controls
+            {
+                if mode == permissions::PermissionMode::BypassPermissions {
+                    control.set_bypass(true)?;
+                } else {
+                    control.set_host_mode(mode);
+                }
+            }
+            self.approvals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .updates
+                .push(update);
+        }
+        Ok(())
     }
 
     /// Legacy unions a skill's `allowed-tools` into
@@ -21164,7 +21572,7 @@ fn run_executor_start<W: io::Write>(
         // result.
         if sdk_url {
             if let Some(sdk_permission) = sdk_permission.as_ref() {
-                return tool_loop::dispatch_call_via_sdk_permission(
+                let dispatched = tool_loop::dispatch_call_via_sdk_permission(
                     call,
                     &policy,
                     &PermissionContext::default(),
@@ -21193,8 +21601,13 @@ fn run_executor_start<W: io::Write>(
                     || cancel.is_cancelled(),
                     || cancel.cancel(),
                     |call| registry.execute_with_progress(call, cancel, Some(&mut *progress)),
-                )
-                .result;
+                );
+                if let Err(error) =
+                    registry.apply_host_permission_updates(&dispatched.permission_updates)
+                {
+                    eprintln!("codeness: could not apply host permission updates: {error:#}");
+                }
+                return dispatched.result;
             }
             // Without the shared handle the round-trip cannot be attempted;
             // refuse by name rather than falling through to the no-terminal
@@ -21220,7 +21633,7 @@ fn run_executor_start<W: io::Write>(
         // r100-promptverify through the real binary behind a ConPTY.
         if let Some(prompt_tool) = prompt_tool.as_deref() {
             let prompt_mcp = prompt_mcp.clone();
-            return tool_loop::dispatch_call_with_permission_prompt(
+            let dispatched = tool_loop::dispatch_call_with_permission_prompt(
                 call,
                 &policy,
                 &PermissionContext::default(),
@@ -21236,8 +21649,13 @@ fn run_executor_start<W: io::Write>(
                     .map(|_| ())
                 },
                 |call| registry.execute_with_progress(call, cancel, Some(&mut *progress)),
-            )
-            .result;
+            );
+            if let Err(error) =
+                registry.apply_host_permission_updates(&dispatched.permission_updates)
+            {
+                eprintln!("codeness: could not apply host permission updates: {error:#}");
+            }
+            return dispatched.result;
         }
         // No prompt can be shown: take the pre-existing path, which
         // leaves a `NeedsApproval` outcome to render legacy's ask

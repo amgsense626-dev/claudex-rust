@@ -641,10 +641,7 @@ impl<'a> SettingsResolver<'a> {
             .and_then(|entry| entry.provider.as_deref())
             .or(file.provider.as_deref())
         {
-            Some(native_provider_kind(
-                raw,
-                profile.map(|entry| entry.api_format).or(file.api_format),
-            )?)
+            Some(native_provider_kind(raw, Some(api_format))?)
         } else {
             match env::var("CODENESS_PROVIDER") {
                 Ok(raw) if !raw.trim().is_empty() => Some(
@@ -1083,13 +1080,22 @@ impl<'a> SettingsResolver<'a> {
                         // `getClaudeConfigHomeDir()` (`src/utils/auth.ts:1327`)
                         // and no flag relocates it, so a document dropped in an
                         // arbitrary directory must not decide which account's
-                        // bearer token the request carries.
-                        crate::auth::config_dir()
-                            .ok()
-                            .and_then(|dir| read_oauth_file(&dir).ok())
-                            .filter(|oauth| !oauth_expired(oauth.expires_at))
-                            .and_then(|oauth| oauth.access_token)
-                            .filter(|value| !value.trim().is_empty())
+                        // bearer token the request carries. A Rust-native
+                        // record wins; an existing Claude Code sign-in at
+                        // `$CLAUDE_CONFIG_DIR` / `~/.claude` is reused only
+                        // when there is none.
+                        crate::auth::config_dir().ok().and_then(|dir| {
+                            read_oauth_file(&dir)
+                                .ok()
+                                .filter(|oauth| !oauth_expired(oauth.expires_at))
+                                .and_then(|oauth| oauth.access_token)
+                                .filter(|value| !value.trim().is_empty())
+                                .or_else(|| {
+                                    upstream_oauth_base_url_is_allowed(&base_url)
+                                        .then(|| crate::auth::upstream_oauth_token(&dir))
+                                        .flatten()
+                                })
+                        })
                     })
                     .context(
                         "set CODENESS_API_KEY, a provider API key, or an Anthropic OAuth bearer token",
@@ -1495,6 +1501,7 @@ fn native_provider_kind(raw: &str, api_format: Option<ApiFormat>) -> Result<Prov
         (ProviderKind::OpenAiChat, Some(ApiFormat::OpenaiResponses)) => {
             ProviderKind::OpenAiResponses
         }
+        (ProviderKind::OpenAiResponses, Some(ApiFormat::Openai)) => ProviderKind::OpenAiChat,
         _ => kind,
     })
 }
@@ -1568,6 +1575,19 @@ fn oauth_expired(expires_at: Option<u64>) -> bool {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .is_ok_and(|now| now.as_secs() >= expires_at)
+    })
+}
+
+pub(crate) fn upstream_oauth_base_url_is_allowed(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|base| {
+        base.scheme() == "https"
+            && crate::api::is_first_party_base_url(&base)
+            && base.port_or_known_default() == Some(443)
+            && base.username().is_empty()
+            && base.password().is_none()
+            && base.query().is_none()
+            && base.fragment().is_none()
+            && matches!(base.path(), "/" | "/v1" | "/v1/")
     })
 }
 
@@ -9578,6 +9598,76 @@ mod tests {
     }
 
     #[test]
+    fn cli_api_format_overrides_the_saved_openai_transport_in_both_directions() {
+        let _serial = process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let legacy = dir.path().join("legacy");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        let _guard = HomeGuard::pin(&home, &legacy);
+        unsafe {
+            env::set_var("CODENESS_API_KEY", "fixture-transport-key");
+        }
+        for saved_profile in [false, true] {
+            for (
+                saved_format,
+                saved_provider,
+                override_format,
+                expected_format,
+                expected_provider,
+            ) in [
+                (
+                    "openai",
+                    "openai",
+                    "openai-responses",
+                    ApiFormat::OpenaiResponses,
+                    ProviderKind::OpenAiResponses,
+                ),
+                (
+                    "openai_responses",
+                    "openai",
+                    "openai",
+                    ApiFormat::Openai,
+                    ProviderKind::OpenAiChat,
+                ),
+                (
+                    "openai_responses",
+                    "openai-responses",
+                    "openai",
+                    ApiFormat::Openai,
+                    ProviderKind::OpenAiChat,
+                ),
+            ] {
+                let route = serde_json::json!({
+                    "id":"saved-route",
+                    "provider":saved_provider,
+                    "api_format":saved_format,
+                    "base_url":"http://127.0.0.1:9/v1",
+                    "model":"saved-model"
+                });
+                let document = if saved_profile {
+                    serde_json::json!({"current_provider_id":"saved-route","providers":[route]})
+                } else {
+                    route
+                };
+                let path = home.join("config.json");
+                let original = document.to_string();
+                fs::write(&path, &original).unwrap();
+                let options =
+                    Options::try_parse_from(["codeness", "--api-format", override_format]).unwrap();
+                let settings = Settings::load(&options).unwrap();
+                assert_eq!(settings.api_format, expected_format);
+                assert_eq!(settings.provider, Some(expected_provider));
+                assert_eq!(settings.base_url, "http://127.0.0.1:9/v1");
+                assert_eq!(settings.model, "saved-model");
+                assert_eq!(settings.api_key, "fixture-transport-key");
+                assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
     fn native_provider_selection_changes_only_current_id() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -9923,6 +10013,15 @@ mod tests {
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDE_CODE_COMPATIBLE_API_PROVIDER",
+        // Routing endpoints. A developer/CI shell that exports either one turns
+        // the default endpoint into a "compatible provider" route with no
+        // native model defaults, so `Settings::load` would resolve a model it
+        // otherwise defaults — exactly the shape that made the Claude-Code-
+        // credential test fail on a host whose shell had `ANTHROPIC_BASE_URL`
+        // set. No test in this module needs an inherited value: the ones that
+        // exercise a custom endpoint set these explicitly.
+        "ANTHROPIC_BASE_URL",
+        "CODENESS_BASE_URL",
     ];
 
     impl HomeGuard {
@@ -9980,6 +10079,128 @@ mod tests {
         assert!(error.contains("set CODENESS_API_KEY"), "{error}");
         let settings = Settings::load_for_interactive(&options).unwrap();
         assert_eq!(settings.api_key, "");
+    }
+
+    /// A Claude Code sign-in at `$CLAUDE_CONFIG_DIR` is reused as the request
+    /// bearer credential when this CLI has no `oauth.json` of its own. Without
+    /// this fallback the TUI could paint "Ready" while the request carried an
+    /// empty key.
+    #[test]
+    fn claude_code_credentials_supply_the_request_bearer_token() {
+        let _serial = process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let legacy = dir.path().join("legacy");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        let _guard = HomeGuard::pin(&home, &legacy);
+        unsafe {
+            env::remove_var("ANTHROPIC_API_KEY");
+        }
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        fs::write(
+            legacy.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "claude-code-token",
+                    "expiresAt": expires_at,
+                    "scopes": ["user:inference"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
+        let settings = Settings::load(&options).unwrap();
+        assert_eq!(settings.api_key, "claude-code-token");
+        assert!(settings.bearer_auth);
+    }
+
+    #[test]
+    fn upstream_oauth_is_not_borrowed_for_untrusted_or_nonstandard_endpoints() {
+        let _serial = process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let legacy = dir.path().join("legacy");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        let _guard = HomeGuard::pin(&home, &legacy);
+        unsafe {
+            env::remove_var("ANTHROPIC_API_KEY");
+        }
+        let token = "upstream-endpoint-sentinel-not-a-real-credential";
+        fs::write(
+            legacy.join(".credentials.json"),
+            serde_json::json!({"claudeAiOauth": {
+                "accessToken":token,
+                "expiresAt":u64::MAX,
+                "scopes":["user:inference"]
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        for endpoint in [
+            "https://gateway.example.test",
+            "http://127.0.0.1:9",
+            "https://api.anthropic.com.example.test",
+            "http://api.anthropic.com",
+            "https://api.anthropic.com:8443",
+            "https://account@api.anthropic.com",
+            "https://api.anthropic.com/custom-proxy",
+            "https://api.anthropic.com/?trace=1",
+            "https://api.anthropic.com/#fragment",
+        ] {
+            let options = Options::try_parse_from([
+                "codeness",
+                "--base-url",
+                endpoint,
+                "--model",
+                "fixture-model",
+            ])
+            .unwrap();
+            let settings = Settings::load_for_interactive(&options).unwrap();
+            assert!(
+                settings.api_key.is_empty(),
+                "{endpoint} must not borrow OAuth"
+            );
+            assert!(!settings.bearer_auth, "{endpoint}");
+            let error = Settings::load(&options).unwrap_err().to_string();
+            assert!(!error.contains(token));
+        }
+        for endpoint in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com:443/v1/",
+        ] {
+            let options = Options::try_parse_from([
+                "codeness",
+                "--base-url",
+                endpoint,
+                "--model",
+                "fixture-model",
+            ])
+            .unwrap();
+            let settings = Settings::load(&options).unwrap();
+            assert_eq!(settings.api_key, token);
+            assert!(settings.bearer_auth);
+        }
+        unsafe {
+            env::set_var("ANTHROPIC_AUTH_TOKEN", "explicit-gateway-token");
+        }
+        let options = Options::try_parse_from([
+            "codeness",
+            "--base-url",
+            "https://gateway.example.test",
+            "--model",
+            "fixture-model",
+        ])
+        .unwrap();
+        let settings = Settings::load(&options).unwrap();
+        assert_eq!(settings.api_key, "explicit-gateway-token");
+        assert!(settings.bearer_auth);
     }
 
     /// A JSON-valid but STALE `current_provider_id` (a provider renamed or
@@ -11039,6 +11260,52 @@ mod tests {
         let settings =
             Settings::load(&options).expect("settings.env must be able to supply the model");
         assert_eq!(settings.model, "env-injected-model");
+    }
+
+    /// The CI regression this round opened with: a run whose model came from
+    /// the environment on a NON-first-party Anthropic endpoint (the fixture
+    /// route: `ANTHROPIC_MODEL`/`CODENESS_MODEL` plus a loopback base URL) died
+    /// with "No model configured for this compatible provider" even though the
+    /// resolver had already chosen a model.
+    ///
+    /// The loss was downstream of the resolver: `ModelRuntime::reconcile_client`
+    /// -> `default_model` took its `has_native_model_defaults == false` branch
+    /// and called `without_parent(None, None, …)`, which has no tier, no id and
+    /// no parent to inherit from, so it produced an empty string that became a
+    /// fatal error. The resolver's own answer must survive that branch.
+    ///
+    /// Driven through `load_for_session` (the startup entry point) so the
+    /// resolver-level model and any later defaulting are both exercised.
+    #[test]
+    fn an_env_model_survives_a_compatible_route_without_native_defaults() {
+        let _serial = process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let legacy = dir.path().join("legacy");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        let _guard = HomeGuard::pin(&home, &legacy);
+        // A loopback compatible endpoint is exactly what makes
+        // `has_native_model_defaults` false and sent the run into the branch
+        // that discarded the model.
+        unsafe {
+            env::set_var("CODENESS_BASE_URL", "http://127.0.0.1:9");
+            env::set_var("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
+            env::set_var("CODENESS_MODEL", "compat-route-model");
+        }
+        let options = Options::try_parse_from(["codeness"]).unwrap();
+        let (settings, _catalog) = Settings::load_for_session(&options, false)
+            .expect("a resolved env model must not be reported as missing");
+        assert_eq!(settings.model, "compat-route-model");
+        assert!(
+            !Settings::has_native_model_defaults(
+                settings
+                    .provider
+                    .unwrap_or_else(|| ProviderKind::from_format(settings.api_format)),
+                &settings.base_url,
+            ),
+            "the fixture must be the non-native route the bug fired on"
+        );
     }
 
     #[test]

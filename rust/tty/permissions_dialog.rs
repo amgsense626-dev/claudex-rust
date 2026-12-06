@@ -1,4 +1,4 @@
-﻿//! The `/permissions` dialog, following doge's
+//! The `/permissions` dialog, following doge's
 //! `src/components/permissions/rules/PermissionRuleList.tsx`.
 //!
 //! It loads the rule list through [`crate::commands::permission_editor_rules`]
@@ -1044,8 +1044,22 @@ impl PermissionsDialogState {
         }
 
         lines.push(Line::default());
+        // The footer is one row of chrome: prefer the full hint, fall back to
+        // the compact one, and only then clip, rather than letting the frame
+        // wrap the hint onto a second, unindented row.
+        let full = format!(" {}", self.footer());
+        let text = if display_width(&full) <= width_usize {
+            full
+        } else {
+            let compact = format!(" {}", self.compact_footer());
+            if display_width(&compact) <= width_usize {
+                compact
+            } else {
+                clip_row(&compact, width_usize)
+            }
+        };
         lines.push(Line::from(Span::styled(
-            format!(" {}", self.footer()),
+            text,
             subtle.add_modifier(Modifier::ITALIC),
         )));
         ui::dialog_frame_with_focus(lines, width, input_row)
@@ -1294,6 +1308,24 @@ impl PermissionsDialogState {
                 RECENT_FOOTER
             }
             PermissionsFocus::List => LIST_FOOTER,
+        }
+    }
+
+    /// The footer's escape hatch survives a narrow pane: when the full hint
+    /// does not fit, this keeps the focused pane's primary action and `Esc`
+    /// instead of clipping the tail, which is where `Esc` lived.
+    fn compact_footer(&self) -> &'static str {
+        match self.focus {
+            PermissionsFocus::Header => "\u{2190}/\u{2192} tabs \u{b7} Esc",
+            PermissionsFocus::Search => "Type \u{b7} Enter \u{b7} Esc",
+            PermissionsFocus::RuleInput => "Enter add \u{b7} Esc",
+            PermissionsFocus::RuleSource => "Enter \u{b7} Esc",
+            PermissionsFocus::List
+                if self.tab == PermissionsTab::RecentlyDenied && !self.denials.is_empty() =>
+            {
+                "Enter \u{b7} r \u{b7} Esc"
+            }
+            PermissionsFocus::List => "\u{2191}\u{2193} \u{b7} Enter \u{b7} Esc",
         }
     }
 
@@ -2172,5 +2204,28 @@ mod tests {
             1,
             "the typed value wrapped: {rows:?}"
         );
+    }
+
+    #[test]
+    fn width_sweep_keeps_every_row_and_the_footer_inside_the_pane() {
+        let rule = PermissionEditorRule {
+            source: PermissionRuleSource::ProjectSettings,
+            behavior: PermissionRuleBehavior::Allow,
+            rule: format!("mcp__{}__tool-name-with-a-long-suffix", "服务器".repeat(12)),
+        };
+        let state = dialog_state(vec![rule]);
+        for width in [24u16, 40, 60, 80, 120] {
+            let rows = ui::plain_rows(&state.render(width, &Theme::default()).buffer);
+            assert!(
+                rows.iter()
+                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                "{width}: {rows:?}"
+            );
+            let footer_rows = rows.iter().filter(|row| row.contains("Esc")).count();
+            assert_eq!(
+                footer_rows, 1,
+                "{width}: footer wrapped or lost Esc: {rows:?}"
+            );
+        }
     }
 }

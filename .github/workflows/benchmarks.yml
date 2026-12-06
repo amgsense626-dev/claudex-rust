@@ -8,6 +8,9 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'benches/**'
+      - 'scripts/check_regression.py'
+      - 'tests/test_check_regression.py'
+      - '.github/workflows/benchmarks.yml'
   push:
     branches: [main]
   schedule:
@@ -26,11 +29,14 @@ env:
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: target
+  CURRENT_BASELINE: pr-${{ github.run_id }}-${{ github.run_attempt }}
+  BASE_BASELINE: base-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   benchmark:
     name: Run Benchmarks
     runs-on: windows-latest
+    timeout-minutes: 90
 
     steps:
       - name: Checkout code
@@ -64,12 +70,53 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify benchmark comparison logic
+        run: python -m unittest discover -s tests -p test_check_regression.py
+
       - name: Run Criterion benchmarks
+        shell: pwsh
         run: |
-          cargo bench --locked --bench api_calls -- --save-baseline pr
-          cargo bench --locked --bench commands -- --save-baseline pr
-          cargo bench --locked --bench mcp_tools -- --save-baseline pr
-          cargo bench --locked --bench session_ops -- --save-baseline pr
+          foreach ($bench in @('api_calls', 'commands', 'mcp_tools', 'session_ops')) {
+            cargo bench --locked --bench $bench -- --save-baseline $env:CURRENT_BASELINE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      # Preserve samples before the clean-build measurement removes target/.
+      - name: Preserve current benchmark samples
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path results -Force | Out-Null
+          Copy-Item -LiteralPath target/criterion -Destination results/criterion -Recurse
+
+      - name: Measure PR base benchmarks
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $currentRevision = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            git checkout --detach $env:BASE_SHA
+            if ($LASTEXITCODE -ne 0) { throw 'Could not check out the PR base' }
+            foreach ($bench in @('api_calls', 'commands', 'mcp_tools', 'session_ops')) {
+              cargo bench --locked --bench $bench -- --save-baseline $env:BASE_BASELINE
+              if ($LASTEXITCODE -ne 0) { throw "Baseline benchmark failed: $bench" }
+            }
+            Copy-Item -Path target/criterion/* -Destination results/criterion -Recurse -Force
+          } finally {
+            git checkout --detach $currentRevision
+            if ($LASTEXITCODE -ne 0) { throw 'Could not restore the PR revision' }
+          }
+
+      - name: Check for performance regression
+        if: github.event_name == 'pull_request'
+        run: python scripts/check_regression.py $env:BASE_BASELINE $env:CURRENT_BASELINE 10 --criterion-dir results/criterion --report results/regression-report.md
 
       - name: Run compilation benchmarks
         run: |
@@ -90,27 +137,13 @@ jobs:
             'target/release/codeness.exe --version'
 
       - name: Upload benchmark results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-results-${{ github.sha }}
           path: |
             results/
             target/criterion/
-
-      - name: Compare against baseline (PR only)
-        if: github.event_name == 'pull_request'
-        run: |
-          git checkout origin/main
-          cargo bench --locked --bench api_calls -- --save-baseline main
-          git checkout -
-          echo "## Benchmark Comparison" >> $GITHUB_STEP_SUMMARY
-          echo "Results saved to artifacts" >> $GITHUB_STEP_SUMMARY
-
-      - name: Check for performance regression
-        if: github.event_name == 'pull_request'
-        run: |
-          # TODO: Parse criterion results and fail if >10% regression
-          echo "Performance regression check: PASS"
 
   report:
     name: Performance Report

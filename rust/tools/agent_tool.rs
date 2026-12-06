@@ -28,8 +28,8 @@
 //! warning-visible, matching how `super::` handles the same situation.
 
 use crate::agents::{
-    AgentDefinition, AgentToolInput, AgentToolResult, BackgroundAgentHandle, SubagentRunner,
-    active_agents, build_subagent_request, filter_agents_by_mcp_requirements,
+    AgentDefinition, AgentSource, AgentToolInput, AgentToolResult, BackgroundAgentHandle,
+    SubagentRunner, active_agents, build_subagent_request, filter_agents_by_mcp_requirements,
     has_required_mcp_servers, next_agent_id, parse_agent_tool_input, run_subagent_with_cancel,
 };
 use crate::api::CancellationToken;
@@ -408,6 +408,94 @@ fn run_options(context: &AgentRunContext, background: bool) -> crate::agents::Su
         permission_mode: context.permission_mode.clone(),
         background,
     }
+}
+
+/// The project and user instruction files a child of this definition receives.
+///
+/// Legacy assembles a child system prompt as `agent body + CLAUDE.md` and then
+/// runs `enhanceSystemPromptWithEnvDetails` over it, so every agent except the
+/// two that set `omitClaudeMd` (Explore/Plan) starts with the project rules the
+/// parent already loaded. This returns the rendered memory block for that
+/// append, or `None` when the definition opted out, the session suppresses
+/// instructions (`--bare`/`CLAUDE_CODE_SIMPLE`), or there are no files.
+///
+/// The files are resolved against the SAME workspaces the parent `load_memory_files`
+/// walks, so a project `CLAUDE.md` and the user's global one reach the child
+/// verbatim; the environment notes and the captured environment are appended
+/// separately by `enhance_subagent_system_prompt_with_instructions`.
+pub fn child_instruction_block(
+    definition: &AgentDefinition,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    if definition.omit_claude_md {
+        return None;
+    }
+    if crate::config::env_truthy("CLAUDE_CODE_DISABLE_CLAUDE_MDS")
+        || crate::config::env_truthy("CLAUDE_CODE_SIMPLE")
+    {
+        return None;
+    }
+    let mut paths = crate::config::SettingsPaths::resolve().ok()?;
+    paths.cwd = cwd.to_path_buf();
+    let enabled = crate::config::enabled_setting_sources();
+    let files = crate::agents::load_memory_files_with_options(
+        &paths,
+        &enabled,
+        &crate::agents::MemoryLoadOptions {
+            include_external: true,
+            ..crate::agents::MemoryLoadOptions::default()
+        },
+    );
+    let rendered = crate::agents::render_memory_files(&files);
+    // `render_memory_files` starts with `MEMORY_INSTRUCTION_PROMPT` and the
+    // `Contents of …` entries target the PARENT conversation ("shown below"),
+    // which reads wrong when embedded in a child's system prompt. Strip that
+    // framing and re-frame the entries as the child's own instruction files.
+    let instruction_prompt = crate::agents::MEMORY_INSTRUCTION_PROMPT;
+    let entries = rendered
+        .strip_prefix(instruction_prompt)
+        .unwrap_or(&rendered)
+        .trim();
+    if entries.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Codebase and user instructions are shown below. These files were loaded for the          parent conversation and apply to your work as well; follow them as project rules.
+
+{entries}"
+    ))
+}
+
+/// The `SubagentRequest` [`run_agent_tool`] would hand the runner, with the
+/// child's project instructions folded into its system prompt.
+///
+/// The instruction block is rendered HERE, in the parent, against the parent's
+/// settings homes and the definition's `omitClaudeMd` gate, and appended to the
+/// agent body. It is part of the system prompt rather than a separate request
+/// field because the child loop builds its provider request from `messages`
+/// only (`request_history` is called with `search_enabled`, never with the
+/// instruction-attachment renderer the parent uses), so an attachment would be
+/// silently dropped. See [`child_instruction_block`] for the selection rules.
+pub fn build_request_with_instructions(
+    definition: &AgentDefinition,
+    input: &AgentToolInput,
+    context: &AgentRunContext,
+) -> crate::agents::SubagentRequest {
+    let mut request = build_subagent_request(
+        definition,
+        input,
+        &run_options(context, input.run_in_background),
+        &next_agent_id(),
+    );
+    if let Some(instructions) = child_instruction_block(definition, &request.cwd) {
+        request.system_prompt = format!(
+            "{}
+
+{instructions}",
+            request.system_prompt
+        );
+    }
+    request
 }
 
 /// The roster the Agent **prompt** advertises — what `AgentTool.prompt()`
@@ -2833,7 +2921,6 @@ mod prompt_tests {
 
 #[cfg(test)]
 mod resume_dispatch_tests {
-    use super::*;
     use crate::agents::{AgentDefinition, AgentSource, BackgroundAgentHandle};
     use crate::api::subagent_runner::{
         AgentResumePlan, BackgroundAgentRun, BackgroundAgentSpawner,

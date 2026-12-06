@@ -13225,12 +13225,14 @@ pub fn run_console_login(state: &crate::commands::SlashState) -> Result<String> 
 /// organization-policy cache would survive the account change. Errors are
 /// ignored exactly like legacy's empty catches (ENOENT is expected).
 pub fn logout_text() -> Result<String> {
-    let oauth_path = config_home_dir()?.join("oauth.json");
+    let config_home = config_home_dir()?;
+    let oauth_path = config_home.join("oauth.json");
     let removed = oauth_path.is_file();
     if removed {
         std::fs::remove_file(&oauth_path)
             .with_context(|| format!("could not remove {}", oauth_path.display()))?;
     }
+    crate::auth::mark_upstream_oauth_logged_out(&config_home)?;
     if let Ok(paths) = config::SettingsPaths::resolve() {
         let remote = crate::remote_settings_sync::settings_path(&paths.legacy_home);
         let _ = crate::remote_settings_sync::delete_settings_file(&remote);
@@ -13242,6 +13244,7 @@ pub fn logout_text() -> Result<String> {
     } else {
         "No Rust-persistent credentials are currently managed by CodeNess.".to_owned()
     }];
+    lines.push(crate::auth::LOGOUT_COMPLETION_MARKER.to_owned());
     let sources = configured_environment_credentials();
     if !sources.is_empty() {
         lines.push(format!(
@@ -22661,6 +22664,25 @@ impl ApiSideQuestionRunner {
     }
 }
 
+/// The request options a side question inherits from the live session.
+///
+/// Legacy `runSideQuestion` forks the parent agent (`sideQuestion.ts:53-102`),
+/// so the forked turn carries the parent's `thinkingConfig` and resolved
+/// effort. The slash dispatcher has no registry/client to ask, so the values
+/// are read back from the same busy-effort snapshot `main.rs` publishes for a
+/// normal turn. `tools` stays empty: `runForkedAgent` denies every tool and
+/// caps the child at one turn. `task_budget` stays unset: a one-off question is
+/// not part of the session's compaction accounting.
+fn side_question_options() -> crate::api::RichOptions {
+    let mut options = crate::api::RichOptions::default();
+    if let Some(fields) = crate::tty::pending_effort::session_request_effort() {
+        options.reasoning_effort = fields.level;
+        options.thinking_mode = fields.thinking;
+        options.thinking_budget_tokens = fields.budget;
+    }
+    options
+}
+
 impl SideQuestionRunner for ApiSideQuestionRunner {
     fn answer(&self, wrapped_question: &str) -> std::result::Result<SideQuestionOutcome, String> {
         // `/model` swaps the main client live and the front end refreshes the
@@ -22671,9 +22693,11 @@ impl SideQuestionRunner for ApiSideQuestionRunner {
         }
         // `runForkedAgent` sends no tools and caps at one turn
         // (`sideQuestion.ts:70-84`); `RichOptions::default()` carries an empty
-        // tool list, so the provider sees a tool-free request.
+        // tool list, so the provider sees a tool-free request. Legacy forks the
+        // parent agent, so the side question also inherits the parent's effort
+        // and thinking config rather than running at the provider default.
         let messages = [crate::api::RichMessage::user(wrapped_question)];
-        let options = crate::api::RichOptions::default();
+        let options = side_question_options();
         let cancel = crate::api::CancellationToken::new();
         // `stream_rich` is the reader every production turn uses
         // (`main.rs:14217`); a side question is one more streamed turn with an
@@ -23680,6 +23704,130 @@ mod wave_tests {
                 .is_some_and(|tools| tools.is_empty()),
             "a side question must advertise no tools: {body}"
         );
+    }
+
+    #[test]
+    fn side_question_options_inherit_the_published_session_effort() {
+        use crate::tty::pending_effort::{RequestEffort, publish_session_effort};
+
+        publish_session_effort(&RequestEffort {
+            level: Some("max".into()),
+            thinking: Some("adaptive".into()),
+            budget: None,
+        });
+        let options = side_question_options();
+        assert_eq!(options.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(options.thinking_mode.as_deref(), Some("adaptive"));
+        assert_eq!(options.thinking_budget_tokens, None);
+        assert!(options.tools.is_empty(), "runForkedAgent denies every tool");
+        assert!(
+            options.task_budget.is_none(),
+            "a side question is not compaction"
+        );
+
+        publish_session_effort(&RequestEffort {
+            level: Some("low".into()),
+            thinking: Some("enabled".into()),
+            budget: Some(4096),
+        });
+        let options = side_question_options();
+        assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(options.thinking_mode.as_deref(), Some("enabled"));
+        assert_eq!(options.thinking_budget_tokens, Some(4096));
+
+        // A default/empty published triple (or no publication at all) keeps
+        // the old provider-default request instead of inventing a level.
+        publish_session_effort(&RequestEffort::default());
+        let options = side_question_options();
+        assert!(options.reasoning_effort.is_none());
+        assert!(options.thinking_mode.is_none());
+        assert!(options.thinking_budget_tokens.is_none());
+    }
+
+    #[test]
+    fn api_side_question_runner_inherits_the_session_effort_on_the_wire() {
+        use crate::tty::pending_effort::{RequestEffort, publish_session_effort};
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ("MAX_THINKING_TOKENS", ""),
+        ]);
+        publish_session_effort(&RequestEffort {
+            level: Some("high".into()),
+            thinking: Some("adaptive".into()),
+            budget: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let request = read_side_question_request(&mut socket);
+            let body = anthropic_text_sse("A mutex is a lock.");
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            request
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let mut client = crate::api::ApiClient::new(Settings {
+            api_format: ApiFormat::Anthropic,
+            provider: None,
+            base_url,
+            model: "claude-opus-4-6".into(),
+            max_tokens: Some(32_000),
+            api_key: "lane144-fixture-key".into(),
+            bearer_auth: false,
+            headers: Default::default(),
+            config_dir: root.path().join("codeness"),
+            state_dir: root.path().join("codeness"),
+            data_dir: root.path().join("data"),
+        })
+        .unwrap()
+        .with_query_source("side_question");
+        client.set_retry_policy(crate::api::RetryPolicy {
+            max_retries: 0,
+            ..crate::api::RetryPolicy::default()
+        });
+
+        let runner = ApiSideQuestionRunner::new(client);
+        assert_eq!(
+            runner
+                .answer(&btw_wrapped_question("what is a mutex"))
+                .unwrap(),
+            SideQuestionOutcome::Text("A mutex is a lock.".to_owned())
+        );
+
+        let request = server.join().unwrap();
+        let (_, raw_body) = request.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(raw_body).unwrap();
+        assert_eq!(
+            body.pointer("/output_config/effort")
+                .and_then(|v| v.as_str()),
+            Some("high"),
+            "a forked side question inherits the parent's effort: {body}"
+        );
+        assert_eq!(
+            body["thinking"],
+            serde_json::json!({"type":"adaptive"}),
+            "a forked side question inherits the parent's thinking mode: {body}"
+        );
+        assert!(
+            body["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.is_empty()),
+            "a side question must advertise no tools: {body}"
+        );
+        assert!(body.get("task_budget").is_none(), "{body}");
+        publish_session_effort(&RequestEffort::default());
     }
 
     #[test]
@@ -30992,6 +31140,65 @@ mod tests {
         );
         // ENOENT is expected and ignored on a second logout.
         logout_text().unwrap();
+    }
+
+    /// `/logout` is the interactive surface and must leave the same native
+    /// tombstone as `codeness auth logout`; otherwise the next lookup borrows
+    /// Claude Code's untouched credential file again.
+    #[test]
+    fn logout_text_tombstones_borrowed_claude_code_credentials() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = RestoreEnv::save(&["CODENESS_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
+        let home = tempfile::tempdir().unwrap();
+        let codeness = home.path().join("codeness");
+        let legacy = home.path().join("legacy");
+        std::fs::create_dir_all(&codeness).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        // SAFETY: process-global mutation serialized by `process_env_guard`.
+        unsafe {
+            std::env::set_var("CODENESS_CONFIG_DIR", &codeness);
+            std::env::set_var("CLAUDE_CONFIG_DIR", &legacy);
+        }
+        let expires_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        let credentials = legacy.join(".credentials.json");
+        std::fs::write(
+            &credentials,
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "slash-logout-borrowed-token",
+                    "expiresAt": expires_at_ms,
+                    "scopes": ["user:inference"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::auth::upstream_oauth_token(&codeness).as_deref(),
+            Some("slash-logout-borrowed-token")
+        );
+
+        let text = logout_text().unwrap();
+        assert!(
+            text.contains(crate::auth::LOGOUT_COMPLETION_MARKER),
+            "{text}"
+        );
+        assert!(
+            codeness.join("upstream-oauth-disabled").is_file(),
+            "the interactive logout must persist the native tombstone"
+        );
+        assert!(
+            credentials.is_file(),
+            "logout must leave Claude Code's unowned credential file alone"
+        );
+        assert_eq!(crate::auth::upstream_oauth_token(&codeness), None);
+        let status = crate::auth::inspect().unwrap();
+        assert!(!status.logged_in);
+        assert_eq!(status.auth_method, "none");
     }
 
     #[test]
