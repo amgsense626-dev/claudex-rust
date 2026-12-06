@@ -416,14 +416,15 @@ const CASES: &[Case] = &[
         name: "unknown-subcommand/a bare unknown word becomes a PROMPT, not an error",
         // Legacy has no unknown-subcommand error at all for a bare word: `[prompt]`
         // is a positional, so `codeness-legacy bogus-subcommand-xyz` starts a
-        // session with that prompt. The port reaches the credential gate instead
-        // (no key in this fixture). Pinned so a future "helpful" unknown-command
-        // error is a visible divergence.
+        // session with that prompt. With this fixture's null stdin and piped
+        // stdout the port refuses at the interactive-terminal gate before the
+        // credential gate. Pinned so a future "helpful" unknown-command error or
+        // a parser rejection is a visible divergence.
         argv: &["bogus-subcommand-xyz"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("set CODENESS_API_KEY"),
-        stderr_lacks: None,
+        stderr_has: Some("interactive mode needs a terminal"),
+        stderr_lacks: Some("unexpected argument"),
     },
     Case {
         name: "unknown-subcommand/an unknown word with --help gets the TOP-LEVEL help",
@@ -443,12 +444,12 @@ const CASES: &[Case] = &[
         // declared `<tools...>` in legacy (`src/main.tsx:994`), so `mcp` and `list`
         // become tool names and the run never dispatches `mcp list`. Proof: the
         // control case right below runs `mcp list` successfully, and this argv
-        // reaches the credential gate (a session run) instead.
+        // reaches the interactive-terminal gate (a session run) instead.
         argv: &["--tools", "Read", "mcp", "list"],
         exit: 1,
         stdout_has: None,
-        stderr_has: Some("set CODENESS_API_KEY"),
-        stderr_lacks: None,
+        stderr_has: Some("interactive mode needs a terminal"),
+        stderr_lacks: Some("unexpected argument"),
     },
     Case {
         name: "greed/control: mcp list WITHOUT the variadic does dispatch",

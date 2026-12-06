@@ -171,7 +171,16 @@ impl Database {
             .context("System clock is before the Unix epoch")?
             .as_millis() as i64;
 
-        let tx = self.conn.transaction()?;
+        // Acquire the write lock at BEGIN. A deferred transaction that starts
+        // writing later can surface SQLITE_BUSY without invoking the busy
+        // handler (SQLite's documented upgrade deadlock avoidance), which is
+        // exactly how the concurrent-writer test failed under coverage:
+        // `record()` unwrapped `database is locked` even though every
+        // connection had the 5 s timeout. IMMEDIATE waits on the handler from
+        // the first statement instead.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = tx.prepare_cached(
             "INSERT INTO commands (command, timestamp, duration_ms, exit_code, output_preview, cwd, session_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
