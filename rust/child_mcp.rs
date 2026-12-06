@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -71,6 +71,13 @@ pub struct ChildMcp {
     registry: McpRegistry,
     pub definitions: Vec<ToolDefinition>,
     pub deferred: HashSet<String>,
+    /// Parent-advertised name -> the name this child's registry has installed.
+    ///
+    /// A qualified parent name (`mcp__my_srv_2__tool`) can normalize to the
+    /// bare name when the sibling that caused the qualifier did not connect in
+    /// this child. Definitions still use the name the caller sent; execution
+    /// translates through this map.
+    request_names: BTreeMap<String, String>,
 }
 impl ChildMcp {
     pub fn connect(
@@ -79,10 +86,26 @@ impl ChildMcp {
         cancelled: &AtomicBool,
         headers_helper: crate::mcp::HeadersHelperContext,
     ) -> Result<Self> {
+        let family_requested = allowed.iter().any(|name| {
+            matches!(
+                name.as_str(),
+                mcp::LIST_MCP_RESOURCES_TOOL_NAME | mcp::READ_MCP_RESOURCE_TOOL_NAME
+            )
+        });
+        let allowed_segments: HashSet<String> = allowed
+            .iter()
+            .filter_map(|name| mcp::mcp_info_from_string(name).map(|(server, _)| server))
+            .collect();
+        // The parent may qualify a server that shares its normalized prefix
+        // with another (`my.srv` / `my_srv` -> `my_srv` / `my_srv_2`). Accept
+        // either the resolved qualifier or the bare segment, since a sibling
+        // may have been unavailable before the parent assigned qualifiers.
+        let candidates = server_candidate_segments(entries);
         let mut child = Self {
             registry: McpRegistry::new(),
             definitions: Vec::new(),
             deferred: HashSet::new(),
+            request_names: BTreeMap::new(),
         };
         for entry in entries {
             // Resource-family-only agents need the servers too. Otherwise open
@@ -97,14 +120,12 @@ impl ChildMcp {
             // silently dropped the server AND its tools (legacy connects the
             // server: `runAgent.ts:135-192` looks the config up by the agent's
             // own spec and connects it regardless of the shape of its name).
-            let relevant = allowed.iter().any(|name| {
-                mcp::mcp_info_from_string(name)
-                    .is_some_and(|(server, _)| server == mcp::normalize_name_for_mcp(entry.name()))
-                    || matches!(
-                        name.as_str(),
-                        mcp::LIST_MCP_RESOURCES_TOOL_NAME | mcp::READ_MCP_RESOURCE_TOOL_NAME
-                    )
-            });
+            let relevant = family_requested
+                || candidates.get(entry.name()).is_some_and(|segments| {
+                    segments
+                        .iter()
+                        .any(|segment| allowed_segments.contains(segment))
+                });
             if !relevant {
                 continue;
             }
@@ -117,17 +138,33 @@ impl ChildMcp {
                 cancelled,
             )?;
             for tool in discovered {
-                if !allowed.contains(&tool.name) {
-                    continue;
+                let advertised_name = if allowed.contains(&tool.name) {
+                    tool.name.clone()
+                } else {
+                    let Some(candidates) = candidates.get(entry.name()) else {
+                        continue;
+                    };
+                    let Some(advertised) =
+                        allowed_name_for_native(allowed, candidates, &tool.native_name)
+                    else {
+                        continue;
+                    };
+                    advertised
+                };
+                if advertised_name != tool.name {
+                    child
+                        .request_names
+                        .insert(advertised_name.clone(), tool.name.clone());
                 }
                 if mcp::is_deferred_mcp_tool(&tool) {
-                    child.deferred.insert(tool.name.clone());
+                    child.deferred.insert(advertised_name.clone());
                 }
                 // The child host advertises the same model-facing description the
                 // parent does — legacy's truncated `prompt()`
                 // (`client.ts:1784-1789`), not the raw `description()`.
                 let description = tool.prompt_description();
-                let mut definition = ToolDefinition::new(tool.name, description, tool.input_schema);
+                let mut definition =
+                    ToolDefinition::new(advertised_name, description, tool.input_schema);
                 if let Some(hint) = tool.search_hint.filter(|hint| !hint.trim().is_empty()) {
                     definition = definition.with_search_hint(hint);
                 }
@@ -160,11 +197,18 @@ impl ChildMcp {
                 Err(error) => ToolResult::failure(&call.id, error),
             });
         }
+        let registry_name = self
+            .request_names
+            .get(&call.name)
+            .map(String::as_str)
+            .unwrap_or(&call.name);
         Some(
-            match self
-                .registry
-                .call_cancelable(&call.id, &call.name, call.input.clone(), cancelled)
-            {
+            match self.registry.call_cancelable(
+                &call.id,
+                registry_name,
+                call.input.clone(),
+                cancelled,
+            ) {
                 // Same rule as the parent MCP path (`main.rs`): the array a
                 // server's `content` produces must reach the wire as an array —
                 // see `ToolResult::mcp`.
@@ -174,6 +218,88 @@ impl ChildMcp {
         )
     }
 }
+
+/// The normalized server segment the parent registry assigns to every entry.
+///
+/// This mirrors `McpRegistry::rebuild_tools`'s group walk. The child receives
+/// the parent's advertised names, which may contain `_2`/`_3` qualifiers, so
+/// looking only at `normalize_name_for_mcp(entry.name())` drops the qualified
+/// server and every tool it owns.
+fn resolved_server_segments(entries: &[McpServerEntry]) -> BTreeMap<String, String> {
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        if seen.insert(entry.name().to_owned()) {
+            order.push(entry.name().to_owned());
+        }
+    }
+    let mut shared_bases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for server in &order {
+        shared_bases
+            .entry(mcp::normalize_name_for_mcp(server))
+            .or_default()
+            .push(server.clone());
+    }
+    let unique_bases: BTreeSet<String> = shared_bases
+        .iter()
+        .filter(|(_, servers)| servers.len() == 1)
+        .map(|(base, _)| base.clone())
+        .collect();
+    let mut used = BTreeSet::new();
+    let mut segments = BTreeMap::new();
+    for servers in shared_bases.values() {
+        if servers.len() == 1 {
+            let server = &servers[0];
+            segments.insert(server.clone(), mcp::normalize_name_for_mcp(server));
+            continue;
+        }
+        for server in servers {
+            let base = mcp::normalize_name_for_mcp(server);
+            let mut segment = base.clone();
+            let mut counter = 2;
+            while used.contains(&segment) || unique_bases.contains(&segment) {
+                segment = format!("{base}_{counter}");
+                counter += 1;
+            }
+            used.insert(segment.clone());
+            segments.insert(server.clone(), segment);
+        }
+    }
+    segments
+}
+
+/// Every public server segment a parent could have used for one configured
+/// entry: the bare normalized name and its resolved collision qualifier.
+fn server_candidate_segments(entries: &[McpServerEntry]) -> BTreeMap<String, BTreeSet<String>> {
+    let resolved = resolved_server_segments(entries);
+    entries
+        .iter()
+        .map(|entry| {
+            let mut segments = BTreeSet::from([mcp::normalize_name_for_mcp(entry.name())]);
+            if let Some(segment) = resolved.get(entry.name()) {
+                segments.insert(segment.clone());
+            }
+            (entry.name().to_owned(), segments)
+        })
+        .collect()
+}
+
+fn allowed_name_for_native(
+    allowed: &[String],
+    server_segments: &BTreeSet<String>,
+    native_name: &str,
+) -> Option<String> {
+    let native_name = mcp::normalize_name_for_mcp(native_name);
+    allowed
+        .iter()
+        .find(|name| {
+            mcp::mcp_info_from_string(name).is_some_and(|(server, tool)| {
+                server_segments.contains(&server) && tool.as_deref() == Some(native_name.as_str())
+            })
+        })
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +361,130 @@ mod tests {
             .unwrap();
         assert!(
             result.content.contains("my.srv:actual"),
+            "{}",
+            result.content
+        );
+    }
+
+    /// The parent qualifies the later member of a shared-prefix group
+    /// (`mcp__my_srv_2__...`). The child must match both resolved segments and
+    /// keep the advertised names routable when its own registry sees the group.
+    #[test]
+    fn a_qualified_collision_server_is_connected_and_routable() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/mcp_stdio_fixture.py")
+            .to_string_lossy()
+            .into_owned();
+        let calls = dir
+            .path()
+            .join("calls.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let entries = mcp::parse_server_configs(&json!({"mcpServers": {
+            "my.srv": {
+                "command": "python",
+                "args": [script.clone(), "normal", "dotted", calls.clone()],
+            },
+            "my_srv": {
+                "command": "python",
+                "args": [script, "normal", "underscore", calls],
+            },
+        }}))
+        .unwrap();
+        let allowed = vec![
+            "mcp__my_srv__fixture_echo".to_owned(),
+            "mcp__my_srv_2__fixture_echo".to_owned(),
+        ];
+        let cancel = AtomicBool::new(false);
+        let mut child = ChildMcp::connect(
+            &entries,
+            &allowed,
+            &cancel,
+            crate::mcp::HeadersHelperContext::non_interactive(),
+        )
+        .unwrap();
+        assert_eq!(
+            child
+                .definitions
+                .iter()
+                .map(|definition| definition.name.as_str())
+                .collect::<Vec<_>>(),
+            allowed
+        );
+        for (name, expected) in [
+            (allowed[0].as_str(), "dotted:actual"),
+            (allowed[1].as_str(), "underscore:actual"),
+        ] {
+            let result = child
+                .execute(
+                    &ToolCall {
+                        id: name.into(),
+                        name: name.into(),
+                        input: json!({"value":"actual"}),
+                    },
+                    &cancel,
+                )
+                .unwrap();
+            assert!(result.content.contains(expected), "{}", result.content);
+        }
+    }
+
+    /// A qualified parent name must still route when the sibling that caused
+    /// the qualifier is not connected in the child. The child registry installs
+    /// the surviving server bare; the advertised definition keeps the parent's
+    /// name and execution translates it back.
+    #[test]
+    fn a_qualified_child_name_routes_when_the_sibling_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/mcp_stdio_fixture.py")
+            .to_string_lossy()
+            .into_owned();
+        let calls = dir
+            .path()
+            .join("calls.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let entries = mcp::parse_server_configs(&json!({"mcpServers": {
+            "my.srv": {
+                "command": "definitely-missing-child-mcp-sibling",
+            },
+            "my_srv": {
+                "command": "python",
+                "args": [script, "normal", "underscore", calls],
+            },
+        }}))
+        .unwrap();
+        let allowed = vec!["mcp__my_srv_2__fixture_echo".to_owned()];
+        let cancel = AtomicBool::new(false);
+        let mut child = ChildMcp::connect(
+            &entries,
+            &allowed,
+            &cancel,
+            crate::mcp::HeadersHelperContext::non_interactive(),
+        )
+        .unwrap();
+        assert_eq!(
+            child
+                .definitions
+                .iter()
+                .map(|definition| definition.name.as_str())
+                .collect::<Vec<_>>(),
+            allowed
+        );
+        let result = child
+            .execute(
+                &ToolCall {
+                    id: "q1".into(),
+                    name: allowed[0].clone(),
+                    input: json!({"value":"actual"}),
+                },
+                &cancel,
+            )
+            .unwrap();
+        assert!(
+            result.content.contains("underscore:actual"),
             "{}",
             result.content
         );

@@ -137,6 +137,15 @@ pub const MAX_URL_ELICITATION_RETRIES: usize = 3;
 /// dropping the oldest. A tool that emits more than this between two drains
 /// loses only the earliest frames of a very chatty stream.
 pub const MAX_RECORDED_PROGRESS_EVENTS: usize = 256;
+/// How many `selection_changed` notifications one IDE transport keeps for a
+/// caller that has not drained them yet.
+///
+/// Legacy dispatches each notification to its handler as it arrives and keeps
+/// nothing. A synchronous transport records them for its caller instead, so the
+/// queue must be bounded just like [`MAX_RECORDED_PROGRESS_EVENTS`]: without a
+/// cap a misbehaving IDE can grow [`SelectionSink`] without limit for as long
+/// as nobody polls selection state.
+pub const MAX_RECORDED_SELECTION_NOTIFICATIONS: usize = 256;
 /// Session-recovery retries for one tool call, matching `MAX_SESSION_RETRIES`.
 pub const MAX_SESSION_RETRIES: usize = 1;
 /// Close-triggered reconnect attempts, matching `MAX_RECONNECT_ATTEMPTS`
@@ -8548,10 +8557,14 @@ impl SelectionSink {
             return;
         }
         if let Some(params) = frame.get("params").filter(|params| !params.is_null()) {
-            self.params
+            let mut recorded = self
+                .params
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(params.clone());
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if recorded.len() >= MAX_RECORDED_SELECTION_NOTIFICATIONS {
+                recorded.remove(0);
+            }
+            recorded.push(params.clone());
         }
     }
 
@@ -8573,6 +8586,32 @@ impl SelectionSink {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
+    }
+}
+
+#[cfg(test)]
+mod selection_sink_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn selection_notifications_are_bounded_and_keep_the_newest() {
+        let sink = SelectionSink::default();
+        for index in 0..MAX_RECORDED_SELECTION_NOTIFICATIONS + 3 {
+            sink.record_frame(&json!({
+                "jsonrpc": "2.0",
+                "method": "selection_changed",
+                "params": {"index": index},
+            }));
+        }
+        let recorded = sink.take();
+        assert_eq!(recorded.len(), MAX_RECORDED_SELECTION_NOTIFICATIONS);
+        assert_eq!(recorded[0]["index"], 3);
+        assert_eq!(
+            recorded[MAX_RECORDED_SELECTION_NOTIFICATIONS - 1]["index"],
+            MAX_RECORDED_SELECTION_NOTIFICATIONS + 2
+        );
+        assert!(sink.take().is_empty(), "draining leaves the sink empty");
     }
 }
 
@@ -9922,7 +9961,17 @@ impl HttpMcpClient {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if content_type.contains("text/event-stream") {
-                return Ok(HttpReply::Frames(read_sse_frames(response, stop_id)?));
+                // A Content-Length bounds the stream, so every frame in it is
+                // safe to drain even after the reply. A chunked/long-lived SSE
+                // response has no such bound: stop after the batch carrying the
+                // reply rather than waiting for a server that intentionally
+                // keeps the stream open.
+                let drain_finite_stream = response.content_length().is_some();
+                return Ok(HttpReply::Frames(read_sse_frames(
+                    response,
+                    stop_id,
+                    drain_finite_stream,
+                )?));
             }
             let text = read_http_body_limited(response, MCP_MAX_FRAME_BYTES)?;
             if text.trim().is_empty() {
@@ -10024,17 +10073,32 @@ impl HttpMcpClient {
                 },
             );
             for pending in pending_replies {
-                self.reply_to(&pending)?;
+                if let Err(reply_error) = self.reply_to(&pending) {
+                    // A trailing server request must not retroactively fail a
+                    // tool call whose reply already arrived.
+                    if found.is_none() {
+                        return Err(reply_error);
+                    }
+                    crate::log_debug(&format!(
+                        "[mcp-http] failed to answer a trailing server request: {reply_error:#}"
+                    ));
+                }
             }
             match routed {
                 Ok(Some(result)) => {
-                    found = Some(result);
-                    break;
+                    if found.is_none() {
+                        found = Some(result);
+                    }
                 }
                 Ok(None) => continue,
                 Err(frame_error) => {
-                    last_error = Some(frame_error);
-                    break;
+                    // Once the reply is in hand, a malformed trailing frame
+                    // must not retroactively fail the call. It still cannot be
+                    // delivered as a notification, so it is ignored.
+                    if found.is_none() {
+                        last_error = Some(frame_error);
+                        break;
+                    }
                 }
             }
         }
@@ -10327,16 +10391,22 @@ impl Drop for HttpMcpClient {
     }
 }
 
-/// Read an SSE body, returning one raw payload per `data:` event. Stops early
-/// once the reply for `stop_id` has been seen.
+/// Read an SSE body, returning one raw payload per `data:` event.
+///
+/// A long-lived/chunked stream stops after the batch carrying `stop_id` so a
+/// server that intentionally keeps the response open cannot hang the call. A
+/// finite body (one with `Content-Length`) is drained completely, preserving
+/// notifications that arrive after the reply in the same stream.
 fn read_sse_frames(
     mut response: reqwest::blocking::Response,
     stop_id: Option<u64>,
+    drain_finite_stream: bool,
 ) -> Result<Vec<String>> {
     let mut frames = Vec::new();
     let mut frame_bytes = 0usize;
     let mut decoder = crate::remote_transport::SseByteDecoder::new();
     let mut chunk = [0u8; 8192];
+    let mut stop_seen = false;
     loop {
         let size = response
             .read(&mut chunk)
@@ -10357,9 +10427,10 @@ fn read_sse_frames(
             }
             let done = stop_id.is_some_and(|id| frame_matches_id(&data, id));
             frames.push(data);
-            if done {
-                return Ok(frames);
-            }
+            stop_seen |= done;
+        }
+        if stop_seen && !drain_finite_stream {
+            return Ok(frames);
         }
         if decoder.pending_text().len() > MCP_MAX_FRAME_BYTES {
             return Err(error(
@@ -10461,6 +10532,15 @@ impl SseMcpClient {
         name: String,
         url: String,
         headers: BTreeMap<String, String>,
+    ) -> Result<Self> {
+        Self::connect_headers_with_timeout(name, url, headers, mcp_connection_timeout())
+    }
+
+    fn connect_headers_with_timeout(
+        name: String,
+        url: String,
+        headers: BTreeMap<String, String>,
+        connection_timeout: Duration,
     ) -> Result<Self> {
         if name.trim().is_empty() || url.trim().is_empty() {
             return Err(error(
@@ -10589,7 +10669,10 @@ impl SseMcpClient {
             selection,
             progress: ProgressSink::default(),
         };
-        let deadline = Instant::now() + MCP_REMOTE_REQUEST_TIMEOUT;
+        // The endpoint announcement is part of connection establishment, so
+        // it takes `getConnectionTimeoutMs()` (30s default), not the longer
+        // per-request deadline used once the stream is live.
+        let deadline = Instant::now() + connection_timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -11234,7 +11317,9 @@ impl WsMcpClient {
         Ok(Self {
             name,
             socket,
-            read_timeout: mcp_connection_timeout(),
+            // Established requests use the remote-request deadline. The
+            // connection deadline is applied explicitly by `initialize`.
+            read_timeout: MCP_REMOTE_REQUEST_TIMEOUT,
             next_id: AtomicU64::new(0),
             initialized: false,
             capabilities: McpCapabilities::default(),
@@ -28795,6 +28880,48 @@ mod tests {
         assert!(requests[2].contains("\"method\":\"tools/list\""));
     }
 
+    #[test]
+    fn sse_endpoint_announcement_obeys_the_connection_deadline() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+            )
+            .unwrap();
+            stream.flush().unwrap();
+            // Keep the stream open past the short deadline without sending the
+            // endpoint event.
+            thread::sleep(Duration::from_millis(500));
+        });
+        let started = Instant::now();
+        let error = SseMcpClient::connect_headers_with_timeout(
+            "slow".into(),
+            format!("http://{address}/sse"),
+            BTreeMap::new(),
+            Duration::from_millis(100),
+        )
+        .err()
+        .expect("the endpoint deadline must expire");
+        assert!(
+            error.to_string().contains("did not announce an endpoint"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the connection deadline must bound the wait: {:?}",
+            started.elapsed()
+        );
+        server.join().unwrap();
+    }
+
     // -- name normalization ------------------------------------------------
 
     #[test]
@@ -31524,6 +31651,10 @@ for line in sys.stdin:
             },
         };
         let mut client = WsMcpClient::connect_ide(&config).unwrap();
+        assert_eq!(
+            client.read_timeout, MCP_REMOTE_REQUEST_TIMEOUT,
+            "established WS requests take the remote-request deadline, not the connection deadline"
+        );
         client.initialize().unwrap();
         assert_eq!(client.list_tools().unwrap()[0]["name"], "echo");
         client.close().unwrap();
@@ -43711,6 +43842,19 @@ for line in sys.stdin:
         Arc<std::sync::Mutex<Vec<String>>>,
         std::thread::JoinHandle<()>,
     ) {
+        spawn_list_changing_http_server_with_notification_position(declare_list_changed, false)
+    }
+
+    /// [`spawn_list_changing_http_server`] with control over whether the
+    /// list_changed notification precedes or follows the `tools/call` reply.
+    fn spawn_list_changing_http_server_with_notification_position(
+        declare_list_changed: bool,
+        notification_after_reply: bool,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
         let changed = Arc::new(std::sync::Mutex::new(false));
         spawn_scripted_http_server(move |parsed| {
             let Some(id) = parsed.get("id").cloned() else {
@@ -43742,16 +43886,19 @@ for line in sys.stdin:
                     // no-capability test proves the transport sink's
                     // `declared_list_changes` gate and not merely the
                     // absence of a frame.
-                    vec![
-                        json!({
-                            "jsonrpc":"2.0",
-                            "method":"notifications/tools/list_changed",
-                            "params":{},
-                        }),
-                        json!({"jsonrpc":"2.0","id":id,"result":{
-                            "content":[{"type":"text","text":"flipped"}]
-                        }}),
-                    ]
+                    let notification = json!({
+                        "jsonrpc":"2.0",
+                        "method":"notifications/tools/list_changed",
+                        "params":{},
+                    });
+                    let reply = json!({"jsonrpc":"2.0","id":id,"result":{
+                        "content":[{"type":"text","text":"flipped"}]
+                    }});
+                    if notification_after_reply {
+                        vec![reply, notification]
+                    } else {
+                        vec![notification, reply]
+                    }
                 }
                 _ => vec![json!({"jsonrpc":"2.0","id":id,"result":{}})],
             }
@@ -43845,6 +43992,38 @@ for line in sys.stdin:
                 .map(|tool| tool.native_name.as_str())
                 .collect::<Vec<_>>(),
             vec!["before_change"]
+        );
+    }
+
+    /// A finite streamable-HTTP SSE body may place notifications after the
+    /// reply. Stopping the body read at the reply frame used to discard those
+    /// frames even though the server had already sent them.
+    #[test]
+    fn http_list_changed_after_the_reply_is_not_dropped() {
+        let (address, _requests, _server) =
+            spawn_list_changing_http_server_with_notification_position(true, true);
+        let mut registry = McpRegistry::new();
+        registry
+            .register(
+                "remote",
+                Box::new(HttpMcpClient::connect(&http_config_for(address)).unwrap()),
+            )
+            .unwrap();
+        let result = registry
+            .call("call-1", "mcp__remote__before_change", json!({}))
+            .unwrap();
+        assert!(!result.is_error);
+
+        let refreshes = registry.sync_list_changed();
+        assert_eq!(refreshes.len(), 1);
+        assert_eq!(refreshes[0].kinds, vec![ListChangedKind::Tools]);
+        assert_eq!(
+            registry
+                .definitions()
+                .iter()
+                .map(|tool| tool.native_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["after_change"]
         );
     }
 
