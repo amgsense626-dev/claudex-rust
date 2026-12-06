@@ -9081,7 +9081,12 @@ mod hook_tests {
             1,
             "the hook runs, it does not replace the resumed call"
         );
-        assert_eq!(tasks.get(agent_id).unwrap().status, "completed");
+        let task = tasks.get(agent_id).unwrap();
+        assert_eq!(
+            task.status, "completed",
+            "resumed task failed: error={:?} output={:?}",
+            task.error, task.output_file
+        );
         assert_eq!(
             server.join().unwrap().len(),
             2,

@@ -152,6 +152,11 @@ struct ReadState {
     /// the seeder recorded no mtime, which only means the entry can never match
     /// the dedup branch's `mtimeMs === existingState.timestamp` test.
     mtime_ms: Option<u64>,
+    /// File length at read time. Windows can preserve an unchanged mtime across
+    /// a same-tick overwrite (file-system tunnelling), so mtime equality alone
+    /// is not proof of unchanged content. This keeps the dedup response safe
+    /// without re-reading the file.
+    file_len: Option<u64>,
     /// Legacy's `FileState.offset`. **`None` is load-bearing**: `Edit`/`Write`/
     /// `Bash`/`NotebookEdit` all store `offset: undefined`
     /// (`FileEditTool.ts:520-525`, `FileWriteTool.ts:332-337`,
@@ -174,6 +179,7 @@ impl ReadState {
             partial_view,
             revision,
             mtime_ms: None,
+            file_len: None,
             offset: None,
             limit: None,
         }
@@ -535,6 +541,7 @@ impl Workspace {
         mtime_ms: Option<u64>,
     ) {
         let revision = READ_REVISION.fetch_add(1, Ordering::Relaxed);
+        let file_len = fs::metadata(&path).ok().map(|metadata| metadata.len());
         self.reads.insert(
             Self::read_key(&path),
             ReadState {
@@ -542,6 +549,7 @@ impl Workspace {
                 partial_view: false,
                 revision,
                 mtime_ms,
+                file_len,
                 offset: Some(offset),
                 limit,
             },
@@ -590,8 +598,14 @@ impl Workspace {
         if recorded_offset != offset || existing.limit != limit {
             return false;
         }
-        match (existing.mtime_ms, file_mtime_ms(path)) {
-            (Some(recorded), Some(current)) => recorded == current,
+        let current_len = match fs::metadata(path) {
+            Ok(metadata) => metadata.len(),
+            Err(_) => return false,
+        };
+        match (existing.file_len, existing.mtime_ms, file_mtime_ms(path)) {
+            (Some(recorded_len), Some(recorded_mtime), Some(current_mtime)) => {
+                recorded_len == current_len && recorded_mtime == current_mtime
+            }
             // A stat failure is not an error; it is a reason to read.
             _ => false,
         }
@@ -1230,6 +1244,7 @@ mod tests {
                 partial_view: true,
                 revision: READ_REVISION.fetch_add(1, Ordering::Relaxed),
                 mtime_ms: Some(mtime),
+                file_len: Some("one\ntwo\n".len() as u64),
                 offset: Some(1),
                 limit: None,
             },
