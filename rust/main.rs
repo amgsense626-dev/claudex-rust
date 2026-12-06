@@ -2509,7 +2509,13 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // 200k. Cheap: one cached file, or one 2-second `/models` probe on a custom
     // endpoint only. A first launch with no credential must not spend that
     // window probing an endpoint it cannot authenticate to.
-    warm_startup_deployment_limits(&client);
+    // Headless one-shot runs must not spend a request on a discovery probe
+    // before their prompt, and mock-provider fixtures expect the first socket
+    // to be the POST. Interactive sessions still need the real window for the
+    // footer and auto-compact before the first turn.
+    if interactive_flow {
+        warm_startup_deployment_limits(&client);
+    }
     // Refresh PERSISTS `oauth.json`, so it targets the writable home, not the
     // `--settings` document root (`settings.config_dir`). See
     // `config::Settings::state_dir`.
@@ -2936,7 +2942,9 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // Agent/tier reconciliation above can replace the startup model after the
     // earlier warm call. Re-read the FINAL model's deployment facts before the
     // prompt, context panel, footer, and compact threshold are built.
-    warm_startup_deployment_limits(&client);
+    if interactive_flow {
+        warm_startup_deployment_limits(&client);
+    }
     if model_was_missing {
         models.configure_fallback(&options, &mut client)?;
     }

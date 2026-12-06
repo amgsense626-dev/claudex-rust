@@ -12105,14 +12105,6 @@ mod tests {
         // re-read environment value, which would lie after `with_timeout`.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
-        eprintln!(
-            "DBG wire base={base_url} loopback={} proxy_env={:?}",
-            is_loopback_base(&Url::parse(&base_url).unwrap()),
-            PROXY_ENV_VARS
-                .into_iter()
-                .map(|name| (name, std::env::var_os(name).is_some()))
-                .collect::<Vec<_>>()
-        );
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             // The request body is already on the wire, so this returns; then
