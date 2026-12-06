@@ -259,7 +259,7 @@ impl AgentModelRoutes {
         let model = super::with_context(&model, suffix);
         Ok(crate::agents::bedrock_inherit_parent_region_prefix(
             &model,
-            &model,
+            reference,
             crate::agents::bedrock_region_prefix(parent),
             kind,
         ))
@@ -404,6 +404,31 @@ mod tests {
                 )
                 .unwrap(),
             "balance"
+        );
+    }
+
+    #[test]
+    fn bedrock_region_inheritance_reads_the_original_spec_not_the_resolved_alias() {
+        let routes = AgentModelRoutes::from_settings(
+            &json!({
+                "modelAliases": {
+                    "child": {"model": "us.anthropic.child-deployment"}
+                }
+            }),
+            &settings(),
+        );
+        assert_eq!(
+            routes
+                .resolve(
+                    Some("child"),
+                    "eu.anthropic.parent-deployment",
+                    ProviderKind::Bedrock,
+                    false
+                )
+                .unwrap(),
+            "eu.anthropic.child-deployment",
+            "the alias itself carries no region, so the parent's region must apply \
+             to the deployment it selected"
         );
     }
 

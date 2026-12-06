@@ -365,10 +365,19 @@ fn standard_level<'a>(
     }
     match options.reasoning_effort.as_deref() {
         Some("max") => Ok(Some(
-            standard_max_level(kind, host, model).unwrap_or("high"),
+            // A gateway deployment can declare `xhigh_effort`/`max_effort`
+            // through `CLAUDE_CODE_MODEL_CAPABILITIES`. For those ids the table
+            // has no host row, so the declared capability is what makes `max`
+            // select `xhigh` instead of silently degrading to `high`.
+            standard_max_level(kind, host, model)
+                .or_else(|| {
+                    super::providers::model_declares_effort_above_high(model, kind)
+                        .then_some("xhigh")
+                })
+                .unwrap_or("high"),
         )),
         Some(level) if level.parse::<i64>().is_ok() => Ok(Some("high")),
-        Some(level @ ("low" | "medium" | "high")) => Ok(Some(level)),
+        Some(level @ ("low" | "medium" | "high" | "xhigh")) => Ok(Some(level)),
         None => Ok(None),
         Some(other) => bail!("unsupported reasoning_effort: {other}"),
     }

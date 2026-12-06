@@ -1094,6 +1094,35 @@ fn chat_tool_batch<'a>(
 
 const EFFORT_BETA: &str = "effort-2025-11-24";
 
+/// Parse `CLAUDE_CODE_MODEL_CAPABILITIES`.
+///
+/// Format: `model=cap1,cap2;model2=cap3` — model ids and capability names are
+/// case-insensitive, `;` separates deployments and `,` (or `|`) separates the
+/// capabilities. Blank entries and entries without `=` are skipped rather than
+/// failing the session: a capability hint must never keep the CLI from starting.
+fn parse_capability_matrix(raw: &str) -> Vec<(String, Vec<String>)> {
+    let mut rows = Vec::new();
+    for entry in raw.split(';') {
+        let Some((model, capabilities)) = entry.split_once('=') else {
+            continue;
+        };
+        let model = model.trim().trim_matches('"');
+        if model.is_empty() {
+            continue;
+        }
+        let values = capabilities
+            .split([',', '|'])
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        if values.is_empty() {
+            continue;
+        }
+        rows.push((model.to_ascii_lowercase(), values));
+    }
+    rows
+}
+
 #[derive(Default)]
 struct ThinkingGates {
     always_effort: bool,
@@ -1101,6 +1130,9 @@ struct ThinkingGates {
     disable_adaptive: bool,
     max_thinking_tokens: Option<i64>,
     capabilities: Vec<(String, Vec<String>)>,
+    /// `CLAUDE_CODE_MODEL_CAPABILITIES` rows: the user's own per-deployment
+    /// declaration, honoured on every wire (not just Bedrock/Vertex).
+    declared: Vec<(String, Vec<String>)>,
 }
 
 impl ThinkingGates {
@@ -1133,6 +1165,14 @@ impl ThinkingGates {
                 }
             }
         }
+        // `CLAUDE_CODE_MODEL_CAPABILITIES` is the deployment-scoped matrix a
+        // gateway user writes by hand (`model=effort,xhigh_effort,max_effort;
+        // other=effort`). It was never read here, so every capability the user
+        // declared was inert: `effort` support fell back to the family guess and
+        // `max` silently degraded to `high` on the compatibility wires.
+        if let Some(raw) = lookup("CLAUDE_CODE_MODEL_CAPABILITIES") {
+            gates.declared.extend(parse_capability_matrix(&raw));
+        }
         gates
     }
 
@@ -1141,6 +1181,17 @@ impl ThinkingGates {
     }
 
     fn capability(&self, model: &str, kind: ProviderKind, name: &str) -> Option<bool> {
+        // An explicit `CLAUDE_CODE_MODEL_CAPABILITIES` row is the user's
+        // declaration about one deployment and outranks every family default,
+        // on every wire. The tier-pinned `ANTHROPIC_DEFAULT_*` rows below stay
+        // cloud-only because they describe Anthropic's cloud adapters.
+        if let Some((_, values)) = self
+            .declared
+            .iter()
+            .find(|(pinned, _)| pinned.eq_ignore_ascii_case(model))
+        {
+            return Some(values.iter().any(|value| value == name));
+        }
         if !matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex) {
             return None;
         }
@@ -1173,7 +1224,11 @@ fn thinking_token_prefix(raw: &str) -> Option<i64> {
 
 fn validated_effort(options: &RichOptions) -> Result<Option<&str>> {
     match options.reasoning_effort.as_deref() {
-        Some(effort @ ("none" | "low" | "medium" | "high" | "max")) => Ok(Some(effort)),
+        // `xhigh` is a first-class level on the compatibility wires (it is what
+        // `max` resolves to there); accepting it here lets a user set it
+        // directly with `/effort xhigh` or `CLAUDE_CODE_EFFORT_LEVEL=xhigh`
+        // instead of being rejected as unsupported.
+        Some(effort @ ("none" | "low" | "medium" | "high" | "xhigh" | "max")) => Ok(Some(effort)),
         // Legacy `EffortValue = EffortLevel | number` (`src/utils/effort.ts:22`):
         // `parseEffortValue` accepts any integer (`isValidNumericEffort` =
         // `Number.isInteger`, `:218-220`) — no range check. A numeric effort rides
@@ -1294,6 +1349,20 @@ fn supports_max_effort(model: &str, kind: ProviderKind, gates: &ThinkingGates) -
     canonical.contains("opus-4-6")
 }
 
+/// Whether this deployment's `CLAUDE_CODE_MODEL_CAPABILITIES` row declares a
+/// level strictly above `high`.
+///
+/// On a gateway (`127.0.0.1`, an internal router, a private deployment) the host
+/// is not `api.openai.com`, so [`crate::chat_effort::standard_max_level`] cannot
+/// know the model. The user's own declaration is the only evidence that `max`
+/// selects something above `high`; without it the picker hid `Max` and the wire
+/// carried `high` for a model that accepts `xhigh`.
+pub fn model_declares_effort_above_high(model: &str, kind: ProviderKind) -> bool {
+    let gates = ThinkingGates::from_env();
+    gates.capability(model, kind, "xhigh_effort") == Some(true)
+        || gates.capability(model, kind, "max_effort") == Some(true)
+}
+
 /// The UI-side twin of [`supports_max_effort`]. `ModelRuntime::effort_caps`
 /// uses this so the picker cannot offer a `Max` level that
 /// [`applied_effort`] would silently downgrade on the wire.
@@ -1312,7 +1381,8 @@ pub fn max_effort_reaches_the_wire(model: &str, kind: ProviderKind, base_url: &s
         // picker from hiding a level on a settings typo.
         .unwrap_or_default();
     if standard {
-        return super::chat_effort::standard_max_level(kind, host, model).is_some();
+        return super::chat_effort::standard_max_level(kind, host, model).is_some()
+            || model_declares_effort_above_high(model, kind);
     }
     !switch_only
         && kind != ProviderKind::Gemini

@@ -1146,7 +1146,14 @@ pub fn read_local_team_memory(
     max_file_size_bytes: u64,
 ) -> LocalTeamMemory {
     let mut result = LocalTeamMemory::default();
-    walk_team_dir(team_dir, team_dir, max_file_size_bytes, &mut result);
+    let real_root = std::fs::canonicalize(team_dir).unwrap_or_else(|_| team_dir.to_path_buf());
+    walk_team_dir(
+        team_dir,
+        &real_root,
+        team_dir,
+        max_file_size_bytes,
+        &mut result,
+    );
 
     // Truncate only after a cap was LEARNED from a structured 413 — the server's
     // per-org cap is GrowthBook-tunable, so any compile-time default would
@@ -1167,7 +1174,24 @@ pub fn read_local_team_memory(
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-fn walk_team_dir(root: &Path, dir: &Path, max_file_size_bytes: u64, result: &mut LocalTeamMemory) {
+fn is_link_like(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    false
+}
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+fn walk_team_dir(
+    root: &Path,
+    real_root: &Path,
+    dir: &Path,
+    max_file_size_bytes: u64,
+    result: &mut LocalTeamMemory,
+) {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         // `ENOENT`/`EACCES`/`EPERM` were swallowed by legacy's walkDir
         // (`index.ts:624-632`); every other errno propagated. A walk that cannot
@@ -1181,14 +1205,34 @@ fn walk_team_dir(root: &Path, dir: &Path, max_file_size_bytes: u64, result: &mut
         .collect();
     children.sort();
     for path in children {
+        // `read_dir` returns entries, not containment proofs. A symlink inside
+        // team memory can point at any file the user can read; following it
+        // would upload that file under an innocent-looking key. Refuse links
+        // outright, then require the resolved target (which also resolves a
+        // Windows junction) to stay beneath the canonical team root.
+        if is_link_like(&path) {
+            continue;
+        }
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
         if metadata.is_dir() {
-            walk_team_dir(root, &path, max_file_size_bytes, result);
+            let Ok(real) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !is_within(&real, real_root, false) {
+                continue;
+            }
+            walk_team_dir(root, real_root, &path, max_file_size_bytes, result);
             continue;
         }
         if !metadata.is_file() {
+            continue;
+        }
+        let Ok(real) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !is_within(&real, real_root, false) {
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else {
@@ -3255,6 +3299,39 @@ mod tests {
         assert_eq!(
             read.entries.keys().cloned().collect::<Vec<_>>(),
             vec!["nested/deep/notes.md".to_owned(), "top.md".to_owned()]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_walk_does_not_follow_junctions_outside_team_memory() {
+        let team = team_dir();
+        let outside = tempfile::tempdir().expect("outside fixture");
+        std::fs::write(outside.path().join("private.md"), "outside content").unwrap();
+        std::fs::write(team.path().join("MEMORY.md"), "inside content").unwrap();
+        let link = team.path().join("escape");
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .output()
+            .expect("junction fixture command runs");
+        assert!(
+            output.status.success(),
+            "junction fixture creation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let read = read_local_team_memory(team.path(), None, MAX_FILE_SIZE_BYTES);
+        assert!(
+            read.entries.contains_key("MEMORY.md"),
+            "regular team files still upload: {:?}",
+            read.entries.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !read.entries.keys().any(|key| key.starts_with("escape/")),
+            "a junction escaped the team directory: {:?}",
+            read.entries.keys().collect::<Vec<_>>()
         );
     }
 

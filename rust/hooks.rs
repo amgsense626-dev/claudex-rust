@@ -891,7 +891,7 @@ pub fn hook_env_file_path_in(
     index: usize,
 ) -> Option<PathBuf> {
     let name = hook_env_file_name(event, index)?;
-    if session_id.is_empty() || session_id.contains(['/', '\\']) {
+    if !is_safe_session_env_segment(session_id) {
         return None;
     }
     let directory = config_home.join("session-env").join(session_id);
@@ -917,10 +917,32 @@ pub fn hook_env_file_path(session_id: &str, event: HookEvent, index: usize) -> O
 /// ([`hook_env_file_path_in`]) already creates it before handing a hook a path
 /// to write into. `None` for a session id that cannot be one path segment.
 pub fn session_env_dir_path_in(config_home: &Path, session_id: &str) -> Option<PathBuf> {
-    if session_id.is_empty() || session_id.contains(['/', '\\']) {
+    if !is_safe_session_env_segment(session_id) {
         return None;
     }
     Some(config_home.join("session-env").join(session_id))
+}
+
+/// A session id is used as one directory name here. Reject everything that is
+/// not in the same safe alphabet the session store requires, including `.`,
+/// `..`, drive/ADS spellings, separators, and Windows device names. The old
+/// check only rejected `/` and `\`, so `..` escaped the `session-env` directory
+/// and `CON` could resolve to a device.
+fn is_safe_session_env_segment(session_id: &str) -> bool {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || !session_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return false;
+    }
+    let stem = session_id.to_ascii_uppercase();
+    !(matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|digit| digit.len() == 1 && matches!(digit.as_bytes()[0], b'1'..=b'9')))
 }
 
 /// Legacy `HOOK_ENV_REGEX` (`src/utils/sessionEnvironment.ts:152-153`): exactly
@@ -3676,11 +3698,30 @@ fn effective_timeout(command: &HookCommand, context: &HookContext<'_>) -> Durati
 const HOOK_SECRET_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_CUSTOM_HEADERS",
     "ANTHROPIC_FOUNDRY_API_KEY",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_RUNTIME_URL",
+    "ALL_INPUTS",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AZURE_CLIENT_CERTIFICATE_PATH",
+    "AZURE_CLIENT_SECRET",
     "CODENESS_API_KEY",
     "CODENESS_VERTEX_ACCESS_TOKEN",
+    "DOCKER_AUTH_CONFIG",
     "DOGE_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
     "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -3690,9 +3731,71 @@ const HOOK_SECRET_ENV_VARS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN_URL",
 ];
 
+/// Whether an inherited environment variable names or carries a credential.
+///
+/// The explicit list covers names that do not contain a credential-looking
+/// word (`ANTHROPIC_CUSTOM_HEADERS`, `ALL_INPUTS`); the token rules make the
+/// scrub fail closed for future providers and cloud SDKs. An `INPUT_` prefix
+/// is a GitHub Actions convention that duplicates every `with:` input.
+fn is_hook_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let normalized = upper.strip_prefix("INPUT_").unwrap_or(&upper);
+    if HOOK_SECRET_ENV_VARS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(normalized))
+    {
+        return true;
+    }
+    let parts: Vec<&str> = normalized
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| {
+        matches!(
+            *part,
+            "TOKEN"
+                | "SECRET"
+                | "SECRETS"
+                | "PASSWORD"
+                | "PASSWD"
+                | "PASSPHRASE"
+                | "APIKEY"
+                | "ACCESSKEY"
+                | "PRIVATEKEY"
+                | "SECRETKEY"
+                | "SIGNINGKEY"
+                | "ENCRYPTIONKEY"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+                | "AUTHORIZATION"
+                | "BEARER"
+                | "COOKIE"
+                | "COOKIES"
+        )
+    }) {
+        return true;
+    }
+    parts.windows(2).any(|pair| {
+        matches!(
+            pair,
+            ["API", "KEY"]
+                | ["ACCESS", "KEY"]
+                | ["PRIVATE", "KEY"]
+                | ["SIGNING", "KEY"]
+                | ["ENCRYPTION", "KEY"]
+                | ["CLIENT", "SECRET"]
+                | ["CLIENT", "CERTIFICATE"]
+        )
+    }) || ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"]
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
+}
+
 fn scrub_hook_environment(command: &mut Command) {
-    for name in HOOK_SECRET_ENV_VARS {
-        command.env_remove(name);
+    for (name, _) in std::env::vars_os() {
+        if is_hook_secret_env_name(&name.to_string_lossy()) {
+            command.env_remove(&name);
+        }
     }
 }
 
@@ -10041,14 +10144,22 @@ mod tests {
             hook_env_file_path_in(home.path(), "session-1", HookEvent::PreToolUse, 0),
             None
         );
-        // A session id that is not a single path segment is rejected.
-        assert_eq!(
-            hook_env_file_path_in(home.path(), "a/b", HookEvent::SessionStart, 0),
-            None
-        );
-        assert_eq!(
-            hook_env_file_path_in(home.path(), "", HookEvent::SessionStart, 0),
-            None
+        // A session id that is not a single safe path segment is rejected.
+        for unsafe_id in ["a/b", "a\\b", "", ".", "..", "a:b", "CON", "LPT1"] {
+            assert_eq!(
+                hook_env_file_path_in(home.path(), unsafe_id, HookEvent::SessionStart, 0),
+                None,
+                "{unsafe_id:?} must not name an env-file directory"
+            );
+            assert_eq!(
+                session_env_dir_path_in(home.path(), unsafe_id),
+                None,
+                "{unsafe_id:?} must not name a session-env directory"
+            );
+        }
+        assert!(
+            session_env_dir_path_in(home.path(), "session_1")
+                .is_some_and(|path| path == home.path().join("session-env").join("session_1"))
         );
     }
 
@@ -13079,21 +13190,77 @@ hook stderr text"
     }
 
     #[test]
-    fn command_hooks_do_not_inherit_model_credentials() {
+    fn hook_env_secret_name_detection_covers_providers_and_actions_inputs() {
+        for secret in [
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "GH_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN",
+            "NPM_TOKEN",
+            "AZURE_CLIENT_SECRET",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "SSH_SIGNING_KEY",
+            "INPUT_OPENAI_API_KEY",
+            "INPUT_AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(is_hook_secret_env_name(secret), "{secret} must be scrubbed");
+        }
+        for public in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "CLAUDE_PROJECT_DIR",
+            "CLAUDE_ENV_FILE",
+            "TOKENIZERS_PARALLELISM",
+            "MAX_TOKENS",
+            "GIT_AUTHOR_NAME",
+        ] {
+            assert!(
+                !is_hook_secret_env_name(public),
+                "{public} is not a credential"
+            );
+        }
+    }
+
+    #[test]
+    fn command_hooks_do_not_inherit_credential_environment_variables() {
         if !cfg!(windows) {
             return;
         }
         let _env = crate::test_support::process_env_guard();
-        let previous = std::env::var_os("ANTHROPIC_API_KEY");
+        let fixtures = [
+            ("ANTHROPIC_API_KEY", "fixture-anthropic"),
+            ("OPENROUTER_API_KEY", "fixture-openrouter"),
+            ("AWS_SECRET_ACCESS_KEY", "fixture-aws"),
+            ("GH_TOKEN", "fixture-github"),
+            ("INPUT_OPENAI_API_KEY", "fixture-actions-input"),
+            ("TOKENIZERS_PARALLELISM", "false"),
+        ];
+        let previous: Vec<_> = fixtures
+            .iter()
+            .map(|(name, _)| (*name, std::env::var_os(name)))
+            .collect();
         // SAFETY: the shared process-environment lock serialises this mutation.
-        unsafe { std::env::set_var("ANTHROPIC_API_KEY", "fixture-secret-not-real") };
+        for (name, value) in fixtures {
+            unsafe { std::env::set_var(name, value) };
+        }
         let hooks = ProcessHooks::new().with_command(
             HookEvent::PreToolUse,
             HookCommand::new(
                 "cmd",
                 [
                     "/c".to_owned(),
-                    "if defined ANTHROPIC_API_KEY (echo LEAK) else (echo CLEAN)".to_owned(),
+                    "if defined ANTHROPIC_API_KEY (echo LEAK-ANTHROPIC) \
+                     else if defined OPENROUTER_API_KEY (echo LEAK-OPENROUTER) \
+                     else if defined AWS_SECRET_ACCESS_KEY (echo LEAK-AWS) \
+                     else if defined GH_TOKEN (echo LEAK-GITHUB) \
+                     else if defined INPUT_OPENAI_API_KEY (echo LEAK-INPUT) \
+                     else if not defined TOKENIZERS_PARALLELISM (echo MISSING-PUBLIC) \
+                     else (echo CLEAN)"
+                        .to_owned(),
                 ],
             )
             .timeout(Duration::from_secs(30)),
@@ -13107,17 +13274,19 @@ hook stderr text"
             },
         );
         // SAFETY: same lock as above, and the guard restores process state.
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("ANTHROPIC_API_KEY", value),
-                None => std::env::remove_var("ANTHROPIC_API_KEY"),
+        for (name, value) in previous {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
             }
         }
         let result = result.expect("the hook itself succeeds");
         assert_eq!(
             result.stdout.as_deref().unwrap_or_default().trim(),
             "CLEAN",
-            "the child must not see the model credential"
+            "the child must not see any inherited credential, but public env stays visible"
         );
     }
 

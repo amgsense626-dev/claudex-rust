@@ -449,7 +449,15 @@ pub const IMAGE_MAX_TOKEN_SIZE: i64 = 2000;
 /// estimate to 6 tokens, whereas 7 code points would give 3. Measured at
 /// oracle-discriminators.json `utf16VsCodepoints`.
 fn utf16_length(text: &str) -> usize {
-    text.encode_utf16().count()
+    // `String.prototype.length` is the UTF-16 code-unit count. For ASCII that
+    // is exactly the byte length, and `is_ascii` is vectorized by the standard
+    // library; the mixed-script fallback stays on `encode_utf16`, which is
+    // faster than a hand-written UTF-8 lead-byte scan for non-ASCII text.
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
 }
 
 /// `roughTokenCountEstimation` (tokenEstimation.ts:203):
@@ -462,7 +470,7 @@ pub fn rough_token_count_estimation(content: &str, bytes_per_token: i64) -> i64 
 }
 
 /// The shared integer form for callers that already know the UTF-16 length.
-fn rough_token_count_utf16_units(units: usize, bytes_per_token: i64) -> i64 {
+pub(crate) fn rough_token_count_utf16_units(units: usize, bytes_per_token: i64) -> i64 {
     let v = units as i128;
     let b = bytes_per_token.max(1) as i128;
     ((2 * v + b) / (2 * b)) as i64
@@ -1936,6 +1944,9 @@ pub fn is_auto_compact_enabled_for_process() -> bool {
 /// as 200k no matter what the user configured. The `[<n>]`/`[<n>k]`/`[<n>m]`
 /// suffix remains the per-model spelling of the same declaration.
 pub fn model_context_window(model: &str) -> i64 {
+    // (`CLAUDE_CODE_AUTO_COMPACT_WINDOW` is read in the unknown-id fallback
+    // below; it is a clamp for known models and a declaration for unknown
+    // ones.)
     // The declaration raises the window; it cannot hide a model's published
     // one. Hosts and stale global profiles commonly export the conservative
     // `200000` default, and treating that as authoritative is exactly the
@@ -1954,7 +1965,7 @@ pub fn model_context_window(model: &str) -> i64 {
     // gateway id like `scnet/SCNet-Max` is an opaque deployment whose real
     // window only its `/models` row knows. The suffix is the user's own
     // per-model spelling and comes first.
-    let published = if is_env_truthy(disable_1m.as_deref()) {
+    let known_published = if is_env_truthy(disable_1m.as_deref()) {
         None
     } else {
         crate::model_tiers::context_suffix_tokens(model)
@@ -1964,13 +1975,34 @@ pub fn model_context_window(model: &str) -> i64 {
         crate::deployment_limits::context_window_for(None, model)
             .and_then(|tokens| i64::try_from(tokens).ok())
     })
-    .unwrap_or_else(|| {
-        // Provider-agnostic: the caller only has a model id, and the table
-        // knows which scope owns it. Querying the Anthropic scope alone made
-        // every OpenAI model read the 200k default instead of its window.
+    // Provider-agnostic: the caller only has a model id, and the table knows
+    // which scope owns it. Querying the Anthropic scope alone made every
+    // OpenAI model read the 200k default instead of its window.
+    //
+    // `lookup_any_known` (not `lookup_any`) is deliberate: the latter also
+    // matches ids the table does not ship and returns the conservative default
+    // descriptor, which would hide the "the deployment is unknown, so trust the
+    // user's declaration" branch below.
+    .or_else(|| {
         crate::model_catalog::catalog()
-            .lookup_any(model)
-            .context_window as i64
+            .lookup_any_known(model)
+            .map(|descriptor| descriptor.context_window as i64)
+    });
+    let published = known_published.unwrap_or_else(|| {
+        // Nothing published this id: no suffix, no `/models` row and no
+        // catalogue entry. A gateway deployment (`raccoon/…`, `scnet/…`) lands
+        // here, and the 200k conservative default then made the footer, the
+        // context panel and auto-compact all believe a 1M deployment had a
+        // fifth of its real room — the exact "reads 200k, the model is 1M"
+        // defect. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is the one number such a
+        // user already writes down; for an otherwise unknown id it is the only
+        // evidence of the real window, so it becomes the capacity instead of a
+        // silent clamp over a guessed default.
+        auto_compact_declared_window().unwrap_or_else(|| {
+            crate::model_catalog::catalog()
+                .lookup_any(model)
+                .context_window as i64
+        })
     });
     match declared {
         // `200000` is the conservative default that hosts and stale global
@@ -1983,6 +2015,22 @@ pub fn model_context_window(model: &str) -> i64 {
         Some(declared) => declared,
         None => published,
     }
+}
+
+/// The user's declared working window, used only when nothing else knows the
+/// model.
+///
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is documented as a clamp on the compaction
+/// budget, and that is how known models use it. For an id neither the
+/// catalogue nor a deployment `/models` row describes, the same variable is the
+/// only number the user can give the CLI at all, so it doubles as the
+/// declaration of the deployment's real capacity. It never raises a model the
+/// catalogue or a deployment already described — those paths win first.
+fn auto_compact_declared_window() -> Option<i64> {
+    std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+        .ok()
+        .and_then(|raw| js_parse_int_radix10(&raw))
+        .filter(|value| *value > 0)
 }
 
 /// `getModelMaxOutputTokens` (`src/utils/context.ts:197-258`): the model's
@@ -6041,12 +6089,38 @@ mod tests {
         }
     }
 
+    /// A gateway deployment the catalogue cannot know. The user writes the real
+    /// window once (`CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000`); before this the
+    /// CLI read the 200k conservative default, so the footer said
+    /// `Context 0/200000` and compact fired at 167k on a 1M model.
+    #[test]
+    fn an_unknown_deployment_takes_its_window_from_the_declared_override() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "0"),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000"),
+        ]);
+        // The exact id from the bug report: a provider-qualified gateway model
+        // that no catalogue row carries and no `/models` probe has resolved.
+        assert_eq!(
+            model_context_window("raccoon/sn-deepseek-v4-1-flash-1017"),
+            1_000_000
+        );
+        assert_eq!(model_context_window("scnet/SCNet-Max"), 1_000_000);
+        // The declaration must not inflate a model the catalogue already knows.
+        assert_eq!(model_context_window("claude-sonnet-4-5"), 200_000);
+        assert_eq!(model_context_window("gpt-5"), 400_000);
+        // A per-model suffix still outranks the process-wide declaration.
+        assert_eq!(model_context_window("gateway/deploy[128k]"), 128_000);
+    }
+
     #[test]
     fn runtime_helpers_estimate_rich_messages_and_apply_time_based_microcompact() {
         // The window assertions below read the process environment; serialise
         // with the other env-mutating tests instead of observing their values.
         let _env = crate::env_guard::EnvGuard::set_multiple(&[
             ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
             ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "0"),
         ]);
         assert!(is_auto_compact_enabled(None, None, None));

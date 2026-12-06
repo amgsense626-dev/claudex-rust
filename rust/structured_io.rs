@@ -1821,7 +1821,7 @@ pub fn ndjson_safe_stringify(value: &Value) -> String {
 /// work on the raw spelling. Schemes and hosts are lowercased and a malformed
 /// authority/port is an [`RemoteIoError::InvalidUrl`], like the `URL`
 /// constructor's `TypeError`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemoteUrl {
     scheme: String,
     host: String,
@@ -1831,10 +1831,47 @@ pub struct RemoteUrl {
     fragment: Option<String>,
 }
 
+impl fmt::Debug for RemoteUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Query strings and fragments are where session ingress URLs carry
+        // bearer capabilities. Lookups (`query()`, `href()`) must retain them
+        // for the transport, but diagnostics never need the secret.
+        f.debug_struct("RemoteUrl")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+/// Reduce a URL to the part that is safe to echo in a user-facing error.
+///
+/// Session ingress URLs may carry a token in the query, a fragment, or
+/// `user:password@` authority. A malformed URL cannot be parsed structurally,
+/// so strip the query/fragment textually and remove any authority user-info
+/// before returning it. The original spelling is never echoed.
+fn redact_url_for_error(raw: &str) -> String {
+    let without_query = raw.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        return if without_query.is_empty() {
+            "<redacted-url>".to_owned()
+        } else {
+            without_query.to_owned()
+        };
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{}", &rest[authority_end..])
+}
+
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl RemoteUrl {
     pub fn parse(raw: &str) -> Result<Self, RemoteIoError> {
-        let invalid = || RemoteIoError::InvalidUrl(raw.to_string());
+        let invalid = || RemoteIoError::InvalidUrl(redact_url_for_error(raw));
         let (scheme, rest) = raw.split_once("://").ok_or_else(invalid)?;
         if scheme.is_empty() {
             return Err(invalid());
@@ -2301,7 +2338,8 @@ pub trait RemoteTransportFactory {
 /// RemoteIO's construction failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteIoError {
-    /// `new URL(...)` rejected the input (`remoteIO.ts:52`).
+    /// `new URL(...)` rejected the input (`remoteIO.ts:52`). The payload is
+    /// already redacted: no query, fragment, or authority user-info survives.
     InvalidUrl(String),
     /// `Unsupported protocol: <scheme>:` (`transportUtils.ts:50`).
     UnsupportedProtocol(String),
@@ -5519,6 +5557,45 @@ mod tests {
                 "{raw} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn remote_url_errors_and_debug_output_never_echo_credentials() {
+        // A malformed authority forces the InvalidUrl arm while the raw input
+        // still carries both a query token and URL user-info.
+        let raw = "wss://alice:password@:443/session?token=query-secret#fragment-secret";
+        let error = RemoteUrl::parse(raw).expect_err("empty host is invalid");
+        let rendered = format!("{error} {error:?}");
+        for secret in ["alice", "password", "query-secret", "fragment-secret"] {
+            assert!(
+                !rendered.contains(secret),
+                "credential {secret:?} escaped in {rendered}"
+            );
+        }
+
+        // Debug output on a successfully parsed URL is a diagnostics surface;
+        // it must omit the query/fragment while href() keeps them for I/O.
+        let url = RemoteUrl::parse("wss://api.example.test/s?token=debug-secret#frag-secret")
+            .expect("url parses");
+        let debug = format!("{url:?}");
+        assert!(!debug.contains("debug-secret"), "{debug}");
+        assert!(!debug.contains("frag-secret"), "{debug}");
+        assert!(debug.contains("api.example.test"), "{debug}");
+        assert!(url.href().contains("token=debug-secret"));
+    }
+
+    #[test]
+    fn transport_selection_debug_redacts_url_and_header_credentials() {
+        let url = RemoteUrl::parse("wss://api.example.test/s?token=url-secret").unwrap();
+        let env: Arc<dyn RemoteIoEnvironment> =
+            Arc::new(TestEnv::with_token(Some("header-secret")));
+        let selection =
+            select_transport(&url, env, Some("session-1".to_owned())).expect("websocket selection");
+        let debug = format!("{selection:?}");
+        assert!(!debug.contains("url-secret"), "{debug}");
+        assert!(!debug.contains("header-secret"), "{debug}");
+        assert!(debug.contains("api.example.test"), "{debug}");
+        assert!(debug.contains("Authorization"), "{debug}");
     }
 
     #[test]

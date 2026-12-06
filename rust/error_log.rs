@@ -60,7 +60,7 @@ const ROTATION_RENAME_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// Identifier fragment matching a credential-bearing key, optionally prefixed
 /// (`CLAUDE_CODE_OAUTH_TOKEN`, `x-api-key`, ...). Kept textual so the same
 /// scrubber works for JSON, `key=value` env dumps and header lines.
-const SENSITIVE_KEY_FRAGMENT: &str = r"(?:[a-z0-9]+[_-])*(?:access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|auth[_-]?token|api[_-]?token|bearer[_-]?token|token|api[_-]?key|apikey|client[_-]?secret|secret|password|cookie|authorization|set-cookie)";
+const SENSITIVE_KEY_FRAGMENT: &str = r"(?:[a-z0-9]+[_-])*(?:access[_-]?key(?:[_-]?id)?|secret[_-]?access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|session[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|auth[_-]?token|api[_-]?token|bearer[_-]?token|token|api[_-]?key|apikey|client[_-]?secret|credentials?|secret|password|passwd|cookie|authorization|signature|sig|set-cookie)";
 
 /// `Authorization: Bearer …` / `Basic …`. Without this the assignment rule
 /// below would redact only the scheme word and leave the credential after it.
@@ -255,6 +255,38 @@ fn key_is_credential(key: &str) -> bool {
         .chars()
         .filter(|character| character.is_ascii_alphanumeric())
         .collect();
+    let parts: Vec<&str> = key.split('_').filter(|part| !part.is_empty()).collect();
+    if parts.iter().any(|part| {
+        matches!(
+            *part,
+            "token"
+                | "secret"
+                | "secrets"
+                | "password"
+                | "passwd"
+                | "passphrase"
+                | "credential"
+                | "credentials"
+                | "cookie"
+                | "authorization"
+                | "signature"
+                | "sig"
+        )
+    }) || parts.windows(2).any(|pair| {
+        matches!(
+            pair,
+            ["api", "key"]
+                | ["access", "key"]
+                | ["private", "key"]
+                | ["secret", "key"]
+                | ["signing", "key"]
+                | ["encryption", "key"]
+                | ["client", "secret"]
+                | ["client", "certificate"]
+        )
+    }) {
+        return true;
+    }
     [
         "access_token",
         "refresh_token",
@@ -274,6 +306,9 @@ fn key_is_credential(key: &str) -> bool {
         "authorization",
         "set_cookie",
         "credential",
+        "credentials",
+        "signature",
+        "sig",
         "private_key",
     ]
     .iter()
@@ -408,7 +443,9 @@ fn push_entry(state: &mut ErrorLogState, error: &str) {
     }
     state.next_seq += 1;
     state.entries.push_back(ErrorLogEntry {
-        error: redact_for_log(error),
+        // The `/logs` panel reads this ring and must keep the provider's exact
+        // message. Redaction happens only at the queue/sink boundary below.
+        error: error.to_owned(),
         timestamp: now_iso(),
         seq: state.next_seq,
     });
@@ -417,6 +454,7 @@ fn push_entry(state: &mut ErrorLogState, error: &str) {
 /// `logError` (`log.ts:175-207`): append to the ring and forward to the sink,
 /// or queue while no sink is attached.
 pub fn log_error(error: &str) {
+    let redacted = redact_for_log(error);
     let mut state = state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -425,16 +463,18 @@ pub fn log_error(error: &str) {
     // the ring, or attaches a sink must not deadlock against this mutex.
     let sink = state.sink.clone();
     if sink.is_none() {
-        enqueue_event(&mut state, QueuedErrorEvent::Error(error.to_owned()));
+        enqueue_event(&mut state, QueuedErrorEvent::Error(redacted.clone()));
     }
     drop(state);
     if let Some(sink) = sink {
-        sink.log_error(error);
+        sink.log_error(&redacted);
     }
 }
 
 /// `logMCPError` (`log.ts:296-311`).
 pub fn log_mcp_error(server_name: &str, error: &str) {
+    let server_name = redact_for_log(server_name);
+    let error = redact_for_log(error);
     let mut state = state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -442,17 +482,19 @@ pub fn log_mcp_error(server_name: &str, error: &str) {
     if sink.is_none() {
         enqueue_event(
             &mut state,
-            QueuedErrorEvent::McpError(server_name.to_owned(), error.to_owned()),
+            QueuedErrorEvent::McpError(server_name.clone(), error.clone()),
         );
     }
     drop(state);
     if let Some(sink) = sink {
-        sink.log_mcp_error(server_name, error);
+        sink.log_mcp_error(&server_name, &error);
     }
 }
 
 /// `logMCPDebug` (`log.ts:313-326`).
 pub fn log_mcp_debug(server_name: &str, message: &str) {
+    let server_name = redact_for_log(server_name);
+    let message = redact_for_log(message);
     let mut state = state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -460,12 +502,12 @@ pub fn log_mcp_debug(server_name: &str, message: &str) {
     if sink.is_none() {
         enqueue_event(
             &mut state,
-            QueuedErrorEvent::McpDebug(server_name.to_owned(), message.to_owned()),
+            QueuedErrorEvent::McpDebug(server_name.clone(), message.clone()),
         );
     }
     drop(state);
     if let Some(sink) = sink {
-        sink.log_mcp_debug(server_name, message);
+        sink.log_mcp_debug(&server_name, &message);
     }
 }
 
@@ -1278,6 +1320,45 @@ mod tests {
     }
 
     #[test]
+    fn credential_redaction_scrubs_cloud_access_keys_and_signed_url_fields() {
+        let input = "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE \
+                     AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY \
+                     X-Amz-Signature=deadbeefcafebabe sig=query-signature";
+        let redacted = redact_for_log(input);
+        for secret in [
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "deadbeefcafebabe",
+            "query-signature",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked in {redacted}");
+        }
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+    }
+
+    #[test]
+    fn structured_json_redaction_covers_cloud_and_signature_keys() {
+        let redacted = redact_json_for_log(&json!({
+            "aws_access_key_id": "AKIAIOSFODNN7EXAMPLE",
+            "aws_secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "x-amz-signature": "deadbeefcafebabe",
+            "signature": "signature-value",
+            "credential": "credential-value",
+            "safe": "keep",
+        }));
+        for key in [
+            "aws_access_key_id",
+            "aws_secret_access_key",
+            "x-amz-signature",
+            "signature",
+            "credential",
+        ] {
+            assert_eq!(redacted[key], "[REDACTED]", "{key}: {redacted}");
+        }
+        assert_eq!(redacted["safe"], "keep");
+    }
+
+    #[test]
     fn credential_redaction_scrubs_jwts_and_private_key_blocks() {
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlLXNlY3JldA";
         let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEsecret\n-----END RSA PRIVATE KEY-----";
@@ -1288,8 +1369,8 @@ mod tests {
         assert!(redacted.contains("[REDACTED_PRIVATE_KEY]"), "{redacted}");
     }
 
-    /// The on-disk sink redacts before serializing; the in-memory ring is left
-    /// untouched so the UI keeps the provider's exact message.
+    /// The file sink scrubs direct writes too, so calling it without going
+    /// through `log_error` cannot bypass the sink-boundary redaction.
     #[test]
     fn the_file_sink_redacts_credentials_before_writing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1302,6 +1383,48 @@ mod tests {
         assert!(!written.contains("another-secret"), "{written}");
         assert!(written.contains("[REDACTED]"), "{written}");
         assert!(written.contains("retrying"), "{written}");
+    }
+
+    #[test]
+    fn sinks_and_the_pre_sink_queue_receive_only_redacted_errors() {
+        let _guard = fresh_state();
+        // Queued before a sink exists: the attach replay must not carry raw
+        // credentials either.
+        let queued =
+            "queued password=hunter2 AWS_SECRET_ACCESS_KEY=cloud-secret at C:\\Users\\alice\\repo";
+        log_error(queued);
+        let sink = Arc::new(RecordingSink::default());
+        attach_error_log_sink(sink.clone());
+        log_error("live Authorization: Bearer super-secret-token");
+        log_mcp_error("server?token=server-secret", "refresh_token=another-secret");
+        log_mcp_debug("server", "api_key=debug-secret");
+
+        assert_eq!(
+            in_memory_errors().first().map(|entry| entry.error.as_str()),
+            Some(queued),
+            "the /logs panel keeps the provider's exact text"
+        );
+        let delivered = {
+            let mut all = sink.errors.lock().unwrap().clone();
+            all.extend(sink.mcp.lock().unwrap().iter().cloned());
+            all.join("\n")
+        };
+        for secret in [
+            "hunter2",
+            "cloud-secret",
+            "alice",
+            "super-secret-token",
+            "server-secret",
+            "another-secret",
+            "debug-secret",
+        ] {
+            assert!(
+                !delivered.contains(secret),
+                "sink saw {secret:?}: {delivered}"
+            );
+        }
+        assert!(delivered.contains("[REDACTED]"), "{delivered}");
+        assert!(delivered.contains("[REDACTED_PATH]"), "{delivered}");
     }
 
     #[test]
@@ -1337,16 +1460,16 @@ mod tests {
     }
 
     #[test]
-    fn the_in_memory_ring_never_keeps_credentials_or_paths() {
+    fn the_in_memory_ring_keeps_the_provider_message_raw_for_the_logs_panel() {
         let _guard = fresh_state();
-        log_error(
-            "failed in C:\\Users\\alice\\repo with Authorization: Bearer sk-ant-abcdefghijklmnop",
-        );
+        let raw =
+            "failed in C:\\Users\\alice\\repo with Authorization: Bearer sk-ant-abcdefghijklmnop";
+        log_error(raw);
         let entry = in_memory_errors().pop().unwrap();
-        assert!(!entry.error.contains("alice"), "{}", entry.error);
-        assert!(!entry.error.contains("abcdefghijklmnop"), "{}", entry.error);
-        assert!(entry.error.contains("[REDACTED_PATH]"), "{}", entry.error);
-        assert!(entry.error.contains("[REDACTED]"), "{}", entry.error);
+        assert_eq!(
+            entry.error, raw,
+            "the UI must see the provider's exact text"
+        );
     }
 
     #[test]

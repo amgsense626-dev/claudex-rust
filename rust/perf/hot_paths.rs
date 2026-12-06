@@ -18,10 +18,20 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use crate::api::{ContentBlock, RichMessage};
-use crate::attachments::{FileState, FileStateCache, TurnMessage, collect_recent_successful_tools};
-use crate::compact::{EstimatorBlock, estimate_message_tokens};
+use crate::attachments::{
+    FileState, FileStateCache, ReminderEnv, TurnMessage, collect_recent_successful_tools,
+    get_task_reminder_attachments, get_todo_reminder_attachments, turn_messages_from_rich_history,
+};
+use crate::collapse_read_search::{
+    AssistantBody, AssistantContent, FrameCollapseEnv, Fullscreen, RenderableMessage,
+    collapse_read_search_groups,
+};
+use crate::compact::{EstimatorBlock, estimate_message_tokens, rough_token_count};
 use crate::context_breakdown::{
     BreakdownBlock, BreakdownMessage, MessageRole, approximate_message_breakdown,
+};
+use crate::streaming_tool_executor::{
+    Completion, InterruptBehavior, StreamingToolExecutor, ToolSpec,
 };
 use crate::tools::{ToolCall, ToolResult, tool_result_budget};
 
@@ -97,6 +107,16 @@ fn bench_token_estimation() {
             black_box(estimate_message_tokens(black_box(&messages))),
             expected
         );
+    });
+}
+
+#[test]
+fn bench_rough_token_count_ascii() {
+    let ascii = "x".repeat(1 << 20);
+    let expected = 1 << 18;
+    assert_eq!(rough_token_count(&ascii), expected);
+    measure("rough_token_count_ascii_1m", 50, || {
+        assert_eq!(black_box(rough_token_count(black_box(&ascii))), expected);
     });
 }
 
@@ -189,6 +209,161 @@ fn bench_attachment_recent_tool_scan() {
         black_box(collect_recent_successful_tools(
             black_box(&history),
             Some(last),
+        ));
+    });
+}
+
+#[test]
+fn bench_attachment_reminder_scans() {
+    let mut history = Vec::with_capacity(20_000);
+    for index in 0..20_000 {
+        history.push(TurnMessage::assistant_tool_use(
+            &format!("scan-{index}"),
+            "Read",
+        ));
+    }
+    let env = ReminderEnv {
+        has_todo_write: true,
+        has_task_update: true,
+        todo_v2_enabled: true,
+        ..ReminderEnv::default()
+    };
+    let todos = serde_json::Value::Array(Vec::new());
+    let tasks: Vec<serde_json::Value> = Vec::new();
+    let todo = get_todo_reminder_attachments(&history, &env, &todos);
+    let task = get_task_reminder_attachments(&history, &env, &tasks);
+    assert_eq!(todo.len(), 1);
+    assert_eq!(task.len(), 1);
+    measure("attachment_reminder_scans_20k", 20, || {
+        black_box(get_todo_reminder_attachments(
+            black_box(&history),
+            black_box(&env),
+            black_box(&todos),
+        ));
+        black_box(get_task_reminder_attachments(
+            black_box(&history),
+            black_box(&env),
+            black_box(&tasks),
+        ));
+    });
+}
+
+#[test]
+fn bench_turn_history_conversion() {
+    let mut history = Vec::with_capacity(20_000);
+    for index in 0..10_000 {
+        history.push(RichMessage::user(format!("prompt {index}")));
+        history.push(RichMessage {
+            role: "assistant".to_owned(),
+            content: vec![
+                tool_use(
+                    format!("call-{index}"),
+                    "Read",
+                    serde_json::json!({"file_path": format!("/file-{index}.rs")}),
+                ),
+                tool_result(format!("call-{index}"), "ok"),
+            ],
+            is_meta: None,
+        });
+    }
+    let turns = turn_messages_from_rich_history(&history);
+    assert_eq!(turns.len(), history.len());
+    measure("turn_history_conversion_20k", 10, || {
+        black_box(turn_messages_from_rich_history(black_box(&history)));
+    });
+}
+
+#[test]
+fn bench_tool_pairing_wide_turn() {
+    const CALLS: usize = 4_000;
+    let mut history = Vec::with_capacity(2);
+    history.push(RichMessage {
+        role: "assistant".to_owned(),
+        content: (0..CALLS)
+            .map(|index| tool_use(format!("pair-{index}"), "Read", serde_json::json!({})))
+            .collect(),
+        is_meta: None,
+    });
+    history.push(RichMessage {
+        role: "user".to_owned(),
+        content: (0..CALLS)
+            .map(|index| tool_result(format!("pair-{index}"), "ok"))
+            .collect(),
+        is_meta: None,
+    });
+    let (repaired, repair) = crate::tool_pairing::ensure_tool_result_pairing(&history);
+    assert_eq!(repaired.len(), 2);
+    assert!(!repair.any());
+    measure("tool_pairing_4k_parallel", 10, || {
+        let (repaired, repair) =
+            crate::tool_pairing::ensure_tool_result_pairing(black_box(&history));
+        assert_eq!(repaired.len(), 2);
+        assert!(!repair.any());
+    });
+}
+
+#[test]
+fn bench_streaming_executor_add_and_drain() {
+    const TOOLS: usize = 2_000;
+    let spec = ToolSpec {
+        known: true,
+        concurrency_safe: true,
+        interrupt_behavior: InterruptBehavior::Block,
+    };
+    measure("streaming_executor_2k_add_start_drain", 5, || {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        for index in 0..TOOLS {
+            executor.add_tool(
+                ToolCall {
+                    id: format!("exec-{index}"),
+                    name: "Read".to_owned(),
+                    input: serde_json::json!({}),
+                },
+                spec,
+            );
+        }
+        for _ in 0..TOOLS {
+            let start = executor.start_ready_safe().expect("safe tool starts");
+            executor.complete(Completion::new(
+                start.id.clone(),
+                ToolResult::success(&start.id, "ok"),
+            ));
+        }
+        let drained = executor.finish();
+        assert_eq!(drained.len(), TOOLS);
+    });
+}
+
+#[test]
+fn bench_collapse_read_search_grouping() {
+    let messages: Vec<RenderableMessage> = (0..4_000)
+        .map(|index| RenderableMessage::Assistant {
+            uuid: format!("assistant-{index}"),
+            timestamp: serde_json::Value::Null,
+            message: AssistantBody {
+                content: vec![AssistantContent {
+                    r#type: "tool_use".to_owned(),
+                    id: format!("read-{index}"),
+                    name: "Read".to_owned(),
+                    input: serde_json::json!({"file_path": format!("/file-{index}.rs")}),
+                    text: String::new(),
+                }],
+            },
+        })
+        .collect();
+    let env = FrameCollapseEnv::default();
+    let outputs = collapse_read_search_groups(&messages, &env, Fullscreen(false));
+    assert_eq!(outputs.len(), 1);
+    assert!(matches!(
+        outputs.first(),
+        Some(crate::collapse_read_search::CollapseOutput::Group(group))
+            if group.messages.len() == messages.len()
+    ));
+    measure("collapse_read_search_4k", 10, || {
+        black_box(collapse_read_search_groups(
+            black_box(&messages),
+            black_box(&env),
+            Fullscreen(false),
         ));
     });
 }

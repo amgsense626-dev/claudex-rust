@@ -107,7 +107,7 @@
 use crate::tools::{ToolCall, ToolResult, is_parallel_batchable};
 use crate::tty::ToolProgressState;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -403,6 +403,11 @@ struct TrackedTool<A> {
 /// `StreamingToolExecutor` as a synchronous state machine.
 pub struct StreamingToolExecutor<A> {
     tools: Vec<TrackedTool<A>>,
+    /// Stable `tool_use_id -> tools` index. Slots are never removed, so the
+    /// index stays valid for the lifetime of the batch. This turns add,
+    /// completion and progress matching from a scan of every call into a
+    /// constant-time lookup.
+    tool_index: HashMap<String, usize>,
     discarded: bool,
     has_errored: bool,
     errored_tool_description: String,
@@ -419,6 +424,16 @@ pub struct StreamingToolExecutor<A> {
     /// The transcript description of the call that failed most recently, used
     /// by [`Self::synthetic_result`]'s sibling-error text.
     yielded_count: usize,
+    /// First slot that may still produce an update. Every earlier slot is
+    /// `Yielded`; `take_update` advances this so draining N results is O(N)
+    /// rather than rescanning the already-emitted prefix each time.
+    yield_cursor: usize,
+    /// First slot that may still be `Queued`. Starts advance this cursor for
+    /// the same reason, while leaving a blocked safe call in place.
+    start_cursor: usize,
+    /// Executing counts keep `can_execute` and `has_executing` O(1).
+    executing_total: usize,
+    executing_safe: usize,
     /// How many [`Self::add_tool`] calls were ignored because their `tool_use`
     /// id was already tracked (or empty). See `add_tool` for why an id may only
     /// own one slot.
@@ -437,6 +452,7 @@ impl<A> StreamingToolExecutor<A> {
         let (progress_tx, progress_rx) = mpsc::channel();
         Self {
             tools: Vec::new(),
+            tool_index: HashMap::new(),
             discarded: false,
             has_errored: false,
             errored_tool_description: String::new(),
@@ -447,6 +463,10 @@ impl<A> StreamingToolExecutor<A> {
             progress_rx,
             progress_throttle: Arc::new(Mutex::new(ToolProgressState::default())),
             yielded_count: 0,
+            yield_cursor: 0,
+            start_cursor: 0,
+            executing_total: 0,
+            executing_safe: 0,
             duplicate_adds: 0,
         }
     }
@@ -518,10 +538,12 @@ impl<A> StreamingToolExecutor<A> {
     /// with anything the model sent. [`Self::duplicate_adds`] counts both.
     pub fn add_tool(&mut self, call: ToolCall, spec: ToolSpec) {
         let abort = Arc::new(AtomicBool::new(false));
-        if call.id.trim().is_empty() || self.tools.iter().any(|tool| tool.id == call.id) {
+        if call.id.trim().is_empty() || self.tool_index.contains_key(&call.id) {
             self.duplicate_adds += 1;
             return;
         }
+        let slot = self.tools.len();
+        self.tool_index.insert(call.id.clone(), slot);
         if !spec.known {
             let result =
                 ToolResult::failure(&call.id, crate::tool_loop::unknown_tool_message(&call.name));
@@ -584,10 +606,8 @@ impl<A> StreamingToolExecutor<A> {
     /// yielded before results.
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn push_progress(&mut self, message: ProgressMessage) {
-        if let Some(tool) = self
-            .tools
-            .iter_mut()
-            .find(|tool| tool.id == message.tool_use_id)
+        if let Some(&slot) = self.tool_index.get(&message.tool_use_id)
+            && let Some(tool) = self.tools.get_mut(slot)
         {
             tool.pending_progress.push_back(message);
         }
@@ -682,10 +702,8 @@ impl<A> StreamingToolExecutor<A> {
     }
 
     fn apply_progress(&mut self, message: ProgressMessage) {
-        if let Some(tool) = self
-            .tools
-            .iter_mut()
-            .find(|tool| tool.id == message.tool_use_id)
+        if let Some(&slot) = self.tool_index.get(&message.tool_use_id)
+            && let Some(tool) = self.tools.get_mut(slot)
             && matches!(tool.status, ToolStatus::Queued | ToolStatus::Executing)
         {
             // A late tick from a worker that already reported its result must
@@ -741,7 +759,13 @@ impl<A> StreamingToolExecutor<A> {
 
     /// Legacy's `getCompletedResults()` (`:412-440`) as a one-item step.
     fn take_update(&mut self) -> Option<ExecutorMessage<A>> {
-        for tool in &mut self.tools {
+        while self.yield_cursor < self.tools.len()
+            && self.tools[self.yield_cursor].status == ToolStatus::Yielded
+        {
+            self.yield_cursor += 1;
+        }
+        for index in self.yield_cursor..self.tools.len() {
+            let tool = &mut self.tools[index];
             if let Some(progress) = tool.pending_progress.pop_front() {
                 return Some(ExecutorMessage::Progress(progress));
             }
@@ -768,6 +792,11 @@ impl<A> StreamingToolExecutor<A> {
                 break;
             }
         }
+        while self.yield_cursor < self.tools.len()
+            && self.tools[self.yield_cursor].status == ToolStatus::Yielded
+        {
+            self.yield_cursor += 1;
+        }
         None
     }
 
@@ -779,7 +808,12 @@ impl<A> StreamingToolExecutor<A> {
     /// [`Self::start_next`] with the mid-stream restriction: when `safe_only`,
     /// the first queued exclusive call stops the scan instead of starting.
     fn start_next_filtered(&mut self, safe_only: bool) -> StartOutcome {
-        let mut index = 0;
+        while self.start_cursor < self.tools.len()
+            && self.tools[self.start_cursor].status != ToolStatus::Queued
+        {
+            self.start_cursor += 1;
+        }
+        let mut index = self.start_cursor;
         while index < self.tools.len() {
             if !matches!(self.tools[index].status, ToolStatus::Queued) {
                 index += 1;
@@ -814,6 +848,10 @@ impl<A> StreamingToolExecutor<A> {
                 return StartOutcome::Synthetic;
             }
             self.tools[index].status = ToolStatus::Executing;
+            self.executing_total += 1;
+            if concurrency_safe {
+                self.executing_safe += 1;
+            }
             let abort = Arc::clone(&self.tools[index].abort);
             return StartOutcome::Started(ToolStart {
                 id,
@@ -826,22 +864,20 @@ impl<A> StreamingToolExecutor<A> {
     }
 
     fn can_execute(&self, concurrency_safe: bool) -> bool {
-        let mut executing = self
-            .tools
-            .iter()
-            .filter(|tool| tool.status == ToolStatus::Executing);
-        let Some(first) = executing.next() else {
-            return true;
-        };
-        concurrency_safe && first.concurrency_safe && executing.all(|tool| tool.concurrency_safe)
+        self.executing_total == 0
+            || (concurrency_safe && self.executing_total == self.executing_safe)
     }
 
     fn apply_completion(&mut self, completion: Completion<A>) {
-        let Some(index) = self.tools.iter().position(|tool| tool.id == completion.id) else {
+        let Some(&index) = self.tool_index.get(&completion.id) else {
             return;
         };
         if self.tools[index].status != ToolStatus::Executing {
             return;
+        }
+        self.executing_total = self.executing_total.saturating_sub(1);
+        if self.tools[index].concurrency_safe {
+            self.executing_safe = self.executing_safe.saturating_sub(1);
         }
         self.tools[index]
             .pending_progress
@@ -945,9 +981,9 @@ impl<A> StreamingToolExecutor<A> {
     /// The status of one call, by `tool_use` id.
     #[cfg_attr(not(test), allow(dead_code))] // asserted by this module's tests
     pub fn status(&self, id: &str) -> Option<ToolStatus> {
-        self.tools
-            .iter()
-            .find(|tool| tool.id == id)
+        self.tool_index
+            .get(id)
+            .and_then(|&slot| self.tools.get(slot))
             .map(|tool| tool.status)
     }
 
@@ -987,9 +1023,7 @@ impl<A> StreamingToolExecutor<A> {
     }
 
     fn has_executing(&self) -> bool {
-        self.tools
-            .iter()
-            .any(|tool| tool.status == ToolStatus::Executing)
+        self.executing_total > 0
     }
 }
 
@@ -1894,7 +1928,7 @@ mod tests {
         let slow = call(
             "slow",
             "Bash",
-            json!({"command":"ping -n 3 127.0.0.1 >/dev/null","description":"slow"}),
+            json!({"command":"powershell -NoProfile -Command \"Start-Sleep -Seconds 2\"","description":"slow"}),
         );
         let ticks = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&ticks);

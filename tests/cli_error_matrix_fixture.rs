@@ -331,6 +331,10 @@ fn rust_with_credentials(
         .env("CODENESS_API_KEY", "matrix-fixture-key")
         .env("CODENESS_BASE_URL", "http://127.0.0.1:9")
         .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+        // The compat/custom-endpoint route requires a model once it has a base
+        // URL. These cases pin error/pre-provider surfaces, so give the route a
+        // concrete id instead of stopping at model resolution first.
+        .env("ANTHROPIC_MODEL", "claude-sonnet-4-6")
         .env_remove("NODE_ENV")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
@@ -398,10 +402,6 @@ const SESSION_EXCLUSIVITY: &[(&[&str], &str)] = &[
         "Error: --continue and --resume cannot be combined\n",
     ),
     (
-        &["-p", "--fork-session", "hi"],
-        "Error: --fork-session requires --resume or --continue\n",
-    ),
-    (
         &["-p", "--session-id", "new", "--resume", "old", "hi"],
         "Error: --session-id with --resume or --continue requires --fork-session\n",
     ),
@@ -443,6 +443,21 @@ fn session_option_exclusivity_is_rejected_before_startup() {
             args.join(" ")
         );
     }
+}
+
+/// `--fork-session` is legacy's plain boolean and has no dependency check
+/// (`src/main.tsx:982`); the port removed its earlier Rust-only refusal. A row
+/// in [`SESSION_EXCLUSIVITY`] would re-bless that divergence, so this pins the
+/// current behaviour: parsing reaches startup instead of a validation error.
+#[test]
+fn fork_session_without_resume_is_not_rejected_by_validation() {
+    let output = rust(&["-p", "--fork-session", "hi"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        !stderr(&output).contains("--fork-session requires --resume or --continue"),
+        "the removed Rust-only refusal came back: {}",
+        stderr(&output)
+    );
 }
 
 /// §5 非交互 slash 拒绝: `/login` gated by `DISABLE_LOGIN_COMMAND`

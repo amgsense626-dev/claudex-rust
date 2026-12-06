@@ -1,4 +1,4 @@
-﻿//! Per-category context breakdown — the category math behind `/context`.
+//! Per-category context breakdown — the category math behind `/context`.
 //!
 //! Port of `src/utils/analyzeContext.ts` (1382 physical lines, 1259 non-blank).
 //! Legacy's `/context` panel builds a `ContextData` whose `categories` array
@@ -423,7 +423,30 @@ impl BreakdownBlock {
     }
 
     fn tokens(&self) -> i64 {
-        rough_tokens(&self.serialized())
+        // `serialized()` above is the public, byte-shaped helper used by tests
+        // and callers that need the JSON. The hot path only needs its length,
+        // so serialize borrowed fields straight into a UTF-16 counter: this
+        // avoids cloning every tool input/result and avoids materializing a
+        // second copy of a potentially multi-megabyte result just to divide
+        // its length by four.
+        let units = match self {
+            Self::ToolUse { id, name, input } => json_utf16_units(&ToolUseWire {
+                kind: "tool_use",
+                id,
+                name,
+                input,
+            }),
+            Self::ToolResult {
+                tool_use_id,
+                content,
+            } => json_utf16_units(&ToolResultWire {
+                kind: "tool_result",
+                tool_use_id: tool_use_id.as_deref(),
+                content: content.as_ref(),
+            }),
+            Self::Other(value) => json_utf16_units(value),
+        };
+        crate::compact::rough_token_count_utf16_units(units, 4)
     }
 
     /// `msg.attachment.type || 'unknown'` (`:846`).
@@ -437,6 +460,60 @@ impl BreakdownBlock {
             _ => None,
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct ToolUseWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    name: &'a str,
+    input: &'a Value,
+}
+
+#[derive(serde::Serialize)]
+struct ToolResultWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_use_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a Value>,
+}
+
+#[derive(Default)]
+struct Utf16CountingWriter {
+    units: usize,
+}
+
+impl std::io::Write for Utf16CountingWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // The serializer's bytes are UTF-8 (JSON escapes are ASCII). A UTF-16
+        // code unit is emitted for every non-continuation byte, plus one more
+        // for each four-byte (supplementary-plane) scalar.
+        self.units = self.units.saturating_add(
+            bytes
+                .iter()
+                .filter(|byte| **byte & 0b1100_0000 != 0b1000_0000)
+                .map(|byte| usize::from(*byte & 0b1111_1000 == 0b1111_0000) + 1)
+                .sum::<usize>(),
+        );
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_utf16_units(value: &(impl serde::Serialize + ?Sized)) -> usize {
+    let mut writer = Utf16CountingWriter::default();
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        // Matches `json_string`'s fallback: an unrepresentable value serializes
+        // as the four UTF-16 units of `null`.
+        return 4;
+    }
+    writer.units
 }
 
 /// The legacy `msg.type` discriminator (`:889-896`).
@@ -3048,6 +3125,51 @@ mod tests {
         };
         assert_eq!(utf16_length(&block.serialized()), 74);
         assert_eq!(block.tokens(), 19);
+    }
+
+    /// The allocation-free counter must see exactly the same serialized
+    /// characters as the allocating helper. This is the regression gate for
+    /// the fast path: key order, optional fields, Unicode surrogate width and
+    /// JSON escaping all feed the same length.
+    #[test]
+    fn allocation_free_token_count_matches_serialized_form() {
+        let blocks = [
+            BreakdownBlock::Other(serde_json::json!({
+                "type": "text",
+                "text": "plain \u{1F600} 中文 \n \"quoted\"",
+            })),
+            BreakdownBlock::Other(serde_json::json!({
+                "type": "thinking",
+                "thinking": "line one\nline two",
+                "signature": "sig",
+            })),
+            BreakdownBlock::ToolUse {
+                id: "tu_1".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({
+                    "command": "printf '😀'",
+                    "nested": {"alpha": [1, 2, 3], "unicode": "中文"},
+                }),
+            },
+            BreakdownBlock::ToolResult {
+                tool_use_id: Some("tu_1".into()),
+                content: Some(serde_json::json!("result \u{1F600} ")),
+            },
+            BreakdownBlock::ToolResult {
+                tool_use_id: None,
+                content: Some(serde_json::json!([
+                    {"type": "text", "text": "block result"},
+                    {"type": "image", "data": "..."},
+                ])),
+            },
+        ];
+        for block in blocks {
+            assert_eq!(
+                block.tokens(),
+                rough_tokens(&block.serialized()),
+                "fast serialized length diverged for {block:?}"
+            );
+        }
     }
 
     /// The `api_count` seam must receive what legacy actually sends: a

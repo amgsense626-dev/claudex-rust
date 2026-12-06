@@ -547,6 +547,15 @@ pub fn register_task(runtime: TeammateRuntime) {
     registry_lock().insert(runtime.task_id.clone(), runtime);
 }
 
+/// Remove a task whose owner never completed registration successfully.
+///
+/// This is deliberately narrower than [`evict_terminal_task`]: it is for a
+/// caller that has just created the record and knows it owns the failed spawn,
+/// not for a consumer observing terminal state.
+pub(crate) fn unregister_task(task_id: &str) -> bool {
+    registry_lock().remove(task_id).is_some()
+}
+
 /// `getTask(taskId)`; `None` for an unknown id.
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_task(task_id: &str) -> Option<TeammateRuntime> {
@@ -1568,13 +1577,31 @@ pub fn start_in_process_teammate(
     mut emit: Box<dyn FnMut(SdkTaskTerminated) + Send>,
 ) -> thread::JoinHandle<RunnerResult> {
     thread::spawn(move || {
-        run_in_process_teammate(
-            &store,
-            &config,
-            executor.as_mut(),
-            &mut options,
-            emit.as_mut(),
-        )
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_in_process_teammate(
+                &store,
+                &config,
+                executor.as_mut(),
+                &mut options,
+                emit.as_mut(),
+            )
+        }));
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                // The detached supervisor is the only owner left to settle the
+                // task when the executor panics. Without this catch the thread
+                // unwound through the JoinHandle and the task stayed `running`
+                // forever, with no terminal SDK bookend or leader notification.
+                fail_in_process_teammate(
+                    &store,
+                    &config,
+                    Vec::new(),
+                    "in-process teammate worker panicked".to_owned(),
+                    emit.as_mut(),
+                )
+            }
+        }
     })
 }
 
@@ -2837,6 +2864,78 @@ mod tests {
         assert!(result.success);
         assert_eq!(result.messages.len(), 1, "lifecycle abort drops the reply");
         assert!(get_task(&task_id).is_none());
+    }
+
+    #[test]
+    fn a_panicking_executor_settles_the_teammate_as_failed() {
+        struct PanicExecutor;
+
+        impl TurnExecutor for PanicExecutor {
+            fn run_turn(&mut self, _request: &TurnRequest<'_>) -> Result<Vec<Json>, String> {
+                panic!("executor exploded");
+            }
+        }
+
+        let _registry = registry_guard();
+        clear_task_registry();
+        let (_dir, store) = store();
+        let config = runner_config("tester");
+        let task_id = config.task_id.clone();
+        // The emitter outlives the borrow of `events` inside the spawned
+        // supervisor thread, so the collector must be shared and locked after
+        // the join rather than borrowed mutably from this frame.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let emitter = Arc::clone(&events);
+        let handle = start_in_process_teammate(
+            store.clone(),
+            config,
+            Box::new(PanicExecutor),
+            TurnLoopOptions::default(),
+            Box::new(move |event| {
+                emitter
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(event);
+            }),
+        );
+
+        let result = handle
+            .join()
+            .expect("the supervisor must contain an executor panic");
+        assert!(!result.success);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("in-process teammate worker panicked")
+        );
+        let events = Arc::try_unwrap(events)
+            .expect("the supervisor thread released its emitter")
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            events,
+            vec![SdkTaskTerminated {
+                task_id: task_id.clone(),
+                status: "failed".to_owned(),
+                tool_use_id: Some("toolu-1".to_owned()),
+                summary: Some("tester@alpha".to_owned()),
+                evict_after_ms: None,
+            }]
+        );
+        assert!(
+            get_task(&task_id).is_none(),
+            "the failed task must not remain running forever"
+        );
+        let inbox = store.read_mailbox(TEAM_LEAD_NAME, "alpha");
+        assert_eq!(inbox.len(), 1);
+        let payload = Json::parse(&inbox[0].text).expect("json");
+        assert_eq!(
+            payload.get("completedStatus").and_then(Json::as_str),
+            Some("failed")
+        );
+        assert_eq!(
+            payload.get("failureReason").and_then(Json::as_str),
+            Some("in-process teammate worker panicked")
+        );
     }
 
     #[test]

@@ -2624,6 +2624,51 @@ pub fn get_todo_reminder_turn_counts(messages: &[TurnMessage]) -> TodoReminderTu
     }
 }
 
+/// Whether the TODO reminder is due, without requiring the exact (possibly
+/// history-sized) turn counts.
+///
+/// The public counter above deliberately returns the exact distance to the last
+/// write/reminder. The producer only ever compares the two values with `>= 10`,
+/// and both counters only grow as the scan moves further back. Once both reach
+/// the threshold, no older message can change the decision, so this walk stops
+/// there instead of rescanning a transcript that may contain tens of thousands
+/// of assistant turns. Encountering a write first still returns `false`: the
+/// exact scan would have reset `turns_since_last_todo_write` at that point.
+fn todo_reminder_due(messages: &[TurnMessage]) -> bool {
+    let mut assistant_turns_since_write = 0u64;
+    let mut assistant_turns_since_reminder = 0u64;
+    let mut found_reminder = false;
+
+    for message in messages.iter().rev() {
+        if message.kind == TurnKind::Assistant {
+            if message.is_thinking_message() {
+                continue;
+            }
+            if message.blocks.iter().any(
+                |b| matches!(b, TurnBlock::ToolUse { name, .. } if name == TODO_WRITE_TOOL_NAME),
+            ) {
+                return assistant_turns_since_write >= TODO_TURNS_SINCE_WRITE
+                    && assistant_turns_since_reminder >= TODO_TURNS_BETWEEN_REMINDERS;
+            }
+            assistant_turns_since_write = assistant_turns_since_write.saturating_add(1);
+            if !found_reminder {
+                assistant_turns_since_reminder = assistant_turns_since_reminder.saturating_add(1);
+            }
+            if assistant_turns_since_write >= TODO_TURNS_SINCE_WRITE
+                && assistant_turns_since_reminder >= TODO_TURNS_BETWEEN_REMINDERS
+            {
+                return true;
+            }
+        } else if !found_reminder
+            && message.kind == TurnKind::Attachment
+            && message.attachment_type.as_deref() == Some("todo_reminder")
+        {
+            found_reminder = true;
+        }
+    }
+    false
+}
+
 /// `getTaskReminderTurnCounts` (attachments.ts:3317-3371) — the same shape, keyed
 /// on `TaskCreate`/`TaskUpdate` and the `task_reminder` attachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2676,6 +2721,43 @@ pub fn get_task_reminder_turn_counts(messages: &[TurnMessage]) -> TaskReminderTu
         turns_since_last_task_management: turns_since_management,
         turns_since_last_reminder: turns_since_reminder,
     }
+}
+
+/// The task-reminder twin of [`todo_reminder_due`].
+fn task_reminder_due(messages: &[TurnMessage]) -> bool {
+    let mut turns_since_management = 0u64;
+    let mut turns_since_reminder = 0u64;
+    let mut found_reminder = false;
+
+    for message in messages.iter().rev() {
+        if message.kind == TurnKind::Assistant {
+            if message.is_thinking_message() {
+                continue;
+            }
+            if message.blocks.iter().any(|b| {
+                matches!(b, TurnBlock::ToolUse { name, .. }
+                    if name == TASK_CREATE_TOOL_NAME || name == TASK_UPDATE_TOOL_NAME)
+            }) {
+                return turns_since_management >= TODO_TURNS_SINCE_WRITE
+                    && turns_since_reminder >= TODO_TURNS_BETWEEN_REMINDERS;
+            }
+            turns_since_management = turns_since_management.saturating_add(1);
+            if !found_reminder {
+                turns_since_reminder = turns_since_reminder.saturating_add(1);
+            }
+            if turns_since_management >= TODO_TURNS_SINCE_WRITE
+                && turns_since_reminder >= TODO_TURNS_BETWEEN_REMINDERS
+            {
+                return true;
+            }
+        } else if !found_reminder
+            && message.kind == TurnKind::Attachment
+            && message.attachment_type.as_deref() == Some("task_reminder")
+        {
+            found_reminder = true;
+        }
+    }
+    false
 }
 
 /// The `{turnCount, foundPlanModeAttachment}` pair of
@@ -4971,10 +5053,7 @@ pub fn get_todo_reminder_attachments(
     if !env.has_todo_write || env.has_brief_tool || messages.is_empty() {
         return Vec::new();
     }
-    let counts = get_todo_reminder_turn_counts(messages);
-    if counts.turns_since_last_todo_write >= TODO_TURNS_SINCE_WRITE
-        && counts.turns_since_last_reminder >= TODO_TURNS_BETWEEN_REMINDERS
-    {
+    if todo_reminder_due(messages) {
         let item_count = todos.as_array().map_or(0, Vec::len) as u64;
         return vec![Attachment::TodoReminder {
             content: todos.clone(),
@@ -4998,10 +5077,7 @@ pub fn get_task_reminder_attachments(
     if !env.has_task_update || messages.is_empty() {
         return Vec::new();
     }
-    let counts = get_task_reminder_turn_counts(messages);
-    if counts.turns_since_last_task_management >= TODO_TURNS_SINCE_WRITE
-        && counts.turns_since_last_reminder >= TODO_TURNS_BETWEEN_REMINDERS
-    {
+    if task_reminder_due(messages) {
         return vec![Attachment::TaskReminder {
             content: tasks.to_vec(),
             item_count: tasks.len() as u64,
@@ -11698,6 +11774,35 @@ mod turn_history_tests {
             get_todo_reminder_turn_counts(&turns).turns_since_last_todo_write,
             0
         );
+    }
+
+    /// The producer's threshold-only walk must stop once 10 assistant turns
+    /// have accumulated, but a write inside that window still suppresses the
+    /// reminder. The old implementation scanned all 20k turns every turn; this
+    /// fixture is both the semantic gate and the benchmark's corpus.
+    #[test]
+    fn reminder_due_fast_path_preserves_the_recent_write_window() {
+        let mut messages = vec![assistant_turn(); 20_000];
+        messages.push(TurnMessage::assistant_tool_use("todo-new", "TodoWrite"));
+        messages.extend(std::iter::repeat_n(assistant_turn(), 9));
+        assert!(!todo_reminder_due(&messages));
+        assert!(
+            get_todo_reminder_attachments(
+                &messages,
+                &ReminderEnv {
+                    has_todo_write: true,
+                    ..ReminderEnv::default()
+                },
+                &Value::Array(Vec::new()),
+            )
+            .is_empty()
+        );
+
+        messages.push(assistant_turn());
+        assert!(todo_reminder_due(&messages));
+
+        let task_messages = vec![assistant_turn(); 20_000];
+        assert!(task_reminder_due(&task_messages));
     }
 
     /// Legacy appends a turn's attachments immediately after that turn's user

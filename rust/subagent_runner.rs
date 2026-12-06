@@ -1366,7 +1366,21 @@ fn parallel_run(
         } else {
             host.permission_decision(candidate)
         };
-        decision == PermissionDecision::Allow
+        if decision != PermissionDecision::Allow {
+            return false;
+        }
+        // The serial arm re-reads the live parent policy for every call. The
+        // parallel arm used the policy snapshot taken before the batch, so a
+        // mode tightening while this turn was running could let a later call
+        // in the same batch through. Stop the group at that call and let the
+        // serial arm produce the ordinary denial result.
+        if let Some(parent) = host.live_parent_policy()
+            && parent.decide_call(candidate, &PermissionContext::default())
+                != PermissionDecision::Allow
+        {
+            return false;
+        }
+        true
     };
     let mut end = start + 1;
     while end < calls.len() && allowed(&calls[end]) {
@@ -2971,19 +2985,28 @@ impl SubagentRunnerImpl {
                     // `runAgent.ts:816-822`: only a run that produced an
                     // outcome fires SubagentStop, using its own hook set.
                     if let Some(hooks) = &runner.hooks {
-                        let contexts = fire_subagent_stop(
+                        let stop = fire_subagent_stop(
                             hooks,
                             &stop_facts,
                             &thread_agent_id,
                             &outcome,
                             runner.cancel.clone(),
-                        )?;
+                        );
                         if runner.cancelled() {
                             return Err(cancelled_run());
                         }
-                        outcome
-                            .content
-                            .extend(contexts.into_iter().map(|text| SubagentTextBlock { text }));
+                        match stop {
+                            Ok(contexts) => outcome.content.extend(
+                                contexts.into_iter().map(|text| SubagentTextBlock { text }),
+                            ),
+                            // The model finished and the report already exists.
+                            // A post-run hook failure is a warning on that run,
+                            // not a reason to turn it into a failed task with no
+                            // result (the foreground path applies the same rule).
+                            Err(error) => outcome.content.push(SubagentTextBlock {
+                                text: format!("Warning: subagent stop hook failed: {error:#}"),
+                            }),
+                        }
                     }
                     Ok(outcome)
                 }));
@@ -5807,6 +5830,78 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(900),
             "the batch must overlap, not serialize; took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_parallel_batch_stops_at_a_live_parent_denial() {
+        use crate::permissions::{PermissionDecision, Permissions};
+
+        struct LiveCapHost;
+
+        impl SubagentToolHost for LiveCapHost {
+            fn execute(&self, _call: &ToolCall) -> ToolResult {
+                panic!("the live cap must stop the batch before execution");
+            }
+
+            fn permission_decision(&self, _call: &ToolCall) -> PermissionDecision {
+                PermissionDecision::Allow
+            }
+
+            fn live_parent_policy(&self) -> Option<Permissions> {
+                Some(Permissions::with_tool_filters(None::<[&str; 0]>, ["Glob"]))
+            }
+
+            fn supports_parallel(&self) -> bool {
+                true
+            }
+        }
+
+        let calls = vec![
+            ToolCall {
+                id: "read-a".to_owned(),
+                name: "Read".to_owned(),
+                input: json!({"file_path": "a"}),
+            },
+            ToolCall {
+                id: "glob-a".to_owned(),
+                name: "Glob".to_owned(),
+                input: json!({"pattern": "*"}),
+            },
+            ToolCall {
+                id: "read-b".to_owned(),
+                name: "Read".to_owned(),
+                input: json!({"file_path": "b"}),
+            },
+        ];
+        let definitions = vec![
+            ToolDefinition::new("Read", "", json!({"type": "object"})),
+            ToolDefinition::new("Glob", "", json!({"type": "object"})),
+        ];
+        let host = LiveCapHost;
+        let live = host.live_parent_policy().expect("live policy");
+        assert_eq!(
+            live.decide_call(&calls[1], &PermissionContext::default()),
+            PermissionDecision::Deny,
+            "precondition: the live parent policy denies Glob"
+        );
+
+        let batch = parallel_run(
+            &calls,
+            0,
+            &calls[0],
+            PermissionDecision::Allow,
+            &Permissions::default(),
+            true,
+            &host,
+            &definitions,
+            None,
+            None,
+        );
+        assert!(
+            batch.is_none(),
+            "the live denial must break the run before Glob is grouped; \
+             otherwise the serial arm's per-call live-policy check is skipped"
         );
     }
 
@@ -8791,6 +8886,61 @@ mod hook_tests {
         let task = tasks.get(&handle.agent_id).unwrap();
         assert_eq!(task.status, "completed");
         assert_eq!(task.result.as_deref(), Some("done"));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_blocking_background_stop_hook_keeps_the_completed_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let (base_url, server) = scripted_server(vec![background_done()]);
+        let command = if cfg!(windows) {
+            "[Console]::Error.Write('stop hook blocked'); exit 2".to_owned()
+        } else {
+            "printf 'stop hook blocked' >&2; exit 2".to_owned()
+        };
+        let hooks = fixture_hooks(dir.path()).with_command(
+            crate::hooks::HookEvent::SubagentStop,
+            crate::hooks::HookCommand::shell_command(
+                command,
+                crate::hooks::HookShell::default_for_platform(),
+            ),
+        );
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, data_dir.clone()),
+            Arc::new(RecordingHost::new("unused")),
+            data_dir,
+        );
+        let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
+        let mut handle = background_handle(
+            "agent-background-stop-failure",
+            dir.path().join("output.jsonl"),
+            "run the task",
+        );
+        handle.hooks = Some(hooks);
+        attach_agent_task(&tasks, &handle.agent_id, &handle.prompt);
+
+        runner
+            .spawn_background(&handle, &tasks)
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let task = tasks.get(&handle.agent_id).unwrap();
+        assert_eq!(
+            task.status, "completed",
+            "a post-run hook failure must not discard a finished child"
+        );
+        let result = task.result.as_deref().unwrap_or_default();
+        assert!(result.contains("done"), "{result}");
+        assert!(
+            result.contains("Warning: subagent stop hook failed"),
+            "the failed stop hook must be visible on the report: {result}"
+        );
+        assert!(
+            result.contains("stop hook blocked"),
+            "the hook's own error must survive: {result}"
+        );
         assert_eq!(server.join().unwrap().len(), 1);
     }
 

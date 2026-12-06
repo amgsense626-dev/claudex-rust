@@ -769,6 +769,72 @@ fn validate_common(input: &SpawnInput, team_name: Option<String>) -> Result<Stri
     }
 }
 
+/// Rolls back a teammate registration when a later step of the spawn fails.
+///
+/// A pane is already a live process at the point the team-file and mailbox
+/// writes run, and an in-process runtime is already in the task registry. An
+/// error there used to return to the model with both still present: the pane
+/// kept running with no team membership, and `TaskOutput`/the tasks pill showed
+/// a teammate that could never start.
+struct PendingTeammateSpawn<'a> {
+    store: &'a SwarmStore,
+    team_name: String,
+    agent_id: String,
+    task_id: Option<String>,
+    pane: Option<(&'a dyn PaneBackend, String, bool)>,
+    armed: bool,
+}
+
+impl<'a> PendingTeammateSpawn<'a> {
+    fn new(store: &'a SwarmStore, team_name: &str, agent_id: &str) -> Self {
+        Self {
+            store,
+            team_name: team_name.to_owned(),
+            agent_id: agent_id.to_owned(),
+            task_id: None,
+            pane: None,
+            armed: true,
+        }
+    }
+
+    fn with_pane(
+        mut self,
+        backend: &'a dyn PaneBackend,
+        pane_id: String,
+        use_external_session: bool,
+    ) -> Self {
+        self.pane = Some((backend, pane_id, use_external_session));
+        self
+    }
+
+    fn set_task_id(&mut self, task_id: &str) {
+        self.task_id = Some(task_id.to_owned());
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingTeammateSpawn<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(task_id) = self.task_id.take() {
+            super::runner::unregister_task(&task_id);
+        }
+        let _ = self
+            .store
+            .remove_member_by_agent_id(&self.team_name, &self.agent_id);
+        if let Some((backend, pane_id, use_external_session)) = self.pane.take() {
+            // A failed spawn must not leave a live pane behind. This is the
+            // same kill the out-of-process abort listener records.
+            let _ = backend.kill_pane(&pane_id, use_external_session);
+        }
+    }
+}
+
 /// `handleSpawnSplitPane` (`spawnMultiAgent.ts:305-539`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn handle_spawn_splitpane(
@@ -806,6 +872,8 @@ pub fn handle_spawn_splitpane(
         .backend
         .create_teammate_pane_in_swarm_view(&sanitized_name, &teammate_color)
         .map_err(|error| SpawnError(error.to_string()))?;
+    let mut pending = PendingTeammateSpawn::new(&context.store, &team_name, &teammate_id)
+        .with_pane(context.backend.as_ref(), pane.pane_id.clone(), !inside_tmux);
 
     // 7. border status on the first teammate, inside tmux only (395-397).
     if pane.is_first_teammate && inside_tmux {
@@ -878,6 +946,7 @@ pub fn handle_spawn_splitpane(
         &backend_type,
         &context.session_id,
     );
+    pending.set_task_id(&registered.task_id);
 
     // 13. team-file registration AFTER the pane work (489-509) — legacy really
     //     does send the command before checking the team exists.
@@ -911,6 +980,7 @@ pub fn handle_spawn_splitpane(
         .write_to_mailbox(&sanitized_name, &entry, &team_name)
         .map_err(|error| SpawnError(error.to_string()))?;
 
+    pending.disarm();
     Ok(SpawnOutcome {
         output: SpawnOutput {
             teammate_id: teammate_id.clone(),
@@ -1049,6 +1119,10 @@ pub fn handle_spawn_separate_window(
         .new_window(SWARM_SESSION_NAME, &window_name)
         .map_err(|error| SpawnError(error.to_string()))?
         .map_err(|stderr| SpawnError(format!("Failed to create tmux window: {stderr}")))?;
+    // Separate-window spawns always use the external swarm session
+    // (`spawnMultiAgent.ts:688-700`), so rollback kills through that socket.
+    let mut pending = PendingTeammateSpawn::new(&context.store, &team_name, &teammate_id)
+        .with_pane(context.backend.as_ref(), pane_id.clone(), true);
 
     let command = build_teammate_command(
         input,
@@ -1106,6 +1180,7 @@ pub fn handle_spawn_separate_window(
         "tmux",
         &context.session_id,
     );
+    pending.set_task_id(&registered.task_id);
 
     let member = build_member(
         input,
@@ -1136,6 +1211,7 @@ pub fn handle_spawn_separate_window(
         .write_to_mailbox(&sanitized_name, &entry, &team_name)
         .map_err(|error| SpawnError(error.to_string()))?;
 
+    pending.disarm();
     Ok(SpawnOutcome {
         output: SpawnOutput {
             teammate_id: teammate_id.clone(),
@@ -1215,6 +1291,8 @@ pub fn handle_spawn_in_process(
         &context.session_id,
         None,
     )?;
+    let mut pending = PendingTeammateSpawn::new(&context.store, &team_name, &teammate_id);
+    pending.set_task_id(&runtime.task_id);
 
     // startInProcessTeammate (`:912-937`). Legacy only starts it when taskId,
     // teammateContext and abortController all exist, which they do on success.
@@ -1307,6 +1385,7 @@ pub fn handle_spawn_in_process(
 
     // `:1011-1014` — deliberately NOT written to the mailbox: the in-process
     // runner receives the prompt directly, and doing both duplicates the intro.
+    pending.disarm();
     Ok(SpawnOutcome {
         output: SpawnOutput {
             teammate_id: teammate_id.clone(),
@@ -2020,7 +2099,7 @@ pub type SharedBackend = Arc<Mutex<dyn PaneBackend>>;
 
 #[cfg(test)]
 mod tests {
-    use super::super::runner::list_teammate_tasks;
+    use super::super::runner::{clear_task_registry, list_teammate_tasks, registry_guard};
     use super::super::state::{SwarmStore, TeamFile};
     use super::*;
 
@@ -2709,11 +2788,15 @@ mod tests {
     }
 
     #[test]
-    fn spawn_without_a_team_file_still_sends_the_command_then_throws() {
+    fn spawn_without_a_team_file_sends_the_command_then_rolls_back_the_pane_and_task() {
         // Order matters: legacy creates the pane and sends the command BEFORE
         // checking the team file (spawnMultiAgent.ts:444 vs :489-494). A fix that
         // reorders these would silently change observable behaviour, so the
-        // current order is pinned.
+        // current order is pinned. The failed spawn must still undo the live
+        // side effects: leaving them behind strands an unaddressable pane and a
+        // `running` task that can never settle.
+        let _registry = registry_guard();
+        clear_task_registry();
         let (_dir, store) = store();
         let backend = Arc::new(super::RecordingBackend::new("tmux", true));
         let context = isolated_context(store, backend.clone(), "s", "/repo");
@@ -2730,6 +2813,38 @@ mod tests {
                 .any(|call| call.args.first().map(String::as_str) == Some("send-keys")),
             "the pane command was already sent: {:?}",
             backend.calls()
+        );
+        assert!(
+            backend.calls().iter().any(|call| {
+                call.args.iter().any(|arg| arg == "kill-pane")
+                    && call.args.last().map(String::as_str) == Some("%1")
+            }),
+            "the failed spawn must kill the pane it created: {:?}",
+            backend.calls()
+        );
+        assert!(
+            list_teammate_tasks().is_empty(),
+            "the failed spawn must unregister its task"
+        );
+    }
+
+    #[test]
+    fn failed_in_process_spawn_unregisters_its_task() {
+        let _registry = registry_guard();
+        clear_task_registry();
+        let (_dir, store) = store();
+        let backend = Arc::new(super::RecordingBackend::new("tmux", true));
+        let context = isolated_context(store, backend, "s", "/repo");
+
+        let error = handle_spawn_in_process(&input(), &context, &TeamContextState::default())
+            .expect_err("the missing team file must fail the spawn");
+        assert_eq!(
+            error.to_string(),
+            "Team \"alpha\" does not exist. Call spawnTeam first to create the team."
+        );
+        assert!(
+            list_teammate_tasks().is_empty(),
+            "an in-process runtime registered before the team write must be rolled back"
         );
     }
 
