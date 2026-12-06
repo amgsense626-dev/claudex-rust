@@ -120,7 +120,7 @@ jobs:
 
       - name: Run compilation benchmarks
         run: |
-          mkdir -p results
+          New-Item -ItemType Directory -Path results -Force | Out-Null
           hyperfine --warmup 1 --runs 3 --export-json results/compilation-clean.json `
             'cargo clean && cargo build --locked --release'
           hyperfine --warmup 1 --runs 10 --export-json results/compilation-incremental.json `

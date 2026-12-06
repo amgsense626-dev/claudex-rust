@@ -695,6 +695,321 @@ use serde::{Deserialize, Serialize};
 
 use crate::permissions;
 
+fn read_composer_event() -> io::Result<crossterm::event::Event> {
+    let event = crossterm::event::read()?;
+    #[cfg(windows)]
+    if std::env::var_os("SSH_CONNECTION").is_none() {
+        return native_clipboard_paste::coalesce(event);
+    }
+    Ok(event)
+}
+
+#[cfg(windows)]
+mod native_clipboard_paste {
+    use super::*;
+    use crossterm::event::{Event, KeyEventKind};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct KeyRecord {
+        down: i32,
+        repeat: u16,
+        virtual_key: u16,
+        scan_code: u16,
+        character: u16,
+        modifiers: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct InputRecord {
+        kind: u16,
+        key: KeyRecord,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(kind: u32) -> *mut c_void;
+        fn GetNumberOfConsoleInputEvents(handle: *mut c_void, count: *mut u32) -> i32;
+        fn PeekConsoleInputW(
+            handle: *mut c_void,
+            records: *mut InputRecord,
+            length: u32,
+            read: *mut u32,
+        ) -> i32;
+        fn ReadConsoleInputW(
+            handle: *mut c_void,
+            records: *mut InputRecord,
+            length: u32,
+            read: *mut u32,
+        ) -> i32;
+    }
+
+    fn synthetic(record: &InputRecord) -> bool {
+        record.kind == 1
+            && record.key.scan_code == 0
+            && record.key.modifiers & 0x1f == 0
+            && record.key.repeat <= 1
+            && (record.key.character != 0 || matches!(record.key.virtual_key, 9 | 13))
+    }
+
+    fn matching_suffix(
+        first: &KeyEvent,
+        records: &[InputRecord],
+        clipboard: &str,
+    ) -> Option<usize> {
+        if first.kind != KeyEventKind::Press
+            || !first.modifiers.is_empty()
+            || !clipboard.contains(['\r', '\n'])
+        {
+            return None;
+        }
+        let prefix = match first.code {
+            KeyCode::Char(character) if !character.is_control() => character.to_string(),
+            KeyCode::Enter => "\n".to_owned(),
+            KeyCode::Tab => "\t".to_owned(),
+            _ => return None,
+        };
+        let expected: Vec<u16> = clipboard
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .encode_utf16()
+            .collect();
+        let prefix: Vec<u16> = prefix.encode_utf16().collect();
+        if !expected.starts_with(&prefix) {
+            return None;
+        }
+        let mut position = prefix.len();
+        let mut consumed = 0;
+        let mut carriage_return = first.code == KeyCode::Enter && clipboard.starts_with('\r');
+        for record in records {
+            if !synthetic(record) {
+                break;
+            }
+            if record.key.down == 0 {
+                consumed += 1;
+                continue;
+            }
+            let character = if record.key.character == 0 {
+                record.key.virtual_key
+            } else {
+                record.key.character
+            };
+            if character == u16::from(b'\n') && carriage_return {
+                carriage_return = false;
+                consumed += 1;
+                continue;
+            }
+            if position == expected.len() {
+                break;
+            }
+            carriage_return = character == u16::from(b'\r');
+            let normalized = if carriage_return {
+                u16::from(b'\n')
+            } else {
+                character
+            };
+            if expected[position] != normalized {
+                return None;
+            }
+            position += 1;
+            consumed += 1;
+        }
+        (position == expected.len() && consumed > 0).then_some(consumed)
+    }
+
+    pub(super) fn coalesce(first: Event) -> io::Result<Event> {
+        let Event::Key(key) = &first else {
+            return Ok(first);
+        };
+        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+            return Ok(first);
+        }
+        let handle = unsafe { GetStdHandle(-10_i32 as u32) };
+        let mut count = 0;
+        if handle.is_null()
+            || handle as isize == -1
+            || unsafe { GetNumberOfConsoleInputEvents(handle, &mut count) } == 0
+            || count == 0
+        {
+            return Ok(first);
+        }
+        let mut next = InputRecord::default();
+        let mut read = 0;
+        if unsafe { PeekConsoleInputW(handle, &mut next, 1, &mut read) } == 0
+            || read != 1
+            || !synthetic(&next)
+        {
+            return Ok(first);
+        }
+        let Some(clipboard) = image_paste::Win32Clipboard::new().read_text() else {
+            return Ok(first);
+        };
+        if !clipboard.contains(['\r', '\n']) {
+            return Ok(first);
+        }
+        let limit = clipboard
+            .encode_utf16()
+            .count()
+            .saturating_mul(2)
+            .saturating_add(4);
+        let length = usize::try_from(count).unwrap_or(usize::MAX).min(limit);
+        let mut records = vec![InputRecord::default(); length];
+        if unsafe { PeekConsoleInputW(handle, records.as_mut_ptr(), length as u32, &mut read) } == 0
+        {
+            return Ok(first);
+        }
+        records.truncate(read as usize);
+        let Some(consumed) = matching_suffix(key, &records, &clipboard) else {
+            return Ok(first);
+        };
+        if unsafe { ReadConsoleInputW(handle, records.as_mut_ptr(), consumed as u32, &mut read) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if read as usize != consumed {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "native paste input changed while reading",
+            ));
+        }
+        Ok(Event::Paste(clipboard))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_events(clipboard: &str, collapse_crlf: bool) -> Vec<Event> {
+        let first_character = clipboard.chars().next().unwrap();
+        let first = KeyEvent::new(KeyCode::Char(first_character), KeyModifiers::NONE);
+        let remaining = &clipboard[first_character.len_utf8()..];
+        let remaining = if collapse_crlf {
+            remaining.replace("\r\n", "\r")
+        } else {
+            remaining.to_owned()
+        };
+        let mut records: Vec<_> = remaining
+            .encode_utf16()
+            .flat_map(|character| {
+                let key = KeyRecord {
+                    down: 1,
+                    repeat: 1,
+                    virtual_key: if character == 13 { 13 } else { 0 },
+                    character,
+                    ..Default::default()
+                };
+                [
+                    InputRecord { kind: 1, key },
+                    InputRecord {
+                        kind: 1,
+                        key: KeyRecord { down: 0, ..key },
+                    },
+                ]
+            })
+            .collect();
+        records.push(InputRecord {
+            kind: 1,
+            key: KeyRecord {
+                down: 1,
+                repeat: 1,
+                virtual_key: 13,
+                scan_code: 28,
+                character: 13,
+                ..Default::default()
+            },
+        });
+        let consumed =
+            matching_suffix(&first, &records, clipboard).expect("native clipboard burst");
+        assert_eq!(
+            consumed,
+            records.len() - 1,
+            "a distinct physical Enter must remain queued"
+        );
+        vec![
+            Event::Paste(clipboard.to_owned()),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ]
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn native_multiline_paste_waits_for_a_distinct_enter_in_the_idle_composer() {
+            for text in [
+                "first\r\nsecond",
+                "first\rsecond",
+                "first\r\nsecond\r\n",
+                "甲👩‍💻\r\n尾\r\n",
+                "one\n\ntwo\n",
+            ] {
+                for collapse_crlf in [false, true] {
+                    let mut state = InteractiveState::with_history(
+                        HistoryStore::in_memory("native-paste", None),
+                        (80, 30),
+                    );
+                    let mut events = fixture_events(text, collapse_crlf).into_iter();
+                    let Event::Paste(pasted) = events.next().unwrap() else {
+                        unreachable!()
+                    };
+                    assert_eq!(
+                        state.apply(InputEvent::Paste(pasted), Instant::now()),
+                        InteractiveOutcome::Redraw
+                    );
+                    let expanded = prompt_editor::expand_pasted_text(
+                        &state.input.text(),
+                        &state.pasted_contents,
+                    );
+                    assert_eq!(expanded, normalize_pasted_text(text));
+                    let Event::Key(enter) = events.next().unwrap() else {
+                        unreachable!()
+                    };
+                    let expected = prompt_editor::expand_pasted_text(
+                        state.input.text().trim(),
+                        &state.pasted_contents,
+                    );
+                    assert_eq!(
+                        state.apply(state.map_key(&enter), Instant::now()),
+                        InteractiveOutcome::Submit(expected)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn native_input_record_layout_matches_the_console_abi() {
+            assert_eq!(std::mem::size_of::<KeyRecord>(), 16);
+            assert_eq!(std::mem::size_of::<InputRecord>(), 20);
+            assert_eq!(std::mem::offset_of!(InputRecord, key), 4);
+        }
+
+        #[test]
+        fn ordinary_typing_and_enter_never_become_a_clipboard_paste() {
+            let first = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+            let physical_enter = InputRecord {
+                kind: 1,
+                key: KeyRecord {
+                    down: 1,
+                    repeat: 1,
+                    virtual_key: 13,
+                    scan_code: 28,
+                    character: 13,
+                    ..Default::default()
+                },
+            };
+            assert_eq!(matching_suffix(&first, &[physical_enter], "a\r\n"), None);
+            let mut mismatch = physical_enter;
+            mismatch.key.scan_code = 0;
+            assert_eq!(matching_suffix(&first, &[mismatch], "another\r\n"), None);
+            assert_eq!(
+                map_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                InputEvent::Submit
+            );
+        }
+    }
+}
+
 /// Prompt-history entries retained, matching `MAX_HISTORY_ITEMS` in legacy `history.ts`.
 pub const MAX_HISTORY_ITEMS: usize = 100;
 /// Double-press window for Ctrl-C / Ctrl-D exit, matching `DOUBLE_PRESS_TIMEOUT_MS`.
@@ -12096,10 +12411,9 @@ impl InteractiveState {
         self.busy && self.suggestions.is_empty()
     }
 
-    /// Whether this frame gets the tip row: the busy footer is showing *and* a tip
-    /// was picked for it.
+    /// The compact composer never adds a spinner-tip row, even for a saved tip.
     pub fn busy_tip_shown(&self) -> bool {
-        self.busy_footer_active() && self.spinner_tip.has_tip()
+        false
     }
 }
 
@@ -22871,7 +23185,7 @@ fn run_tui(
                 pump_voice_session(&voice_session, &mut state, Instant::now());
                 continue;
             }
-            match event::read()? {
+            match read_composer_event()? {
                 // crossterm 0.29 reports `KeyEventKind::Release` on Windows.
                 // Only the push-to-talk key means anything here: mapping every
                 // release would stop a take on the next keystroke, so the
@@ -32929,7 +33243,8 @@ mod interactive_tests {
         let caret = rendered.caret.unwrap().1 as usize;
         assert!(rows[caret].starts_with('❯'), "{text}");
         assert!(rows[caret + 2].contains("? for shortcuts"), "{text}");
-        assert!(text.contains("Effort high requested"), "{text}");
+        assert!(text.contains("claude-opus-5 high"), "{text}");
+        assert!(!text.contains("Effort high requested"), "{text}");
         assert!(!text.contains("/login"), "{text}");
         assert_eq!(
             ui::viewport_height(&state, now),
@@ -34465,7 +34780,7 @@ mod interactive_tests {
             .map(|(_, rest)| rest)
             .expect("the pump's poll structure changed shape");
         let timeout_branch = after_poll
-            .split_once("let Ok(ev) = event::read()")
+            .split_once("let Ok(ev) = super::read_composer_event()")
             .map_or(after_poll, |(head, _)| head);
         assert!(
             timeout_branch.contains("publish_turn_tick()"),
@@ -34529,10 +34844,7 @@ mod interactive_tests {
     }
 
     #[test]
-    fn the_frame_carries_the_tip_row_only_when_the_footer_is_showing() {
-        // The tip is gated on the footer being up (`busy_tip_shown`), which is why it
-        // can never paint alone -- and it arrives as raw text so the band, which
-        // owns the column budget, composes it through `spinner_tips`.
+    fn the_frame_keeps_the_busy_row_but_never_carries_a_spinner_tip() {
         let now = Instant::now();
         let mut busy = state();
         busy.busy = true;
@@ -34547,14 +34859,14 @@ mod interactive_tests {
             .set_tip(Some("ctrl+r to search".into()));
         let (frame, tip) = turn_frame_for(&with_tip, now);
         assert!(frame.show_status, "the footer gate closed unexpectedly");
-        assert_eq!(tip.as_deref(), Some("ctrl+r to search"));
-        // The row the band composes from it is the viewport's own shape.
-        let band = LiveBand::with_rows(80, STREAM_BAND_ROWS);
-        assert!(
-            band.tip_row("ctrl+r to search")
-                .contains("ctrl+r to search")
-        );
-        // A host status message steals the footer and takes the tip with it.
+        assert!(tip.is_none());
+        assert!(!with_tip.busy_tip_shown());
+        let mut band = LiveBand::with_rows(80, STREAM_BAND_ROWS);
+        band.set_frame(frame);
+        band.refresh_footer(now);
+        let rows = band.footer_rows().join("\n");
+        assert!(rows.contains(BUSY_ROW_HOOK), "{rows}");
+        assert!(!rows.contains("ctrl+r to search"), "{rows}");
         let mut occupied = state();
         occupied.busy = true;
         occupied
@@ -34892,8 +35204,11 @@ mod interactive_tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(rows.contains("Output avg 3.0 tok/s"), "{rows}");
-        assert!(rows.contains("Context 13/"), "{rows}");
+        assert!(rows.contains("model auto"), "{rows}");
+        assert!(rows.contains("上下文 1%"), "{rows}");
+        for removed in ["Model ", "Output avg", "Effort ", "Context 13/"] {
+            assert!(!rows.contains(removed), "{rows}");
+        }
     }
 
     #[test]

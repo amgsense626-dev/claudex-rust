@@ -1038,7 +1038,7 @@ fn pump_loop() {
             super::publish_turn_tick();
             continue;
         };
-        let Ok(ev) = event::read() else {
+        let Ok(ev) = super::read_composer_event() else {
             return;
         };
         let live = turn_is_live();
@@ -1316,6 +1316,43 @@ mod tests {
         );
         drive(&mut kb, vec![press(KeyCode::Enter)], true);
         assert_eq!(queued_texts(&queue), ["甲\n\n?"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_multiline_paste_waits_for_a_distinct_enter_in_the_busy_composer() {
+        for text in [
+            "first\r\nsecond",
+            "first\rsecond",
+            "first\r\nsecond\r\n",
+            "甲👩‍💻\r\n尾\r\n",
+            "one\n\ntwo\n",
+        ] {
+            for collapse_crlf in [false, true] {
+                let (mut keyboard, queue) = keyboard();
+                let mut events =
+                    super::super::native_clipboard_paste::fixture_events(text, collapse_crlf)
+                        .into_iter();
+                keyboard.pump_event(events.next().unwrap(), true);
+                assert!(
+                    queue.is_empty(),
+                    "clipboard newlines must not queue a prompt"
+                );
+                assert!(keyboard.commits().is_empty());
+                assert_eq!(
+                    keyboard.input().text(),
+                    super::super::clean_multiline_text(text)
+                );
+                assert!(matches!(
+                    keyboard.pump_event(events.next().unwrap(), true),
+                    Some(BusyKeyAction::Queued(_))
+                ));
+                assert_eq!(
+                    queued_texts(&queue),
+                    [super::super::clean_multiline_text(text).trim().to_owned()]
+                );
+            }
+        }
     }
 
     #[test]

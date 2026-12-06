@@ -257,7 +257,6 @@ mod tests {
         );
         band.usage.finish(finished);
 
-        // Before the commit the idle footer is the untouched default: `—`.
         let theme = Theme::from_name("dark");
         let effort = EffortReport::Auto;
         let before = identity
@@ -267,7 +266,7 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(before.contains("Output avg — tok/s"), "{before}");
+        assert!(before.contains("上下文 —%"), "{before}");
 
         identity.commit_turn_usage(&band, finished);
         let after = identity
@@ -277,10 +276,12 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(after.contains("Output avg 3.0 tok/s"), "{after}");
-        // `rows` collapses to the value-only form at a small row budget; both
-        // spellings carry `input + output` for the same 13.
-        assert!(after.contains("Context 13/"), "{after}");
+        assert!(after.contains("上下文 1%"), "{after}");
+        assert!(!after.contains("Output avg"), "{after}");
+        assert_eq!(
+            identity.request_footer().usage.snapshot(finished),
+            (Some(13), Some(3.0))
+        );
     }
 
     /// The capacity line reports the deployment's real window: the catalog's
@@ -339,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn all_reported_fields_fit_a_wide_row_and_wrap_on_a_narrow_screen() {
+    fn compact_footer_keeps_effort_next_to_model_and_wraps_only_when_needed() {
         let now = Instant::now();
         let theme = Theme::from_name("dark");
         let footer = RequestFooter::new("部署[128k]", ProviderKind::OpenAiResponses);
@@ -347,7 +348,7 @@ mod tests {
         footer.usage.begin_request(now);
         let observed = now + std::time::Duration::from_secs(2);
         footer.observe(&json!({"input_tokens":7,"output_tokens":6}), observed);
-        for (width, budget) in [(125, 1), (48, 3), (30, 4)] {
+        for (width, budget) in [(125, 1), (48, 2), (30, 2)] {
             let rows = footer.rows(&effort, observed, width, budget, &theme);
             let text = rows
                 .iter()
@@ -355,17 +356,23 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(rows.len() <= budget && rows.iter().all(|row| row.width() <= width as usize));
-            for expected in [
-                "Model 部署[128k]",
-                "Context 13/128k",
-                "Output avg 3.0 tok/s",
-                "Effort max requested",
-            ] {
+            for expected in ["部署[128k] max", "上下文 1% 128k"] {
                 assert!(
                     text.contains(expected),
                     "{expected} missing at {width}: {text}"
                 );
             }
+            for obsolete in [
+                "Model ",
+                "Context ",
+                "Output avg",
+                "Effort ",
+                "requested",
+                "13/",
+            ] {
+                assert!(!text.contains(obsolete), "{obsolete}: {text}");
+            }
+            assert_eq!(rows.len(), if width >= 48 { 1 } else { 2 });
         }
     }
 
@@ -396,8 +403,6 @@ mod tests {
         footer.observe(&json!({"input_tokens":999_000,"output_tokens":1000}), now);
         let observed = now + std::time::Duration::from_secs(2);
         let effort = EffortReport::Requested("max".into());
-        // At 20 columns the raw `1000000/1000000` would overflow; the compact
-        // pair plus the effort field must all still be on the one row.
         for width in [20u16, 24, 40] {
             let rows = footer.rows(&effort, observed, width, 1, &theme);
             assert_eq!(rows.len(), 1);
@@ -406,7 +411,7 @@ mod tests {
                 rows.iter().all(|row| row.width() <= usize::from(width)),
                 "{width}: {text:?}"
             );
-            assert!(text.contains("/1M"), "{width}: {text:?}");
+            assert!(text.contains("上下文 100% 1M"), "{width}: {text:?}");
             if width >= 40 {
                 assert!(text.contains("max"), "{width}: {text:?}");
             }
@@ -428,9 +433,78 @@ mod tests {
             );
             let text = rows[0].to_string();
             assert!(
-                text.contains("…") || text.contains("/128k"),
+                text.contains("…") || text.contains("上下文 —% 128k"),
                 "{width}: {text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn compact_context_percentage_handles_unknown_empty_and_overflow_usage() {
+        let now = Instant::now();
+        let theme = Theme::from_name("dark");
+        let mut footer = RequestFooter::new("deployment", ProviderKind::OpenAiChat);
+        footer.capacity = "1000000".into();
+        for (used, expected) in [
+            (None, "—%"),
+            (Some(0), "0%"),
+            (Some(355), "1%"),
+            (Some(10_000), "1%"),
+            (Some(10_001), "1%"),
+            (Some(1_000_001), "100%"),
+            (Some(u64::MAX), "1844674407370955%"),
+        ] {
+            footer.usage.0.lock().unwrap().used = used;
+            let rows = footer.rows(&EffortReport::Auto, now, 100, 1, &theme);
+            assert_eq!(
+                rows[0].to_string().trim(),
+                format!("deployment auto · 上下文 {expected} 1M")
+            );
+        }
+        for capacity in ["0", "—", "not-a-number"] {
+            footer.capacity = capacity.into();
+            let rows = footer.rows(&EffortReport::Auto, now, 100, 1, &theme);
+            assert!(rows[0].to_string().contains("上下文 —%"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn compact_footer_preserves_unknown_thinking_states_and_display_width() {
+        let now = Instant::now();
+        let theme = Theme::from_name("dark");
+        let mut footer = RequestFooter::new("模型\n部署[1m]", ProviderKind::OpenAiChat);
+        footer.capacity = "1000000".into();
+        for (effort, expected) in [
+            (EffortReport::Auto, "auto"),
+            (EffortReport::Off, "off"),
+            (EffortReport::Requested("max".into()), "max"),
+            (
+                EffortReport::RequestedWithBudget {
+                    level: "high".into(),
+                    tokens: 32_000,
+                },
+                "high",
+            ),
+            (EffortReport::Budget(32_000), "32k tokens"),
+            (EffortReport::SwitchOnly, "on"),
+            (EffortReport::CustomBody, "custom"),
+            (EffortReport::Unavailable, "unavailable"),
+        ] {
+            let rows = footer.rows(&effort, now, 100, 2, &theme);
+            assert_eq!(
+                rows[0].to_string().trim(),
+                format!("模型部署[1m] {expected} · 上下文 —% 1M")
+            );
+            for width in 0..=80 {
+                for budget in 0..=2 {
+                    let rows = footer.rows(&effort, now, width, budget, &theme);
+                    assert!(rows.len() <= budget, "{rows:?}");
+                    assert!(
+                        rows.iter().all(|row| row.width() <= usize::from(width)),
+                        "{width}: {rows:?}"
+                    );
+                }
+            }
         }
     }
 }
@@ -515,8 +589,6 @@ impl RequestFooter {
         self.wire
     }
 
-    /// Keep fields together on wrapping rows. If the available height only
-    /// admits one row, spend the cells on all four values before long labels.
     pub(super) fn rows(
         &self,
         effort: &EffortReport,
@@ -531,54 +603,54 @@ impl RequestFooter {
         let inset = super::ui::design::content_inset(width);
         let indent = " ".repeat(inset);
         let room = usize::from(width).saturating_sub(inset);
-        let (used, rate) = self.usage.snapshot(now);
-        let used = used.map_or_else(|| "—".into(), |n| n.to_string());
-        let rate = rate.map_or_else(|| "—".into(), |n| format!("{n:.1}"));
+        let (used, _) = self.usage.snapshot(now);
         let model: String = self.model.chars().filter(|c| !c.is_control()).collect();
-        // `1M`/`128k` keeps a million-token window readable in a narrow row;
-        // the raw `1000000/1000000` overflowed or elided the very number the
-        // field exists to show.
         let capacity = compact_capacity(&self.capacity);
-        let label = effort.label();
-        let fields = [
-            format!("Model {model}"),
-            format!("Context {used}/{capacity}"),
-            format!("Output avg {rate} tok/s"),
-            format!("Effort {label}"),
-        ];
-        let mut rows = Vec::<String>::new();
-        for field in fields {
-            if let Some(last) = rows
-                .last_mut()
-                .filter(|last| band_width(last) + 3 + band_width(&field) <= room)
-            {
-                last.push_str(" · ");
-                last.push_str(&field);
-            } else {
-                rows.push(truncate_to_width(&field, room));
+        let percentage = used
+            .zip(self.capacity.trim_start_matches('~').parse::<u64>().ok())
+            .filter(|(_, capacity)| *capacity > 0)
+            .map_or_else(
+                || "—%".into(),
+                |(used, capacity)| {
+                    let capacity = u128::from(capacity);
+                    let percent = (u128::from(used) * 100 + capacity / 2) / capacity;
+                    format!("{}%", if used == 0 { 0 } else { percent.max(1) })
+                },
+            );
+        let context = format!("上下文 {percentage} {capacity}");
+        let effort = match effort {
+            EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } => {
+                level.clone()
             }
-        }
-        if rows.len() > budget {
-            let compact = effort.requested_level().unwrap_or(&label);
-            let values = format!("{used}/{capacity} · {rate}/s · {compact}");
-            let available = room.saturating_sub(band_width(&values) + 3);
-            if budget == 1 && available > 0 {
-                rows = vec![format!(
-                    "{} · {values}",
-                    truncate_to_width(&model, available)
-                )];
-            } else if budget >= 2 {
-                rows = vec![
-                    truncate_to_width(&format!("{model} · {compact}"), room),
-                    truncate_to_width(&format!("{used}/{capacity} · {rate} tok/s avg"), room),
-                ];
-            } else {
-                // One row with no room beside the values: the model id must
-                // yield, never the context/effort fields. Truncating the
-                // values block still leaves the starting `used/capacity`.
-                rows = vec![truncate_to_width(&values, room)];
+            EffortReport::Budget(tokens) => {
+                format!("{} tokens", compact_capacity(&tokens.to_string()))
             }
-        }
+            EffortReport::SwitchOnly => "on".into(),
+            EffortReport::CustomBody => "custom".into(),
+            other => other.label(),
+        };
+        let effort: String = effort.chars().filter(|c| !c.is_control()).collect();
+        let identity = |available: usize| {
+            let model_room = available.saturating_sub(band_width(&effort) + 1);
+            if model_room == 0 {
+                truncate_to_width(&effort, available)
+            } else {
+                format!("{} {effort}", truncate_to_width(&model, model_room))
+            }
+        };
+        let full = format!("{model} {effort} · {context}");
+        let rows = if band_width(&full) <= room {
+            vec![full]
+        } else if budget >= 2 {
+            vec![identity(room), truncate_to_width(&context, room)]
+        } else {
+            let available = room.saturating_sub(band_width(&context) + 3);
+            if available >= band_width(&effort) {
+                vec![format!("{} · {context}", identity(available))]
+            } else {
+                vec![truncate_to_width(&context, room)]
+            }
+        };
         rows.into_iter()
             .map(|text| {
                 Line::styled(

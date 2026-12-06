@@ -641,7 +641,21 @@ impl<'a> SettingsResolver<'a> {
             .and_then(|entry| entry.provider.as_deref())
             .or(file.provider.as_deref())
         {
-            Some(native_provider_kind(raw, Some(api_format))?)
+            let inherited = native_provider_kind(raw, Some(api_format))?;
+            Some(
+                if self.options.api_format.is_some()
+                    && matches!(
+                        inherited,
+                        ProviderKind::Anthropic
+                            | ProviderKind::OpenAiChat
+                            | ProviderKind::OpenAiResponses
+                    )
+                {
+                    ProviderKind::from_format(api_format)
+                } else {
+                    inherited
+                },
+            )
         } else {
             match env::var("CODENESS_PROVIDER") {
                 Ok(raw) if !raw.trim().is_empty() => Some(
@@ -9598,7 +9612,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_api_format_overrides_the_saved_openai_transport_in_both_directions() {
+    fn cli_api_format_overrides_the_saved_standard_transport_in_both_directions() {
         let _serial = process_env_guard();
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -9617,6 +9631,34 @@ mod tests {
                 expected_format,
                 expected_provider,
             ) in [
+                (
+                    "openai",
+                    "openai",
+                    "anthropic",
+                    ApiFormat::Anthropic,
+                    ProviderKind::Anthropic,
+                ),
+                (
+                    "anthropic",
+                    "anthropic",
+                    "openai",
+                    ApiFormat::Openai,
+                    ProviderKind::OpenAiChat,
+                ),
+                (
+                    "anthropic",
+                    "anthropic",
+                    "openai-responses",
+                    ApiFormat::OpenaiResponses,
+                    ProviderKind::OpenAiResponses,
+                ),
+                (
+                    "openai_responses",
+                    "openai-responses",
+                    "anthropic",
+                    ApiFormat::Anthropic,
+                    ProviderKind::Anthropic,
+                ),
                 (
                     "openai",
                     "openai",
@@ -9665,6 +9707,58 @@ mod tests {
                 assert_eq!(fs::read_to_string(&path).unwrap(), original);
             }
         }
+    }
+
+    #[test]
+    fn cli_api_format_preserves_explicit_provider_and_selected_profile_precedence() {
+        let _serial = process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let legacy = dir.path().join("legacy");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        let _guard = HomeGuard::pin(&home, &legacy);
+        unsafe {
+            env::set_var("CODENESS_API_KEY", "fixture-transport-key");
+        }
+        let document = serde_json::json!({
+            "current_provider_id":"saved-route",
+            "providers":[{
+                "id":"saved-route",
+                "provider":"openai",
+                "api_format":"openai",
+                "base_url":"http://127.0.0.1:9/v1",
+                "model":"saved-model"
+            }]
+        });
+        let file = home.join("config.json");
+        let original = document.to_string();
+        fs::write(&file, &original).unwrap();
+        let options = Options::try_parse_from([
+            "codeness",
+            "--api-format",
+            "anthropic",
+            "--provider",
+            "openai-responses",
+        ])
+        .unwrap();
+        let explicit = Settings::load(&options).unwrap();
+        assert_eq!(explicit.api_format, ApiFormat::Anthropic);
+        assert_eq!(explicit.provider, Some(ProviderKind::OpenAiResponses));
+        let selected = Settings::resolve_provider(&options, "saved-route", None).unwrap();
+        assert_eq!(selected.api_format, ApiFormat::Openai);
+        assert_eq!(selected.provider, Some(ProviderKind::OpenAiChat));
+        assert_eq!(selected.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(selected.model, "saved-model");
+        assert_eq!(selected.api_key, "fixture-transport-key");
+        let options = Options::try_parse_from(["codeness", "--api-format", "anthropic"]).unwrap();
+        unsafe {
+            env::set_var("CLAUDE_CODE_USE_BEDROCK", "1");
+        }
+        let cloud = Settings::load(&options).unwrap();
+        assert_eq!(cloud.provider, Some(ProviderKind::Bedrock));
+        assert_eq!(cloud.api_format, ApiFormat::Anthropic);
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
     }
 
     #[test]

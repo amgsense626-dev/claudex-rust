@@ -852,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_line_renders_the_tip_as_its_own_row() {
+    fn busy_line_does_not_render_a_configured_tip_or_reserve_its_row() {
         use crate::tty::{HistoryStore, InteractiveState, ui};
         let mut state =
             InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
@@ -860,7 +860,6 @@ mod tests {
         state.spinner_verb = "Working".into();
         let now = std::time::Instant::now();
 
-        // Before: no tip, the frame ends at the busy row.
         let bare = ui::lines(&ui::render(&state, 80, now).buffer);
         assert!(
             bare.iter().any(|l| l.contains(crate::tty::BUSY_ROW_HOOK)),
@@ -875,35 +874,20 @@ mod tests {
             .spinner_tip
             .set_tip(Some("Press shift+tab to plan".to_string()));
         let with_tip = ui::lines(&ui::render(&state, 80, now).buffer);
-        let row = with_tip
-            .iter()
-            .find(|l| l.contains("Tip: "))
-            .expect("no tip row in the busy frame");
-        // The rendered line carries the DarkGray SGR prefix (legacy's
-        // `<Text dimColor>`), so compare on the payload.
         assert!(
-            row.contains("Tip: Press shift+tab to plan"),
-            "unexpected tip row: {row:?}"
+            !with_tip.iter().any(|row| row.contains("Tip: ")),
+            "unexpected tip row: {with_tip:?}"
         );
         assert!(
-            row.starts_with("\u{1b}[90m"),
-            "the row is not dimmed: {row:?}"
+            with_tip
+                .iter()
+                .any(|row| row.contains(crate::tty::BUSY_ROW_HOOK)),
+            "the busy row vanished: {with_tip:?}"
         );
-        // Spinner.tsx:281 then :294-298 — the tip is *below* the animation row.
-        let spinner_row = with_tip
-            .iter()
-            .position(|l| l.contains(crate::tty::BUSY_ROW_HOOK))
-            .expect("busy row");
-        let tip_row = with_tip
-            .iter()
-            .position(|l| l.contains("Tip: "))
-            .expect("tip");
-        assert_eq!(tip_row, spinner_row + 1, "{with_tip:?}");
-        // And the frame grew by exactly the row the height budget counted.
         assert_eq!(
             with_tip.len(),
-            bare.len() + 1,
-            "the frame gained a row the budget did not count"
+            bare.len(),
+            "a hidden tip must not consume a row"
         );
         assert_eq!(
             crate::tty::ui::viewport_height(&state, now) as usize,
@@ -922,7 +906,7 @@ mod tests {
             InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
         state.busy = true;
         state.spinner_tip.set_tip(Some("persist".to_string()));
-        assert!(state.busy_tip_shown());
+        assert!(!state.busy_tip_shown());
 
         state.status = Some("host status".to_string());
         assert!(!state.busy_tip_shown(), "a host status owns the row");
@@ -937,7 +921,7 @@ mod tests {
         state.suggestions = vec![crate::tty::Suggestion::command("help", "show help")];
         assert!(!state.busy_tip_shown(), "the suggestion list owns the row");
         state.suggestions.clear();
-        assert!(state.busy_tip_shown());
+        assert!(!state.busy_tip_shown());
 
         // Not busy, no tip row -- even with a tip still held from last turn.
         state.busy = false;

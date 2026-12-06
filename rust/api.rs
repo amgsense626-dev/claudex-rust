@@ -16061,7 +16061,7 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             std::fs::write(
                 home.path().join("oauth.json"),
-                r#"{"scopes":["user:inference"],"subscriptionType":"max"}"#,
+                r#"{"access_token":"test-only-deployment-overload-token","scopes":["user:inference"],"subscriptionType":"max"}"#,
             )
             .unwrap();
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());

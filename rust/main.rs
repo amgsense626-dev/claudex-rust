@@ -2518,11 +2518,10 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     if interactive_flow {
         warm_startup_deployment_limits(&client);
     }
-    // Refresh PERSISTS `oauth.json`, so it targets the writable home, not the
-    // `--settings` document root (`settings.config_dir`). See
-    // `config::Settings::state_dir`.
-    let credential_refresher = api::oauth_refresher_for(settings.state_dir());
-    client.enable_oauth_refresh_with(credential_refresher.clone());
+    // Use the client's guarded default refresher: borrowed subscription OAuth
+    // must never be refreshed or replayed against a custom endpoint. The helper
+    // still targets the writable state home rather than a `--settings` path.
+    client.enable_oauth_refresh();
     if interactive_flow && session_state.locator.is_some() {
         let db_path = sandbox_paths.codeness_home.join("command_history.db");
         registry.command_history = command_history::CommandHistory::open(db_path)
@@ -4331,12 +4330,9 @@ fn install_child_runner(
     // `SubagentRunnerImpl::with_client_factory` accepts as the same
     // `ClientFactory` type.
     let fast_mode = persisted_fast_mode_intent();
-    let refresher = client
-        .credential_refresher()
-        .unwrap_or_else(|| api::oauth_refresher_for(&settings.state_dir));
     let child_factory = api::subagent_runner::client_factory(
         settings.clone(),
-        Some(refresher.clone()),
+        client.credential_refresher(),
         client.request_signer(),
         state.session.as_ref().map(|session| session.id.clone()),
     );
@@ -6160,6 +6156,43 @@ mod turn_credential_tests {
     }
 
     #[test]
+    fn custom_endpoint_does_not_inherit_oauth_refresh_in_main_or_subagents() {
+        for (base_url, allowed) in [
+            ("https://api.anthropic.com", true),
+            ("https://gateway.example.test/v1", false),
+        ] {
+            let dir = scratch("oauth-refresh-endpoint");
+            let mut client = super::ApiClient::new(super::config::Settings {
+                api_format: super::ApiFormat::Anthropic,
+                provider: None,
+                base_url: base_url.to_owned(),
+                model: "fixture-model".to_owned(),
+                max_tokens: None,
+                api_key: "fixture-bearer".to_owned(),
+                bearer_auth: true,
+                headers: Default::default(),
+                config_dir: dir.path().join("config"),
+                state_dir: dir.path().join("state"),
+                data_dir: dir.path().join("data"),
+            })
+            .unwrap();
+
+            // This is the production setup used by `run`; the parent-scoped
+            // refresher is also the only source inherited by its children.
+            client.enable_oauth_refresh();
+            assert_eq!(client.oauth_refresh_enabled(), allowed, "{base_url}");
+            let child = super::api::subagent_runner::client_factory(
+                client.settings_snapshot(),
+                client.credential_refresher(),
+                client.request_signer(),
+                None,
+            )()
+            .unwrap();
+            assert_eq!(child.oauth_refresh_enabled(), allowed, "{base_url}");
+        }
+    }
+
+    #[test]
     fn empty_interactive_credential_does_not_authorize_a_turn() {
         let _serial = crate::test_support::process_env_guard();
         let _restore = EnvRestore::new();
@@ -7173,7 +7206,11 @@ fn handle_action(
             }
             commands::provider_command_with_options(&args, options)?;
             if args.args.first().map(String::as_str) == Some("use") {
-                let settings = Settings::load(options)?;
+                // `/provider use` runs inside the interactive repair surface.
+                // A compatible profile without a model is a valid intermediate
+                // state: reload it, then let the model picker configure its
+                // deployment. Headless entry points retain strict `Settings::load`.
+                let settings = Settings::load_for_interactive(options)?;
                 let mut candidate = match settings.provider {
                     Some(kind) => ApiClient::new_for_provider(settings, kind)?,
                     None => ApiClient::new(settings)?,

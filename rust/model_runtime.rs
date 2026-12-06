@@ -2,11 +2,11 @@
 
 use std::{collections::BTreeMap, env, fs, path::Path};
 
-use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
 
 use crate::{
-    api::{ApiClient, max_effort_reaches_the_wire, model_supports_effort_for_provider},
+    api::{max_effort_reaches_the_wire, model_supports_effort_for_provider, ApiClient},
     cli_args::Options,
     config::{self, PolicySources, ProviderCatalog, ProviderCatalogEntry, Settings, SettingsPaths},
     model_tiers::ModelTier,
@@ -696,11 +696,28 @@ impl ModelRuntime {
             &environment,
             &self.paths.codeness_home,
         );
+        let previous = client.settings_snapshot();
+        // Provider-manager edits can intentionally leave a compatible profile
+        // without a model (for example, changing a newly added row's wire
+        // family before entering its deployment ID). The interactive picker is
+        // the repair surface in that state; forcing the agent-route resolver
+        // here turns an otherwise successful provider update into "No model
+        // configured for this compatible provider" and closes the editor.
+        // Headless runs retain the existing strict path below.
+        if !options.print
+            && previous.model.trim().is_empty()
+            && self.selected_model.as_deref().is_none_or(str::is_empty)
+        {
+            self.active_model.clear();
+            self.active_kind = client.provider();
+            self.active_catalog = providers;
+            self.configure_fallback(options, client)?;
+            return Ok(false);
+        }
         let model = match self.selected_model.as_deref() {
             Some(model) => defaults.resolve_profile_model(model, providers.current())?,
             None => default_model(options, &providers, &defaults, &self.paths, client)?,
         };
-        let previous = client.settings_snapshot();
         // A named wire/endpoint cannot be replaced by a model-name match in a saved profile.
         let route = if options.base_url.is_some()
             || options.provider.is_some()
@@ -2755,6 +2772,74 @@ mod tests {
     }
 
     #[test]
+    fn interactive_provider_reload_preserves_blank_model_for_selected_compatible_profile() {
+        let _fixture = FIXTURE_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("rust");
+        let legacy_dir = root.path().join("doge");
+        let settings_file = root.path().join("settings.json");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            &settings_file,
+            json!({
+                "current_provider_id": "compatible",
+                "providers": [{
+                    "id": "compatible",
+                    "provider": "openai",
+                    "api_format": "openai",
+                    "base_url": "http://127.0.0.1:9/v1"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _environment = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CODENESS_CONFIG_DIR", config_dir.to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", legacy_dir.to_str().unwrap()),
+            ("CODENESS_MODEL", ""),
+            ("ANTHROPIC_MODEL", ""),
+            ("CODENESS_API_KEY", ""),
+            ("OPENAI_API_KEY", "fixture-compatible-profile-key"),
+            ("CODENESS_PROVIDER", ""),
+            ("CODENESS_API_FORMAT", ""),
+            ("CODENESS_BASE_URL", ""),
+            ("ANTHROPIC_BASE_URL", ""),
+            ("CLAUDE_CODE_USE_BEDROCK", "0"),
+            ("CLAUDE_CODE_USE_VERTEX", "0"),
+            ("CLAUDE_CODE_USE_FOUNDRY", "0"),
+            ("CLAUDE_CODE_COMPATIBLE_API_PROVIDER", ""),
+        ]);
+        let options =
+            Options::try_parse_from(["codeness", "--settings", settings_file.to_str().unwrap()])
+                .unwrap();
+
+        let strict_error = Settings::load(&options).unwrap_err().to_string();
+        assert!(
+            strict_error.contains("No model configured for this compatible provider"),
+            "{strict_error}"
+        );
+
+        let initial = Settings::load_for_interactive(&options).unwrap();
+        assert_eq!(initial.model, "");
+        assert_eq!(initial.provider, Some(ProviderKind::OpenAiChat));
+        let mut client =
+            ApiClient::new_for_provider(initial.clone(), ProviderKind::OpenAiChat).unwrap();
+        let mut runtime = ModelRuntime::new(&options, &initial).unwrap();
+
+        // This is the persisted post-`/provider use` state. The compatible
+        // profile has no deployment ID yet, so an interactive reload must
+        // keep it selected and return control to the model picker.
+        assert!(!runtime.reconcile_client(&options, &mut client).unwrap());
+        assert_eq!(client.model(), "");
+        assert_eq!(runtime.active_model, "");
+        assert_eq!(
+            runtime.active_catalog.current_provider_id.as_deref(),
+            Some("compatible")
+        );
+    }
+
+    #[test]
     fn model_metadata_readers_decrypt_oauth_records_and_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let record = json!({
@@ -2830,6 +2915,11 @@ mod tests {
         }
     }
     fn server() -> (String, thread::JoinHandle<String>) {
+        server_with_reply(
+            json!({"choices":[{"message":{"content":"runtime-ok"},"finish_reason":"stop"}]}),
+        )
+    }
+    fn server_with_reply(reply: Value) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2875,9 +2965,7 @@ mod tests {
                 assert!(count > 0);
                 bytes.extend_from_slice(&chunk[..count]);
             }
-            let body =
-                json!({"choices":[{"message":{"content":"runtime-ok"},"finish_reason":"stop"}]})
-                    .to_string();
+            let body = reply.to_string();
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             String::from_utf8(bytes).unwrap()
         });
@@ -2982,11 +3070,9 @@ mod tests {
             "runtime-ok"
         );
         let request_a = server_a.join().unwrap();
-        assert!(
-            request_a
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fake-runtime-a")
-        );
+        assert!(request_a
+            .to_ascii_lowercase()
+            .contains("authorization: bearer fake-runtime-a"));
         runtime
             .apply(
                 &mut options,
@@ -3000,11 +3086,9 @@ mod tests {
             "runtime-ok"
         );
         let request_b = server_b.join().unwrap();
-        assert!(
-            request_b
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fake-runtime-b")
-        );
+        assert!(request_b
+            .to_ascii_lowercase()
+            .contains("authorization: bearer fake-runtime-b"));
         assert!(!request_b.contains("fake-runtime-a"));
         assert!(request_b.contains("\"model\":\"saved-second\""));
         assert_eq!(read_document(&file).unwrap()["current_provider_id"], "a");
@@ -3187,6 +3271,137 @@ mod tests {
     }
 
     #[test]
+    fn cli_api_format_overrides_saved_standard_provider_on_the_wire() {
+        let _lock = FIXTURE_ENV.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let native_home = root.path().join("rust");
+        let legacy_home = root.path().join("doge");
+        let _environment = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CODENESS_CONFIG_DIR", native_home.to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", legacy_home.to_str().unwrap()),
+            ("CODENESS_API_KEY", "fake-format-selection-key"),
+            ("CODENESS_PROVIDER", ""),
+            ("CODENESS_MODEL", ""),
+            ("ANTHROPIC_MODEL", ""),
+            ("CLAUDE_CODE_USE_BEDROCK", "0"),
+            ("CLAUDE_CODE_USE_VERTEX", "0"),
+            ("CLAUDE_CODE_USE_FOUNDRY", "0"),
+        ]);
+        let formats = [
+            (
+                "openai",
+                "openai",
+                config::ApiFormat::Openai,
+                ProviderKind::OpenAiChat,
+            ),
+            (
+                "anthropic",
+                "anthropic",
+                config::ApiFormat::Anthropic,
+                ProviderKind::Anthropic,
+            ),
+            (
+                "openai-responses",
+                "openai_responses",
+                config::ApiFormat::OpenaiResponses,
+                ProviderKind::OpenAiResponses,
+            ),
+        ];
+        for saved_profile in [false, true] {
+            for &(saved_provider, saved_format, _, _) in &formats {
+                for &(override_format, _, expected_format, expected_kind) in &formats {
+                    if saved_provider == override_format {
+                        continue;
+                    }
+                    let (reply, expected_path) = match expected_kind {
+                        ProviderKind::Anthropic => (
+                            json!({"content":[{"type":"text","text":"format-ok"}],"stop_reason":"end_turn"}),
+                            "/v1/messages?beta=true",
+                        ),
+                        ProviderKind::OpenAiChat => (
+                            json!({"choices":[{"message":{"content":"format-ok"},"finish_reason":"stop"}]}),
+                            "/v1/chat/completions",
+                        ),
+                        ProviderKind::OpenAiResponses => (
+                            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"format-ok"}]}]}),
+                            "/v1/responses",
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let (base_url, received) = server_with_reply(reply);
+                    let route = json!({
+                        "id":"saved-wire",
+                        "provider":saved_provider,
+                        "api_format":saved_format,
+                        "base_url":base_url,
+                        "model":"fixture-wire-model"
+                    });
+                    let document = if saved_profile {
+                        json!({"current_provider_id":"saved-wire","providers":[route]})
+                    } else {
+                        route
+                    };
+                    let file = root.path().join("wire-settings.json");
+                    let original = document.to_string();
+                    fs::write(&file, &original).unwrap();
+                    let options = Options::try_parse_from([
+                        "codeness",
+                        "--settings",
+                        file.to_str().unwrap(),
+                        "--api-format",
+                        override_format,
+                    ])
+                    .unwrap();
+                    let initial = Settings::load(&options).unwrap();
+                    let mut runtime =
+                        ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
+                    let mut client = match initial.provider {
+                        Some(kind) => ApiClient::new_for_provider(initial, kind).unwrap(),
+                        None => ApiClient::new(initial).unwrap(),
+                    };
+                    runtime.reconcile_client(&options, &mut client).unwrap();
+                    let result = client.send(&[Message::user("verify the selected protocol")]);
+                    let request = received.join().unwrap();
+                    assert_eq!(
+                        request.lines().next(),
+                        Some(format!("POST {expected_path} HTTP/1.1").as_str()),
+                        "profile={saved_profile}, saved={saved_provider}, CLI={override_format}"
+                    );
+                    assert_eq!(result.unwrap(), "format-ok");
+                    let live = client.settings_snapshot();
+                    assert_eq!(live.api_format, expected_format);
+                    assert_eq!(live.provider, Some(expected_kind));
+                    assert_eq!(live.base_url, base_url);
+                    assert_eq!(live.model, "fixture-wire-model");
+                    assert_eq!(live.api_key, "fake-format-selection-key");
+                    let headers = request
+                        .split_once("\r\n\r\n")
+                        .unwrap()
+                        .0
+                        .to_ascii_lowercase();
+                    let auth_header = if expected_kind == ProviderKind::Anthropic {
+                        "x-api-key: fake-format-selection-key"
+                    } else {
+                        "authorization: bearer fake-format-selection-key"
+                    };
+                    assert!(headers.contains(auth_header));
+                    let body: Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    assert_eq!(body["model"], "fixture-wire-model");
+                    if expected_kind == ProviderKind::OpenAiResponses {
+                        assert!(body["input"].is_array());
+                        assert!(body.get("messages").is_none());
+                    } else {
+                        assert!(body["messages"].is_array());
+                        assert!(body.get("input").is_none());
+                    }
+                    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compat_deployment_policy_does_not_expand_a_literal_id_to_an_allowed_alias_target() {
         let _migration = crate::env_guard::EnvGuard::set("CODENESS_LEGACY_MODEL_MIGRATION", "1");
         let settings =
@@ -3210,11 +3425,9 @@ mod tests {
             defaults.resolve_profile_model("opus", None).unwrap(),
             "Lab/Allowed"
         );
-        assert!(
-            defaults
-                .resolve_profile_model("opus", Some(&profile))
-                .is_err()
-        );
+        assert!(defaults
+            .resolve_profile_model("opus", Some(&profile))
+            .is_err());
         assert!(compat_deployment_allowed("Lab/Allowed", &settings));
     }
 
@@ -3291,11 +3504,9 @@ mod tests {
         assert_eq!(options.effort.as_deref(), Some("max"));
         assert_eq!(runtime.request_effort().as_deref(), Some("max"));
 
-        assert!(
-            runtime
-                .set_effort_level(&mut options, Some("none"))
-                .unwrap()
-        );
+        assert!(runtime
+            .set_effort_level(&mut options, Some("none"))
+            .unwrap());
         assert_eq!(runtime.app_effort_level().as_deref(), Some("none"));
         assert!(runtime.set_effort_level(&mut options, None).unwrap());
         assert!(options.effort.is_none());
@@ -3395,11 +3606,9 @@ mod tests {
             "runtime-ok"
         );
         let request = server_b.join().unwrap();
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fake-runtime-b")
-        );
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer fake-runtime-b"));
         assert!(!request.contains("fake-runtime-a"));
         assert_eq!(
             unused.accept().unwrap_err().kind(),
@@ -3451,11 +3660,9 @@ mod tests {
             "runtime-ok"
         );
         let request = server.join().unwrap();
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fake-refreshed")
-        );
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer fake-refreshed"));
         assert!(request.contains("\"model\":\"configured-default\""));
     }
 
@@ -3774,11 +3981,9 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].label, "Default (recommended)");
-        assert!(
-            rows[0]
-                .description
-                .starts_with("Use the default model (currently Sonnet 4.6)")
-        );
+        assert!(rows[0]
+            .description
+            .starts_with("Use the default model (currently Sonnet 4.6)"));
         assert!(
             rows[0].description.contains("per Mtok"),
             "the first-party Default row keeps its pricing suffix"
@@ -3794,11 +3999,10 @@ mod tests {
                 row.label
             );
             assert_eq!(row.description, description);
-            assert!(
-                row.model
-                    .as_deref()
-                    .is_some_and(|model| !model.contains("[1m]"))
-            );
+            assert!(row
+                .model
+                .as_deref()
+                .is_some_and(|model| !model.contains("[1m]")));
         }
         // An unknown OAuth account no longer changes which rows exist: there is
         // no synthetic 1M row to suppress.
