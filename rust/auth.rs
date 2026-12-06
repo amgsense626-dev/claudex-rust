@@ -5181,7 +5181,10 @@ pub struct AnthropicApiKey {
 ///    credential stores.
 /// 2. `preferThirdPartyAuthentication` (`:262-267`; `bootstrap/state.ts:1234-
 ///    1237` = non-interactive && not `claude-vscode`, passed in by the caller):
-///    env/custom-store key wins outright.
+///    env/custom-store key wins outright. The env half reads the legacy
+///    `DOGE_API_KEY` first and then the native `CODENESS_API_KEY`; a CodeNess
+///    process authenticates its transport from the latter, so its provenance
+///    probe must not report "none" (or throw in CI) for the same key.
 /// 3. CI-or-test (`:269-301`): with no `DOGE_API_KEY` and no OAuth env token
 ///    legacy **throws** `DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN env var is
 ///    required`; this port returns that `Err` verbatim. An env key resolves to
@@ -5279,9 +5282,17 @@ pub fn anthropic_api_key_with_source(
     } else {
         js_truthy_env("DOGE_API_KEY")
     };
-    // auth.ts:257-258: `apiKeyEnv || readCustomApiStorage().apiKey`.
+    let native_api_key_env = if homespace {
+        None
+    } else {
+        js_truthy_env("CODENESS_API_KEY")
+    };
+    // auth.ts:257-258: `apiKeyEnv || readCustomApiStorage().apiKey`. The native
+    // name sits between the two: legacy remains first, but an explicitly set
+    // CodeNess key outranks a stored custom-endpoint key it did not choose.
     let effective = api_key_env
         .clone()
+        .or(native_api_key_env.clone())
         .or_else(|| custom_api_key_from_store(&paths.legacy_home));
 
     if prefer_third_party && effective.is_some() {
@@ -5298,9 +5309,9 @@ pub fn anthropic_api_key_with_source(
         // custom key alone does not satisfy it.
         let oauth_present = js_truthy_env("CLAUDE_CODE_OAUTH_TOKEN").is_some()
             || js_truthy_env("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR").is_some();
-        if api_key_env.is_none() && !oauth_present {
+        if api_key_env.is_none() && native_api_key_env.is_none() && !oauth_present {
             bail!(
-                "Authentication required: set DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'codeness auth login' to authenticate"
+                "Authentication required: set CODENESS_API_KEY (or legacy DOGE_API_KEY) or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'codeness auth login' to authenticate"
             );
         }
         if let Some(key) = effective {
@@ -10562,8 +10573,25 @@ mod tests {
             .expect_err("legacy throws in this branch");
         assert_eq!(
             error.to_string(),
-            "Authentication required: set DOGE_API_KEY or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'codeness auth login' to authenticate"
+            "Authentication required: set CODENESS_API_KEY (or legacy DOGE_API_KEY) or CLAUDE_CODE_OAUTH_TOKEN environment variable, or run 'codeness auth login' to authenticate"
         );
+    }
+
+    #[test]
+    fn provenance_ci_test_branch_accepts_the_native_env_key() {
+        // CodeNess's own key name is what its settings loader and docs use.
+        // The CI/test branch must resolve it, or a run whose transport is
+        // already authenticated fails its system/init provenance probe.
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let dirs = ProvenanceDirs::new();
+        unsafe {
+            env::set_var("NODE_ENV", "test");
+            env::set_var("CODENESS_API_KEY", "ci-native-key");
+        }
+        let result = provenance(&dirs, false, false);
+        assert_eq!(result.source, "DOGE_API_KEY");
+        assert_eq!(result.key.as_deref(), Some("ci-native-key"));
     }
 
     #[test]

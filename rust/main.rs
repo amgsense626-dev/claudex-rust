@@ -11841,11 +11841,16 @@ impl SystemInitFacts {
         let bare = options.bare || config::env_truthy("CLAUDE_CODE_SIMPLE");
         // Legacy's apiKeySource is the RUNTIME source string of
         // getAnthropicApiKeyWithSource (auth.ts:209-213) — probe-pinned, see
-        // docs/rust-rewrite/SYSTEM_INIT_WIRING.md. Legacy THROWS (not
-        // "none") in the CI/test branch (auth.ts:284); systemInit.ts:72
-        // calls it synchronously, so propagating is faithful.
-        let api_key_source =
-            auth::anthropic_api_key_with_source(bare, options.print, sandbox_paths)?.source;
+        // docs/rust-rewrite/SYSTEM_INIT_WIRING.md. It is an Anthropic-only
+        // fact: a native OpenAI/Gemini run authenticates from that provider's
+        // key, so consulting (and potentially CI-throwing from) the Anthropic
+        // resolver described an account the run does not use. Report "none"
+        // for those providers, the same way `sdk_account_information` does.
+        let api_key_source = if client.provider() == crate::api::ProviderKind::Anthropic {
+            auth::anthropic_api_key_with_source(bare, options.print, sandbox_paths)?.source
+        } else {
+            "none"
+        };
         let session_id = session_state.runtime_id();
         // PROTO-010: `system/init.tools` must be the same list the request
         // carries. `definitions` is the optimistic advertisement —
@@ -24820,6 +24825,7 @@ mod command_queue_turn_tests {
             "a run without --max-budget-usd must not send a budget reminder: {silent}"
         );
 
+        let spent_before = api::ProviderAccounting::total_cost_usd();
         let (url, requests, handle) = provider(vec![response("capped answer")], |_| {});
         let messages = run_prompt_with_budget(&url, dir.path(), &queue, "start", Some(10.0));
         handle.join().unwrap();
@@ -24828,17 +24834,41 @@ mod command_queue_turn_tests {
 
         // Legacy's template (`src/utils/messages.ts:4076`), inside the
         // `wrapInSystemReminder` wrapper (`:3102-3104`). The cap is the constant;
-        // the spend is whatever this process has actually cost.
-        let spent = api::ProviderAccounting::total_cost_usd();
+        // the spend is whatever this process had actually cost when the producer
+        // ran. Read it back off the wire: a fresh `total_cost_usd()` call here can
+        // see a sibling test's spend land between the request and this thread, so
+        // the rendered figures themselves are the only race-free source.
         assert!(
             first.contains("<system-reminder>\\nUSD budget: $") && first.contains("/$10; $"),
             "the request must carry the legacy-shaped budget reminder: {first}"
         );
-        let remaining = chrome::js_number_to_string(10.0 - spent);
+        let reminder = first
+            .split("USD budget: $")
+            .nth(1)
+            .and_then(|rest| rest.split(" remaining").next())
+            .expect("budget reminder body");
+        let (spent_text, remaining_text) = reminder
+            .split_once("/$10; $")
+            .expect("the reminder must name the $10 cap");
+        let spent: f64 = spent_text.parse().expect("wire spend must be a number");
+        let remaining: f64 = remaining_text
+            .parse()
+            .expect("wire remaining must be a number");
+        assert!(spent.is_finite() && spent >= 0.0, "wire spend: {spent}");
         assert!(
-            first.contains(&format!("/$10; ${remaining} remaining")),
-            "the remaining figure must be cap-minus-the-same-accumulator-the-\
-             stop-check-uses ({spent} spent -> {remaining} left): {first}"
+            spent >= spent_before,
+            "the accumulator is monotonic, so the wire cannot show less than \
+             the {spent_before} observed before the turn (wire: {spent})"
+        );
+        assert!(
+            (spent + remaining - 10.0).abs() <= 1e-9,
+            "the wire must honour its own arithmetic ({spent} spent + \
+             {remaining} left != 10): {first}"
+        );
+        assert_eq!(
+            remaining_text,
+            chrome::js_number_to_string(10.0 - spent),
+            "the remaining figure must be the JS-formatted cap-minus-spend: {first}"
         );
         assert_eq!(messages.len(), 2, "one user turn, one assistant answer");
         assert_eq!(messages[1].content, "capped answer");

@@ -92,9 +92,9 @@
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    process::Command,
+    process::{Command, Output, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -124,9 +124,30 @@ impl Reply {
 /// streaming switch in the URL (`?alt=sse`), not in the body.
 fn mock(reply: Reply) -> (String, thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("binds an ephemeral port");
+    // A fixture that waits forever for a request turns a one-line child failure
+    // into a job-level timeout (measured: the CI test step hit its 20-minute
+    // ceiling). Fail the test instead, with the fact that no connection came.
+    listener
+        .set_nonblocking(true)
+        .expect("the accept deadline needs a nonblocking listener");
     let address = format!("http://{}", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().expect("one connection");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (mut socket, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        panic!(
+                            "fixture: the codeness child never connected within 30s; \
+                             it exited before issuing its request"
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("fixture: accept failed: {error}"),
+            }
+        };
         socket
             .set_nonblocking(false)
             .expect("accepted sockets inherit nonblocking on Windows");
@@ -226,7 +247,7 @@ fn run_streaming(
     config: &std::path::Path,
     provider: &Provider,
     base_url: &str,
-) -> std::process::Output {
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command
         .current_dir(work)
@@ -260,7 +281,53 @@ fn run_streaming(
         command.args(["--provider", provider_name]);
     }
     command.args(["-p", "ping"]);
-    command.output().expect("the codeness binary runs")
+    // `output()` would close stdin too, but spelling it out keeps this harness
+    // independent of that default. The deadline below is what matters: a wedged
+    // child must fail with its transcript, never hold the whole CI test step.
+    command.stdin(Stdio::null());
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the codeness binary runs");
+    let stdout = child.stdout.take().expect("captured stdout");
+    let stderr = child.stderr.take().expect("captured stderr");
+    let stdout = thread::spawn(move || read_all(stdout));
+    let stderr = thread::spawn(move || read_all(stderr));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = match child.try_wait().expect("waits for the codeness child") {
+            Some(status) => status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout = stdout.join().expect("joins the stdout reader");
+                let stderr = stderr.join().expect("joins the stderr reader");
+                panic!(
+                    "the codeness child did not exit within 60s\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                    String::from_utf8_lossy(&stdout),
+                    String::from_utf8_lossy(&stderr),
+                );
+            }
+            None => {
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+        };
+        let stdout = stdout.join().expect("joins the stdout reader");
+        let stderr = stderr.join().expect("joins the stderr reader");
+        return Output {
+            status,
+            stdout,
+            stderr,
+        };
+    }
+}
+
+fn read_all(mut reader: impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = reader.read_to_end(&mut bytes);
+    bytes
 }
 
 /// The assistant text the run actually reported, reassembled from the
